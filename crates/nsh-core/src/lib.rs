@@ -114,7 +114,7 @@ pub use serde_json::Value as JsonValue;
 
 pub use crate::{
     color::{Hsla, Rgba},
-    core::{ApplyError, Core, ListBind, ListScrollPosition, Measurement},
+    core::{ApplyError, Core, ListBind, ListScrollPosition, Measurement, SHELL_TENANT, TenantId},
     effects::{
         BackdropMaterial, BlendMode, BoxShadow, ColorStop, Cursor, Effects, Filter, GlassEffect,
         Gradient, GradientKind, GradientSize, KeyframeAnimation, Keyframes, MacOsBackdrop,

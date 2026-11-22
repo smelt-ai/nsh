@@ -18,6 +18,7 @@ mod scrollbars;
 mod services;
 mod slots;
 mod sticky;
+mod tenant;
 mod terminal_layout;
 #[cfg(test)]
 mod tests;
@@ -44,7 +45,10 @@ use std::{rc::Rc, sync::Arc};
 use slab::Slab;
 use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
-pub use self::measure::{ListScrollPosition, Measurement};
+pub use self::{
+    measure::{ListScrollPosition, Measurement},
+    tenant::{SHELL_TENANT, TenantId},
+};
 use self::{
     layout_tree::LayoutTree,
     list::{ExtraKind, Follow, ListState, PendingScroll, PinTarget},
@@ -76,6 +80,8 @@ struct Run {
     text: String,
     /// The block or span holding it; `NO_KEY` when it is not in the tree.
     block: Key,
+    /// Which tenant owns this run.
+    tenant: TenantId,
 }
 
 /// A view's built-in scroll bar (`scrollbars.rs`) and the theme of its own
@@ -590,6 +596,8 @@ impl<T: SharedDefault> PartialEq<T> for Sparse<T> {
 
 struct Node {
     id: NodeId,
+    /// Which JS VM tenant owns this node (`SHELL_TENANT` = 0 for shell / Rust).
+    tenant: TenantId,
     kind: Kind,
     /// Inside a text block: a nested `<text>` span or a raw text run.
     inline: bool,
@@ -952,6 +960,7 @@ impl Node {
     fn new(id: NodeId, kind: Kind) -> Self {
         Self {
             id,
+            tenant: SHELL_TENANT,
             kind,
             inline: false,
             parent: NO_KEY,
@@ -1219,6 +1228,8 @@ pub enum ApplyError {
     /// A new id far beyond the ids in use (ids index a table, so they must
     /// stay dense).
     IdOutOfRange(NodeId),
+    /// A guest tenant attempted to reference `ROOT_ID` or another tenant's node.
+    TenantViolation(NodeId),
 }
 
 impl ApplyError {
@@ -1227,7 +1238,9 @@ impl ApplyError {
     pub fn is_fatal(&self) -> bool {
         matches!(
             self,
-            ApplyError::TooManyNodes(_) | ApplyError::IdOutOfRange(_)
+            ApplyError::TooManyNodes(_)
+                | ApplyError::IdOutOfRange(_)
+                | ApplyError::TenantViolation(_)
         )
     }
 }
@@ -1585,6 +1598,11 @@ pub struct Core<M: TextEngine> {
     overlays: Vec<Key>,
     /// What the shown overlays listen to.
     overlay_state: overlay::Overlays,
+    /// Highest node id legitimately allocated so far (prevents false
+    /// `IdOutOfRange` across repeated guest VM reloads).
+    max_id_seen: usize,
+    /// Multi-tenant ownership, per-tenant quotas and cross-tenant slots.
+    tenants: tenant::TenantState,
 }
 
 impl<M: TextEngine + 'static> Core<M> {
@@ -1754,6 +1772,8 @@ impl<M: TextEngine> Core<M> {
             system_dark: false,
             overlays: Vec::new(),
             overlay_state: overlay::Overlays::default(),
+            max_id_seen: ROOT_ID as usize,
+            tenants: tenant::TenantState::default(),
         }
     }
 
@@ -2648,18 +2668,23 @@ impl<M: TextEngine> Core<M> {
             Op::Create { id, tag } => self.create(id, tag),
             Op::CreateText { id, text } => {
                 let idx = id as usize;
+                let tenant = self.tenants.current;
+                self.tenants.check_quota(tenant)?;
                 if self.slots.contains(idx) || self.runs.contains_key(&id) {
                     return Err(ApplyError::DuplicateNode(id));
                 }
-                if idx > self.slots.extent().saturating_add(self.max_nodes) {
+                if idx > self.max_id_seen.max(self.slots.extent()).saturating_add(self.max_nodes) {
                     return Err(ApplyError::IdOutOfRange(id));
                 }
                 if self.fold_runs {
+                    self.max_id_seen = self.max_id_seen.max(idx);
+                    self.tenants.inc(tenant);
                     self.runs.insert(
                         id,
                         Run {
                             text,
                             block: NO_KEY,
+                            tenant,
                         },
                     );
                     return Ok(());
@@ -2774,6 +2799,11 @@ impl<M: TextEngine> Core<M> {
                 Ok(())
             }
             Op::Release { id } => self.release(id),
+            Op::AttachSlot { name, child } => self.attach_slot(self.tenants.current, name, child),
+            Op::DetachSlot { child } => {
+                self.detach_slot(child);
+                Ok(())
+            }
             Op::Placeholder { id } => {
                 let key = self.key(id)?;
                 self.placeholder(key);
@@ -3793,17 +3823,23 @@ impl<M: TextEngine> Core<M> {
 
     fn alloc(&mut self, id: NodeId, kind: Kind) -> Result<Key, ApplyError> {
         let idx = id as usize;
+        let tenant = self.tenants.current;
+        self.tenants.check_quota(tenant)?;
         if self.nodes.len() >= self.max_nodes {
             return Err(ApplyError::TooManyNodes(self.max_nodes));
         }
-        if idx > self.slots.extent().saturating_add(self.max_nodes) {
+        if idx > self.max_id_seen.max(self.slots.extent()).saturating_add(self.max_nodes) {
             return Err(ApplyError::IdOutOfRange(id));
         }
         if self.slots.contains(idx) {
             return Err(ApplyError::DuplicateNode(id));
         }
-        let key = self.nodes.insert(Node::new(id, kind)) as Key;
+        let mut node = Node::new(id, kind);
+        node.tenant = tenant;
+        let key = self.nodes.insert(node) as Key;
         self.slots.insert(idx, key);
+        self.max_id_seen = self.max_id_seen.max(idx);
+        self.tenants.inc(tenant);
         Ok(key)
     }
 
@@ -6218,6 +6254,10 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
+            Prop::SlotTarget(name) => {
+                self.set_slot_target(id, name);
+                return Ok(());
+            }
             Prop::Modal(prop) => {
                 if let Some(root) = node.root.as_mut() {
                     let c = &mut root.modal;
@@ -6572,7 +6612,12 @@ impl<M: TextEngine> Core<M> {
         let Some(run) = self.runs.remove(&id) else {
             return;
         };
-        let Ok(key) = self.alloc(id, Kind::RawText) else {
+        let prev = self.tenants.current;
+        self.tenants.current = run.tenant;
+        self.tenants.dec(run.tenant);
+        let allocated = self.alloc(id, Kind::RawText);
+        self.tenants.current = prev;
+        let Ok(key) = allocated else {
             return;
         };
         self.nodes[key as usize].text = run.text;
@@ -6951,6 +6996,7 @@ impl<M: TextEngine> Core<M> {
 
     fn release(&mut self, id: NodeId) -> Result<(), ApplyError> {
         if let Some(run) = self.runs.remove(&id) {
+            self.tenants.dec(run.tenant);
             if run.block != NO_KEY {
                 self.folded.remove(&run.block);
                 self.mark_text_block(run.block);
@@ -6969,6 +7015,7 @@ impl<M: TextEngine> Core<M> {
         if key == self.root {
             return Ok(());
         }
+        self.before_node_released(id);
         // What the core made for its `tooltip` goes first, out of it.
         if !self.overlay_state.tooltips.is_empty() {
             self.tooltip_released(id);
@@ -6992,6 +7039,7 @@ impl<M: TextEngine> Core<M> {
             self.parent_lists.retain(|&k| k != key);
         }
         let node = self.nodes.remove(key as usize);
+        self.tenants.dec(node.tenant);
         self.ch_readers -= usize::from(node.reads_ch);
         self.slots.remove(id as usize);
         if node.class_props.as_ref().and_then(|c| c.pointer_events)
