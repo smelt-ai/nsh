@@ -173,6 +173,35 @@ impl Default for DockInfo {
     }
 }
 
+/// A tab group, as `renderTabBarLeading` and `renderTabBarTrailing` render it.
+#[derive(Clone, Debug, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct DockGroup {
+    /// Its stable id.
+    pub id: u64,
+    /// Which region of the dock area it belongs to.
+    pub placement: DockPlacement,
+    /// Its visible panels, in tab order.
+    pub panels: Vec<PanelId>,
+    /// Its displayed panel (`null` when none is visible).
+    #[prop(skip_none)]
+    pub active: Option<PanelId>,
+    /// Whether this group is zoomed.
+    pub zoomed: bool,
+}
+
+impl Default for DockGroup {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            placement: DockPlacement::Center,
+            panels: Vec::new(),
+            active: None,
+            zoomed: false,
+        }
+    }
+}
+
 /// What a panel allows (`panels`), the app's counterpart of `gpui-base`'s
 /// `Panel` hooks; a panel not listed allows everything.
 #[derive(Clone, Debug, Default, PartialEq, JsObject)]
@@ -191,6 +220,10 @@ pub struct DockPanelOptions {
     /// space.
     #[prop(skip_none)]
     pub visible: Option<bool>,
+    /// Hide the group's tab bar while this panel is the only visible tab
+    /// in its group (default false): for panels that draw their own header.
+    #[prop(skip_none)]
+    pub hide_tab_bar: Option<bool>,
 }
 
 impl DockPanelOptions {
@@ -283,6 +316,15 @@ pub struct DockAreaProps {
     pub render_empty: Prop<Option<Renderer<DockPlacement>>>,
     /// What follows the pointer while a tab is dragged.
     pub render_drag_preview: Prop<Option<Renderer<DockTab>>>,
+    /// Optional content rendered inside each tab bar before its tabs
+    /// (safe-area inset, leading drag handle, group actions).
+    pub render_tab_bar_leading: Prop<Option<Renderer<DockGroup>>>,
+    /// Optional content rendered inside each tab bar after its tabs; fills
+    /// the remaining space in the bar (trailing drag area, zoom button).
+    pub render_tab_bar_trailing: Prop<Option<Renderer<DockGroup>>>,
+    /// Optional non-interactive backdrop placed behind each open region
+    /// (`left`, `right`, `bottom`, `center`) while no group is zoomed.
+    pub render_region_backdrop: Prop<Option<Renderer<DockPlacement>>>,
     /// The classes of each tab group's frame.
     pub group_class: Prop<Option<SharedString>>,
     /// The style of each tab group's frame.
@@ -1032,8 +1074,10 @@ fn regular_view(a: AreaCx) -> impl IntoElement {
                         .min_h(px(0.0))
                         .child(
                             view()
+                                .relative()
                                 .flex_1()
                                 .min_h(px(0.0))
+                                .child(region_backdrop(a, DockPlacement::Center))
                                 .child(region(a, DockPlacement::Center)),
                         )
                         .child(dock_frame(a, DockPlacement::Bottom)),
@@ -1246,6 +1290,7 @@ fn dock_frame(a: AreaCx, placement: DockPlacement) -> AnyElement {
                 .style_when(move || !open(), |s| s.hidden())
                 .app_class(a.props.dock_class)
                 .inline_style(a.props.dock_style)
+                .child(region_backdrop(a, placement))
                 .child(dynamic(move || {
                     let info = info.get()?;
                     a.props
@@ -1323,6 +1368,21 @@ pub(crate) fn dock_key(placement: DockPlacement) -> &'static str {
         DockPlacement::Bottom => "bottom",
         DockPlacement::Center => "center",
     }
+}
+
+fn region_backdrop(a: AreaCx, placement: DockPlacement) -> AnyElement {
+    dynamic(move || {
+        a.props.render_region_backdrop.get().map(|r| {
+            r.render(dock_key(placement), placement)
+                .absolute()
+                .inset_0()
+                .grid()
+                .grid_cols(1)
+                .grid_rows(1)
+                .pointer_events(PointerEvents::None)
+        })
+    })
+    .into_element()
 }
 
 /// How big the dock at `placement` may be in this area (tracked).

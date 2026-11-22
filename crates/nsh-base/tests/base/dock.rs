@@ -6,8 +6,8 @@
 //! The app controls the layout: what it shows is what the area reported.
 
 use nsh_base::dock::{
-    DockArea, DockAreaApi, DockAreaEvent, DockAreaLayout, DockLayout, DockNode, DockPanel,
-    DockPlacement, DockRegion, DockTab, PanelId, dock_area,
+    DockArea, DockAreaApi, DockAreaEvent, DockAreaLayout, DockGroup, DockLayout, DockNode,
+    DockPanel, DockPanelOptions, DockPlacement, DockRegion, DockTab, PanelId, dock_area,
 };
 use nsh_core::{
     Size,
@@ -775,4 +775,109 @@ fn a_compact_bottom_dock_lifted_by_the_keyboard_stays_below_the_status_bar() {
         label.bottom() <= px(844.0 - 336.0),
         "the drawer's content above the keyboard: {label:?}"
     );
+}
+
+#[component]
+fn CustomBarWorkspace() -> impl IntoElement {
+    let mut left = DockRegion::new(DockLayout::tabs().panel("sidebar"));
+    left.size = Some(px(240.0));
+    let mut right = DockRegion::new(DockLayout::tabs().panel("files").panel("git"));
+    right.size = Some(px(260.0));
+    let layout = signal(
+        DockAreaLayout::new(DockLayout::tabs().panel("center"))
+            .with_dock(DockPlacement::Left, left)
+            .with_dock(DockPlacement::Right, right),
+    );
+    let mut sidebar_opts = DockPanelOptions::new("sidebar");
+    sidebar_opts.hide_tab_bar = Some(true);
+    let mut center_opts = DockPanelOptions::new("center");
+    center_opts.hide_tab_bar = Some(true);
+    let panels = vec![sidebar_opts, center_opts];
+    let dock = dock_area()
+        .layout(move || Some(layout.get()))
+        .on_layout_change(move |next: &DockAreaLayout| layout.set(next.clone()))
+        .compact(Some(false))
+        .panels(panels)
+        .tab_bar_class("flex-row items-center h-[34px]")
+        .render_tab_bar_leading(move |group: &DockGroup| {
+            let id = format!("lead-{:?}", group.placement);
+            view()
+                .test_id(id.as_str())
+                .child(text(format!(
+                    "Lead:{:?}:{}",
+                    group.placement,
+                    group.panels.len()
+                )))
+        })
+        .render_tab_bar_trailing(move |group: &DockGroup| {
+            let id = format!("trail-{:?}", group.placement);
+            view()
+                .test_id(id.as_str())
+                .child(text(format!("Trail:{:?}", group.placement)))
+        })
+        .render_region_backdrop(move |placement: &DockPlacement| {
+            let id = format!("backdrop-{placement:?}");
+            view()
+                .test_id(id.as_str())
+                .child(text(format!("Backdrop:{placement:?}")))
+        })
+        .render_tab(|tab: &DockTab| {
+            let id = format!("ctab-{}", tab.panel);
+            view()
+                .test_id(id.as_str())
+                .child(text(format!("CTab {}", tab.panel)))
+        })
+        .render_panel(|panel: &DockPanel| {
+            let id = format!("cpanel-{}", panel.id);
+            view()
+                .flex_1()
+                .test_id(id.as_str())
+                .child(text(format!("CPanel {}", panel.id)))
+        });
+    view().w(px(1000.0)).h(px(600.0)).flex_col().child(dock.flex_1())
+}
+
+#[test]
+fn hide_tab_bar_tab_bar_slots_and_region_backdrops_work() {
+    let config = EngineConfig {
+        viewport: Size::new(px(1000.0), px(600.0)),
+        ..EngineConfig::new(Root::new::<CustomBarWorkspace>(|| ()))
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("CPanel center").unwrap();
+    // Single panels with hide_tab_bar=true fill from y=0 with no visible tab bar.
+    assert!(app.shows("CPanel sidebar"));
+    assert!(app.shows("CPanel files"));
+    assert!(app.shows("Lead:Right:2"));
+    assert!(app.shows("Trail:Right"));
+    assert!(app.shows("Backdrop:Left"));
+    assert!(app.shows("Backdrop:Center"));
+    assert!(app.shows("Backdrop:Right"));
+
+    let nodes = app.screen().layout_nodes();
+    let sidebar_panel = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("cpanel-sidebar"))
+        .expect("sidebar panel")
+        .bounds;
+    let center_panel = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("cpanel-center"))
+        .expect("center panel")
+        .bounds;
+    let files_panel = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("cpanel-files"))
+        .expect("files panel")
+        .bounds;
+    let left_backdrop = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("backdrop-Left"))
+        .expect("left backdrop")
+        .bounds;
+    assert_eq!(sidebar_panel.origin.y, px(0.0), "hidden tab bar takes 0px");
+    assert_eq!(center_panel.origin.y, px(0.0), "hidden tab bar takes 0px");
+    assert_eq!(files_panel.origin.y, px(34.0), "multi-tab group keeps 34px tab bar");
+    assert_eq!(left_backdrop.size.width, px(240.0));
+    assert_eq!(left_backdrop.size.height, px(600.0));
 }
