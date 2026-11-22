@@ -3708,6 +3708,23 @@ pub(crate) unsafe extern "C" fn mount_slot(
         unsafe { qjs::JS_FreeValue(cx, holder) };
         return throw_type(cx, "nsh: mountSlot failed to allocate wrapper view");
     };
+    // Let the internal slot wrapper fill flex/fixed slot containers (`flex_grow: 1`, `flex_shrink: 1`)
+    // while keeping `flex_basis: auto` so intrinsic-sized slots still size to their content.
+    let mut holder_style = nsh_core::Style::default();
+    holder_style.layout.flex_grow = 1.0;
+    holder_style.layout.flex_shrink = 1.0;
+    if let Err(e) = push_op(
+        cx,
+        Op::SetStyle {
+            id: holder_id,
+            style: Box::new(holder_style),
+            patch: nsh_core::StylePatch::default(),
+        },
+    ) {
+        // SAFETY: frees the unmounted holder when op quota trips.
+        unsafe { qjs::JS_FreeValue(cx, holder) };
+        return e;
+    }
     let (owner, result) = reactive::with_root(cx, || {
         // SAFETY: creating/duplicating JS values on a live context.
         let props = if unsafe { qjs::JS_IsObject(props) } {

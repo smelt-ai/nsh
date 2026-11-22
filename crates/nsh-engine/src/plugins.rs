@@ -1105,4 +1105,80 @@ mountSlot("slot", () => <View style={{ width: 10, height: 10 }} />);
         assert!(errs.is_empty(), "bundled guest errors: {errs:?}");
         assert_eq!(after_bundled.plugins, 2);
     }
+
+    #[test]
+    fn mount_slot_holder_fills_flex_containers_and_keeps_intrinsic_sizes() {
+        let shell_src = r#"
+import { mount, View } from "nsh";
+mount(() => (
+  <View style={{ width: 260, height: 600 }}>
+    <View slotTarget="top" />
+    <View slotTarget="fill" style={{ flex: 1, minHeight: 0 }} />
+  </View>
+));
+"#;
+        let plugin_src = r#"
+import { host, mountSlot, Scroll, View } from "nsh";
+mountSlot("top", () => (
+  <View style={{ height: 48 }} onLayout={(e) => host.post("layout", { slot: "top", ...e })} />
+));
+mountSlot("fill", () => (
+  <View style={{ flex: 1, minHeight: 0 }}>
+    <Scroll
+      style={{ flex: 1 }}
+      onLayout={(e) => host.post("layout", { slot: "fill", ...e })}
+    >
+      <View style={{ height: 2000 }} />
+    </Scroll>
+  </View>
+));
+"#;
+        let layouts: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let ch = HostChannel::new();
+        {
+            let layouts = layouts.clone();
+            ch.handle("layout", move |call| {
+                layouts.lock().unwrap().push(call.data().clone());
+                call.resolve(serde_json::Value::Null);
+            });
+        }
+        let sink = DummySink::default();
+        let mut cfg = EngineConfig::new(App::Js(bundle_tsx(shell_src)));
+        cfg.viewport = Size::new(Points(260.0), Points(600.0));
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        let engine = Engine::start(cfg, || DummyText, sink.clone()).expect("start engine");
+        let mut policy = Policy::default();
+        let mut declared = nsh_core::access::Capabilities::all();
+        declared.host = vec!["layout".to_owned()];
+        policy.declared = Some(declared);
+        engine.control().load_plugin(
+            PluginConfig::new("layout-plugin", bundle_tsx(plugin_src).with_policy(policy))
+                .with_host(ch),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let (tx, rx) = std::sync::mpsc::channel();
+            engine.control().snapshot_stats(move |s| {
+                let _ = tx.send(s);
+            });
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            let seen = layouts.lock().unwrap();
+            let top = seen.iter().rfind(|v| v["slot"] == "top").cloned();
+            let fill = seen.iter().rfind(|v| v["slot"] == "fill").cloned();
+            if let (Some(top), Some(fill)) = (top, fill) {
+                assert_eq!(top["bounds"]["size"]["height"].as_f64(), Some(48.0), "top={top}");
+                assert_eq!(fill["bounds"]["size"]["width"].as_f64(), Some(260.0), "fill={fill}");
+                assert_eq!(fill["bounds"]["size"]["height"].as_f64(), Some(552.0), "fill={fill}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "did not receive both slot layouts; seen={:?}, errors={:?}",
+                *seen,
+                *sink.0.lock().unwrap(),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 }
