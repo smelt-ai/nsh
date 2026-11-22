@@ -798,7 +798,7 @@ fn CustomBarWorkspace() -> impl IntoElement {
         .on_layout_change(move |next: &DockAreaLayout| layout.set(next.clone()))
         .compact(Some(false))
         .panels(panels)
-        .tab_bar_class("flex-row items-center h-[34px]")
+        .tab_bar_class("flex flex-row items-center h-[34px]")
         .render_tab_bar_leading(move |group: &DockGroup| {
             let id = format!("lead-{:?}", group.placement);
             view()
@@ -878,6 +878,12 @@ fn hide_tab_bar_tab_bar_slots_and_region_backdrops_work() {
     assert_eq!(sidebar_panel.origin.y, px(0.0), "hidden tab bar takes 0px");
     assert_eq!(center_panel.origin.y, px(0.0), "hidden tab bar takes 0px");
     assert_eq!(files_panel.origin.y, px(34.0), "multi-tab group keeps 34px tab bar");
+    assert!(
+        !nodes
+            .iter()
+            .any(|n| matches!(n.test_id.as_deref(), Some("ctab-sidebar" | "ctab-center" | "lead-Left" | "lead-Center" | "trail-Left" | "trail-Center"))),
+        "hide_tab_bar=true must not mount the tab bar or its renderers even when tab_bar_class sets display:flex"
+    );
     assert_eq!(left_backdrop.size.width, px(240.0));
     assert_eq!(left_backdrop.size.height, px(600.0));
 }
