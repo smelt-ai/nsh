@@ -544,13 +544,17 @@ pub(crate) fn prepaint(surface: &Rc<Surface>, window: &mut Window, cx: &mut App)
             continue;
         }
         let geometry = geometry(surface, &view);
+        let takes_pointer = view
+            .try_state()
+            .is_none_or(|s| s.props.pointer_events != PointerEvents::None);
         if matches!(host, HostRef::Component(_))
+            && takes_pointer
             && let Some(g) = geometry.filter(|g| g.shows())
         {
             shown.insert(id, g.visible);
         }
         unordered.push(Layer::Host(id));
-        placed.insert(id, (host, view, geometry));
+        placed.insert(id, (host, view, geometry, takes_pointer));
     }
     let mut layers = if shown.is_empty() {
         Vec::new()
@@ -567,13 +571,13 @@ pub(crate) fn prepaint(surface: &Rc<Surface>, window: &mut Window, cx: &mut App)
                 surface.native.covers.borrow_mut().push(cover);
             }
             Layer::Host(id) => {
-                let Some((host, view, geometry)) = placed.remove(&id) else {
+                let Some((host, view, geometry, takes_pointer)) = placed.remove(&id) else {
                     continue;
                 };
                 match host {
                     HostRef::Component(item) => {
                         item.deliver(window, cx);
-                        if let Some(focus) = item.prepaint(geometry, window, cx) {
+                        if let Some(focus) = item.prepaint(geometry, takes_pointer, window, cx) {
                             focused.push((id, focus));
                         }
                         if let Some(area) = shown.get(&id) {
@@ -1100,6 +1104,7 @@ impl ComponentItem {
     fn prepaint(
         &self,
         geometry: Option<Geometry>,
+        takes_pointer: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<FocusHandle> {
@@ -1117,8 +1122,9 @@ impl ComponentItem {
         };
         let (focus, element) = window.with_content_mask(Some(mask), |window| {
             // Under the component's own hitboxes: nsh's input (and the
-            // embedding app's, under the surface) stays away from its box.
-            if geometry.shows() {
+            // embedding app's, under the surface) stays away from its box,
+            // unless `pointerEvents: "none"` opts the component out of input.
+            if geometry.shows() && takes_pointer {
                 window.insert_hitbox(geometry.visible, HitboxBehavior::BlockMouse);
             }
             // Given exactly the container's size.

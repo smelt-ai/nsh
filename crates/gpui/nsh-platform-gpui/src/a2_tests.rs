@@ -1271,3 +1271,86 @@ host.post("probe", "dock.plugin.ready");
         stats.nodes, a11y_nodes
     );
 }
+
+#[gpui::test]
+fn native_component_pointer_events_none_passes_clicks_to_parent(cx: &mut TestAppContext) {
+    struct PassiveVisual;
+    impl NativeComponent for PassiveVisual {
+        fn render(&mut self, _: &mut Window, _: &mut GpuiApp) -> Option<AnyElement> {
+            Some(div().size_full().bg(gpui::rgb(0x336699)).into_any_element())
+        }
+        fn set_prop(
+            &mut self,
+            _: &str,
+            _: Option<&serde_json::Value>,
+            _: &mut Window,
+            _: &mut GpuiApp,
+        ) {
+        }
+    }
+
+    crate::set_ui_sets(vec![nsh_base::registry()]);
+    cx.executor().allow_parking();
+    let posts: Posts = Arc::default();
+    let (view, cx) =
+        cx.add_window_view(|window, cx| AppView::new(AppOptions::default(), window, cx));
+    cx.simulate_resize(size(px(320.0), px(200.0)));
+
+    let app_tsx = r#"
+import { host, mount, nativeComponent, View } from "nsh";
+const Visual = nativeComponent<{}, {}>("test.visual", { props: [], events: [] });
+mount(() => (
+  <View style={{ width: 320, height: 200, flexDirection: "row", gap: 20, padding: 10 }}>
+    <View
+      testID="row-pass"
+      role="button"
+      onPress={() => host.post("probe", "pass.clicked")}
+      style={{ width: 100, height: 100 }}
+    >
+      <Visual style={{ width: 100, height: 100, pointerEvents: "none" }} />
+    </View>
+    <View
+      testID="row-block"
+      role="button"
+      onPress={() => host.post("probe", "block.clicked")}
+      style={{ width: 100, height: 100 }}
+    >
+      <Visual style={{ width: 100, height: 100 }} />
+    </View>
+  </View>
+));
+host.post("probe", "ready");
+"#;
+
+    let host = view.read_with(cx, |v, _| v.host());
+    attach_probe(&host, &posts);
+    view.update(cx, |v, _| {
+        v.register_component("test.visual", Rc::new(|_| Box::new(PassiveVisual)));
+        v.load(App::Js(bundle_tsx(app_tsx, true, &["probe"])));
+    });
+    assert!(wait_probe(cx, &posts, "ready", Instant::now(), 5.0).is_some());
+    settle(cx, Duration::from_millis(80));
+
+    let (px_x, px_y) = view_window_center(&view, cx, "row-pass").expect("row-pass");
+    let (bx_x, bx_y) = view_window_center(&view, cx, "row-block").expect("row-block");
+
+    let t0 = Instant::now();
+    cx.simulate_click(point(px(px_x), px(px_y)), Modifiers::default());
+    assert!(
+        wait_probe(cx, &posts, "pass.clicked", t0, 3.0).is_some(),
+        "pointerEvents: none native component must pass clicks to its parent row"
+    );
+
+    let t1 = Instant::now();
+    cx.simulate_click(point(px(bx_x), px(bx_y)), Modifiers::default());
+    settle(cx, Duration::from_millis(80));
+    let blocked_fired = posts
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(tag, at)| *at >= t1 && tag == "block.clicked");
+    assert!(
+        !blocked_fired,
+        "default native component must keep owning pointer hits"
+    );
+}
