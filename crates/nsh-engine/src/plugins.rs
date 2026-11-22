@@ -1,0 +1,992 @@
+//! Sandboxed guest JS VMs sharing one engine thread and one [`nsh_core::Core`].
+//!
+//! Each loaded plugin gets its own QuickJS runtime (`Script`), heap allocator,
+//! `harden: true` sandbox, `Posts` queue, `HostChannel` and [`TenantId`] in
+//! [`nsh_core::Core`], while sharing dense ID counters ([`nsh_js::SharedIds`])
+//! and the surface's single shadow tree, overlay stack, focus chain and
+//! accessibility tree.
+
+use std::{
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use nsh_core::{
+    ApplyError, Core, EventKind, EventPayload, NodeId, Op, SHELL_TENANT, TenantId, TextEngine,
+    element::JsEvent, js::Limits, platform::Environment, time::Instant,
+};
+use rustc_hash::FxHashMap;
+
+use crate::{
+    AppError, AppErrorKind, Bundle, EngineConfig, HostChannel, Message, MountSink, State,
+    host_channel::HostAttachment,
+    script::{self, Script},
+};
+
+/// Snapshot of engine-thread counts for diagnostics and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EngineStats {
+    /// Total live nodes in [`nsh_core::Core`] (shell + all plugins).
+    pub nodes: usize,
+    /// Number of currently live guest plugin VMs.
+    pub plugins: usize,
+    /// Total wakeups executed by the engine loop since startup.
+    pub wakeups: u64,
+    /// Whether the engine currently has any timer or idle GC deadline armed.
+    pub has_deadline: bool,
+}
+
+/// Engine-level resources retained by [`crate::Driver`] so sandboxed guest
+/// plugin VMs can be spawned dynamically on the engine thread.
+pub(crate) struct PluginHostEnv<M: TextEngine + 'static> {
+    pub(crate) ui_sets: Vec<nsh_core::element::Registry>,
+    pub(crate) text_engine: Rc<M>,
+    pub(crate) stop: Arc<AtomicBool>,
+    #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+    pub(crate) app_url: nsh_core::url_scheme::AppUrlCell,
+    pub(crate) websocket: Option<Arc<dyn nsh_core::websocket::WebSocketTransport>>,
+    pub(crate) refuse_connections: Option<nsh_core::element::RefuseConnections>,
+    pub(crate) filesystem: Option<Arc<dyn nsh_core::filesystem::FileSystem>>,
+    pub(crate) data_dir: Option<std::path::PathBuf>,
+    pub(crate) wakeups: Arc<AtomicU64>,
+}
+
+impl<M: TextEngine + 'static> PluginHostEnv<M> {
+    pub(crate) fn new(
+        config: &EngineConfig,
+        text_engine: Rc<M>,
+        stop: Arc<AtomicBool>,
+        #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+        app_url: nsh_core::url_scheme::AppUrlCell,
+        wakeups: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            ui_sets: config.ui_sets.clone(),
+            text_engine,
+            stop,
+            #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+            app_url,
+            websocket: config.websocket.clone(),
+            refuse_connections: config.refuse_connections.clone(),
+            filesystem: config.filesystem.clone(),
+            data_dir: crate::data_dir(config),
+            wakeups,
+        }
+    }
+
+    pub(crate) fn wakeup_count(&self) -> u64 {
+        self.wakeups.load(Ordering::Relaxed)
+    }
+}
+
+/// Sliding window length for guest CPU throttling.
+const CPU_WINDOW: Duration = Duration::from_secs(1);
+
+/// Default per-call CPU budget for sandboxed guest plugin VMs.
+pub const DEFAULT_PLUGIN_CALL_BUDGET: Duration = Duration::from_millis(80);
+/// Default load budget for sandboxed guest plugin VMs.
+pub const DEFAULT_PLUGIN_LOAD_BUDGET: Duration = Duration::from_millis(250);
+/// Default QuickJS heap ceiling for sandboxed guest plugin VMs (64 MiB).
+pub const DEFAULT_PLUGIN_MEMORY_BYTES: usize = 64 << 20;
+/// Default core node + text-run ceiling for sandboxed guest plugin VMs.
+pub const DEFAULT_PLUGIN_MAX_NODES: usize = 10_000;
+/// Default cumulative CPU time a guest plugin may burn in one [`CPU_WINDOW`].
+pub const DEFAULT_PLUGIN_CPU_WINDOW: Duration = Duration::from_millis(250);
+
+/// Configuration for loading one sandboxed guest plugin VM into an engine.
+#[derive(Debug, Clone)]
+pub struct PluginConfig {
+    /// Opaque caller-chosen identifier (reloading the same id replaces it).
+    pub id: String,
+    /// The plugin's JS bundle and capability policy.
+    pub bundle: Bundle,
+    /// Resource ceilings for this plugin's QuickJS VM and Core node quota.
+    pub limits: Limits,
+    /// Dedicated `nsh/host` channel for this plugin.
+    pub host: HostChannel,
+    /// Maximum cumulative JS CPU time allowed inside any 1-second rolling
+    /// window (`None` disables sliding-window throttling; per-call
+    /// `limits.call_budget` still applies).
+    pub cpu_window_budget: Option<Duration>,
+}
+
+impl PluginConfig {
+    /// Creates a plugin config with hardened plugin defaults (64 MiB heap,
+    /// 80 ms per-call fuse, 250 ms/s rolling CPU budget, 10k node cap).
+    pub fn new(id: impl Into<String>, bundle: Bundle) -> Self {
+        Self {
+            id: id.into(),
+            bundle,
+            limits: Limits {
+                memory_bytes: DEFAULT_PLUGIN_MEMORY_BYTES,
+                load_budget: DEFAULT_PLUGIN_LOAD_BUDGET,
+                call_budget: DEFAULT_PLUGIN_CALL_BUDGET,
+                max_nodes: DEFAULT_PLUGIN_MAX_NODES,
+                ..Limits::default()
+            },
+            host: HostChannel::new(),
+            cpu_window_budget: Some(DEFAULT_PLUGIN_CPU_WINDOW),
+        }
+    }
+
+    /// Overrides the VM and node resource limits.
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Attaches a dedicated [`HostChannel`] for `nsh/host`.
+    pub fn with_host(mut self, host: HostChannel) -> Self {
+        self.host = host;
+        self
+    }
+
+    /// Overrides the rolling 1-second CPU budget (`None` disables it).
+    pub fn with_cpu_window_budget(mut self, budget: Option<Duration>) -> Self {
+        self.cpu_window_budget = budget;
+        self
+    }
+}
+
+/// Rolling 1-second CPU time accumulator for one guest plugin VM.
+struct CpuWindow {
+    budget: Option<Duration>,
+    window_start: Instant,
+    spent: Duration,
+}
+
+impl CpuWindow {
+    fn new(budget: Option<Duration>) -> Self {
+        Self {
+            budget,
+            window_start: Instant::now(),
+            spent: Duration::ZERO,
+        }
+    }
+
+    /// Charges `elapsed` to the current window; returns an error reason if the
+    /// plugin exceeded its rolling budget.
+    fn charge(&mut self, elapsed: Duration) -> Option<String> {
+        let budget = self.budget?;
+        let now = Instant::now();
+        if now.saturating_duration_since(self.window_start) >= CPU_WINDOW {
+            self.window_start = now;
+            self.spent = Duration::ZERO;
+        }
+        self.spent = self.spent.saturating_add(elapsed);
+        if self.spent > budget {
+            Some(format!(
+                "plugin exceeded rolling CPU budget ({} ms / {} ms window)",
+                budget.as_millis(),
+                CPU_WINDOW.as_millis()
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// One live guest plugin VM running on the engine thread.
+pub(crate) struct PluginVm {
+    pub(crate) id: String,
+    pub(crate) tenant: TenantId,
+    pub(crate) script: Script,
+    pub(crate) posts: nsh_core::element::Posts,
+    pub(crate) _host: HostAttachment,
+    pub(crate) dirty_since_gc: bool,
+    cpu: CpuWindow,
+}
+
+impl PluginVm {
+    /// Runs `f` against this guest VM and charges its elapsed time against the
+    /// rolling CPU window.
+    #[inline]
+    pub(crate) fn run_charged<R>(&mut self, f: impl FnOnce(&Script) -> R) -> R {
+        let start = Instant::now();
+        let out = f(&self.script);
+        let elapsed = start.elapsed();
+        if self.script.fatal().is_none()
+            && let Some(reason) = self.cpu.charge(elapsed)
+        {
+            self.script.stop(reason);
+        }
+        out
+    }
+}
+
+/// All live guest plugin VMs hosted inside one engine.
+pub(crate) struct Plugins {
+    vms: FxHashMap<TenantId, PluginVm>,
+    by_id: FxHashMap<String, TenantId>,
+    /// Deterministic iteration order for commits, timers and broadcasts.
+    order: Vec<TenantId>,
+    next_tenant: TenantId,
+    /// Mirrors the engine's `content_culling` setting for newly loaded plugins.
+    lazy_rows: bool,
+    #[cfg(feature = "js-core")]
+    shared_ids: nsh_js::SharedIds,
+}
+
+impl Plugins {
+    pub(crate) fn new(lazy_rows: bool) -> Self {
+        Self {
+            vms: FxHashMap::default(),
+            by_id: FxHashMap::default(),
+            order: Vec::new(),
+            next_tenant: 1,
+            lazy_rows,
+            #[cfg(feature = "js-core")]
+            shared_ids: nsh_js::SharedIds::new(),
+        }
+    }
+
+    #[cfg(feature = "js-core")]
+    pub(crate) fn shared_ids(&self) -> nsh_js::SharedIds {
+        self.shared_ids.clone()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.vms.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.vms.len()
+    }
+
+    /// Allocates the next unused non-zero [`TenantId`].
+    pub(crate) fn alloc_tenant(&mut self) -> Option<TenantId> {
+        for _ in 0..u16::MAX {
+            let candidate = self.next_tenant;
+            self.next_tenant = self.next_tenant.wrapping_add(1);
+            if self.next_tenant == SHELL_TENANT {
+                self.next_tenant = 1;
+            }
+            if candidate != SHELL_TENANT && !self.vms.contains_key(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Inserts a newly started guest VM.
+    pub(crate) fn insert(&mut self, vm: PluginVm) {
+        let tenant = vm.tenant;
+        self.by_id.insert(vm.id.clone(), tenant);
+        self.order.push(tenant);
+        self.vms.insert(tenant, vm);
+    }
+
+    /// Removes a guest VM by `id`, returning it for teardown.
+    pub(crate) fn remove_by_id(&mut self, id: &str) -> Option<PluginVm> {
+        let tenant = self.by_id.remove(id)?;
+        self.order.retain(|&t| t != tenant);
+        self.vms.remove(&tenant)
+    }
+
+    /// Removes a guest VM by `tenant`, returning it for teardown.
+    pub(crate) fn remove_tenant(&mut self, tenant: TenantId) -> Option<PluginVm> {
+        let vm = self.vms.remove(&tenant)?;
+        self.by_id.remove(&vm.id);
+        self.order.retain(|&t| t != tenant);
+        Some(vm)
+    }
+
+    pub(crate) fn get_mut(&mut self, tenant: TenantId) -> Option<&mut PluginVm> {
+        self.vms.get_mut(&tenant)
+    }
+
+    pub(crate) fn tenants(&self) -> Vec<TenantId> {
+        self.order.clone()
+    }
+
+    pub(crate) fn next_timer(&self) -> Option<Instant> {
+        self.vms
+            .values()
+            .filter_map(|vm| vm.script.next_timer())
+            .min()
+    }
+
+    pub(crate) fn wants_frame(&self) -> bool {
+        self.vms.values().any(|vm| vm.script.wants_frame())
+    }
+
+    pub(crate) fn has_posted(&self) -> bool {
+        self.vms.values().any(|vm| vm.script.has_posted())
+    }
+
+    pub(crate) fn has_dirty_gc(&self) -> bool {
+        self.vms.values().any(|vm| vm.dirty_since_gc)
+    }
+
+    pub(crate) fn dispatch_event(
+        &mut self,
+        tenant: TenantId,
+        id: NodeId,
+        event: EventKind,
+        payload: &EventPayload,
+    ) {
+        if let Some(vm) = self.vms.get_mut(&tenant) {
+            vm.run_charged(|s| s.dispatch_event(id, event, payload));
+        }
+    }
+
+    pub(crate) fn deliver(&mut self, tenant: TenantId, event: JsEvent) {
+        if let Some(vm) = self.vms.get_mut(&tenant) {
+            vm.run_charged(|s| s.deliver(event));
+        }
+    }
+
+    pub(crate) fn bind_list(&mut self, tenant: TenantId, list: NodeId, binds: &[(u32, u32)]) {
+        if let Some(vm) = self.vms.get_mut(&tenant) {
+            vm.run_charged(|s| s.bind_list(list, binds));
+        }
+    }
+
+    pub(crate) fn host_event(&mut self, tenant: TenantId, name: &str, data: nsh_core::JsonValue) {
+        if let Some(vm) = self.vms.get_mut(&tenant) {
+            vm.run_charged(|s| s.host_event(name, data));
+        }
+    }
+
+    pub(crate) fn host_reply(
+        &mut self,
+        tenant: TenantId,
+        id: u64,
+        result: Result<nsh_core::JsonValue, String>,
+    ) {
+        if let Some(vm) = self.vms.get_mut(&tenant) {
+            vm.run_charged(|s| s.host_reply(id, result));
+        }
+    }
+
+    pub(crate) fn animations_finished(
+        &mut self,
+        tenant: TenantId,
+        finished: &[nsh_core::animation::Finished],
+    ) {
+        if let Some(vm) = self.vms.get_mut(&tenant) {
+            vm.run_charged(|s| s.animations_finished(finished));
+        }
+    }
+
+    pub(crate) fn run_timers(&mut self, now: Instant) {
+        for tenant in self.tenants() {
+            if let Some(vm) = self.vms.get_mut(&tenant) {
+                if vm.script.next_timer().is_some_and(|due| due <= now) {
+                    vm.run_charged(|s| s.run_timers(now));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn run_system(&mut self) {
+        for tenant in self.tenants() {
+            if let Some(vm) = self.vms.get_mut(&tenant) {
+                vm.run_charged(Script::run_system);
+            }
+        }
+    }
+
+    pub(crate) fn run_frame(&mut self) {
+        for tenant in self.tenants() {
+            if let Some(vm) = self.vms.get_mut(&tenant)
+                && vm.script.wants_frame()
+            {
+                vm.run_charged(Script::run_frame);
+            }
+        }
+    }
+
+    pub(crate) fn run_posted(&mut self) {
+        for tenant in self.tenants() {
+            if let Some(vm) = self.vms.get_mut(&tenant)
+                && vm.script.has_posted()
+            {
+                vm.run_charged(Script::run_posted);
+            }
+        }
+    }
+
+    pub(crate) fn broadcast_environment(&mut self, env: &Environment) {
+        for tenant in self.tenants() {
+            if let Some(vm) = self.vms.get_mut(&tenant) {
+                vm.run_charged(|s| s.set_environment(env));
+            }
+        }
+    }
+
+    pub(crate) fn broadcast_displays(&mut self, displays: &[nsh_core::desktop::Display]) {
+        for tenant in self.tenants() {
+            if let Some(vm) = self.vms.get_mut(&tenant) {
+                vm.run_charged(|s| s.set_displays(displays));
+            }
+        }
+    }
+
+    pub(crate) fn broadcast_tokens(&mut self, tokens: std::sync::Arc<nsh_core::element::Tokens>) {
+        for tenant in self.tenants() {
+            if let Some(vm) = self.vms.get_mut(&tenant) {
+                let tokens = tokens.clone();
+                vm.run_charged(|s| s.set_tokens(tokens));
+            }
+        }
+    }
+
+    pub(crate) fn broadcast_theme_tokens(&mut self, theme: nsh_core::element::ThemeTokens) {
+        for tenant in self.tenants() {
+            if let Some(vm) = self.vms.get_mut(&tenant) {
+                let theme = theme.clone();
+                vm.run_charged(|s| s.set_theme_tokens(theme));
+            }
+        }
+    }
+
+    pub(crate) fn set_lazy_rows(&mut self, lazy: bool) {
+        self.lazy_rows = lazy;
+        for vm in self.vms.values() {
+            vm.script.set_lazy_rows(lazy);
+        }
+    }
+
+    /// Routes one DOM/input event to either the shell VM or the owning guest plugin.
+    #[inline]
+    pub(crate) fn route_event<M: TextEngine>(
+        &mut self,
+        script: Option<&Script>,
+        core: &Core<M>,
+        id: NodeId,
+        event: EventKind,
+        payload: &EventPayload,
+    ) {
+        let tenant = core.node_tenant(id);
+        if tenant == SHELL_TENANT {
+            if let Some(script) = script {
+                script.dispatch_event(id, event, payload);
+            }
+        } else {
+            self.dispatch_event(tenant, id, event, payload);
+        }
+    }
+
+    /// Routes a virtual list cell bind to the owning VM.
+    #[inline]
+    pub(crate) fn route_list_bind<M: TextEngine>(
+        &mut self,
+        script: Option<&Script>,
+        core: &Core<M>,
+        list: NodeId,
+        binds: &[(u32, u32)],
+    ) {
+        let tenant = core.node_tenant(list);
+        if tenant == SHELL_TENANT {
+            if let Some(script) = script {
+                script.bind_list(list, binds);
+            }
+        } else {
+            self.bind_list(tenant, list, binds);
+        }
+    }
+
+    /// Routes a core-emitted [`JsEvent`] (rows, async reply, component render)
+    /// to its owning VM(s).
+    pub(crate) fn route_js_event<M: TextEngine>(
+        &mut self,
+        script: Option<&Script>,
+        core: &mut Core<M>,
+        event: JsEvent,
+    ) {
+        match event {
+            JsEvent::Rows(ids) => {
+                if self.is_empty() {
+                    if let Some(script) = script {
+                        script.deliver(JsEvent::Rows(ids));
+                    }
+                    return;
+                }
+                let mut by_tenant: FxHashMap<TenantId, Vec<NodeId>> = FxHashMap::default();
+                for id in ids {
+                    by_tenant.entry(core.node_tenant(id)).or_default().push(id);
+                }
+                for (tenant, group) in by_tenant {
+                    if tenant == SHELL_TENANT {
+                        if let Some(script) = script {
+                            script.deliver(JsEvent::Rows(group));
+                        }
+                    } else {
+                        self.deliver(tenant, JsEvent::Rows(group));
+                    }
+                }
+            }
+            JsEvent::Reply { call, result } => {
+                let tenant = core.take_call_tenant(call);
+                let reply = JsEvent::Reply { call, result };
+                if tenant == SHELL_TENANT {
+                    if let Some(script) = script {
+                        script.deliver(reply);
+                    }
+                } else {
+                    self.deliver(tenant, reply);
+                }
+            }
+            other => {
+                let host = match &other {
+                    JsEvent::Component { host, .. }
+                    | JsEvent::Children { host, .. }
+                    | JsEvent::Render { host, .. }
+                    | JsEvent::Unrender { host, .. } => *host,
+                    _ => nsh_core::ROOT_ID,
+                };
+                let tenant = core.node_tenant(host);
+                if tenant == SHELL_TENANT {
+                    if let Some(script) = script {
+                        script.deliver(other);
+                    }
+                } else {
+                    self.deliver(tenant, other);
+                }
+            }
+        }
+    }
+
+    /// Routes completed animations to the VM(s) that started them.
+    pub(crate) fn route_animations_finished<M: TextEngine>(
+        &mut self,
+        script: Option<&Script>,
+        core: &mut Core<M>,
+        finished: Vec<nsh_core::animation::Finished>,
+    ) {
+        if self.is_empty() {
+            if let Some(script) = script {
+                script.animations_finished(&finished);
+            }
+            return;
+        }
+        let mut by_tenant: FxHashMap<TenantId, Vec<nsh_core::animation::Finished>> =
+            FxHashMap::default();
+        for f in finished {
+            let tenant = core.take_anim_tenant(f.animation);
+            by_tenant.entry(tenant).or_default().push(f);
+        }
+        for (tenant, group) in by_tenant {
+            if tenant == SHELL_TENANT {
+                if let Some(script) = script {
+                    script.animations_finished(&group);
+                }
+            } else {
+                self.animations_finished(tenant, &group);
+            }
+        }
+    }
+
+    /// Applies every op currently queued in `ops` under `tenant`, stopping only
+    /// that VM on a fatal quota or tenant-isolation error.
+    pub(crate) fn apply_ops<M: TextEngine>(
+        &mut self,
+        core: &mut Core<M>,
+        ops: &mut Vec<Op>,
+        tenant: TenantId,
+        shell: Option<&Script>,
+    ) -> usize {
+        let count = ops.len();
+        if count == 0 {
+            return 0;
+        }
+        let mut drained = ops.drain(..);
+        while let Some(op) = drained.next() {
+            let op_name = (tenant != SHELL_TENANT).then(|| op_debug_tag(&op));
+            match core.apply_as(tenant, op) {
+                Ok(()) => {}
+                Err(err) if err.is_fatal() => {
+                    core.discard_ops(drained.by_ref());
+                    let reason = match err {
+                        ApplyError::TooManyNodes(max) => {
+                            format!("the app created more than {max} nodes and was stopped")
+                        }
+                        ApplyError::TenantViolation(id) => {
+                            let kind = op_name.unwrap_or("op");
+                            format!(
+                                "plugin attempted unauthorized {kind} on node {id} and was stopped"
+                            )
+                        }
+                        other => {
+                            format!("the app sent an invalid op ({other:?}) and was stopped")
+                        }
+                    };
+                    if tenant == SHELL_TENANT {
+                        if let Some(script) = shell {
+                            script.stop(reason);
+                        }
+                    } else if let Some(vm) = self.get_mut(tenant) {
+                        vm.script.stop(reason);
+                    }
+                    break;
+                }
+                Err(err) => log::error!("invalid op: {err:?}"),
+            }
+        }
+        drop(drained);
+        crate::release_spare_ops(ops);
+        count
+    }
+
+    /// Drains and applies queued ops from every guest plugin VM under its own
+    /// `TenantId` and `Posts` queue, restoring `shell_posts` afterward.
+    pub(crate) fn apply_all_ops<M: TextEngine>(
+        &mut self,
+        core: &mut Core<M>,
+        ops: &mut Vec<Op>,
+        shell_posts: &nsh_core::element::Posts,
+    ) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+        let mut total = 0;
+        for tenant in self.tenants() {
+            let posts = {
+                let Some(vm) = self.get_mut(tenant) else {
+                    continue;
+                };
+                vm.script.take_ops(ops);
+                if ops.is_empty() {
+                    continue;
+                }
+                vm.dirty_since_gc = true;
+                vm.posts.clone()
+            };
+            core.set_posts(posts);
+            total += self.apply_ops(core, ops, tenant, None);
+        }
+        core.set_posts(shell_posts.clone());
+        total
+    }
+
+    /// Unloads a guest plugin VM by id and cleans its entire tenant subtree.
+    pub(crate) fn unload<M: TextEngine>(&mut self, id: &str, core: &mut Core<M>) {
+        if let Some(vm) = self.remove_by_id(id) {
+            teardown_vm(vm, core);
+        }
+    }
+
+    /// Runs cycle collection only on guest VMs that committed ops since their
+    /// last collection (idle guest VMs stay untouched).
+    pub(crate) fn collect_dirty_gc(&mut self) {
+        for vm in self.vms.values_mut() {
+            if vm.dirty_since_gc {
+                vm.script.collect_garbage();
+                vm.dirty_since_gc = false;
+            }
+        }
+    }
+
+    /// Tears down every guest VM whose `fatal()` is set (OOM, CPU fuse trip,
+    /// quota overrun or tenant violation), freeing its QuickJS heap and
+    /// cascading removal of all its nodes, components and animations from `core`.
+    /// Returns `true` when at least one plugin was reaped.
+    pub(crate) fn reap_stopped<M: TextEngine>(
+        &mut self,
+        core: &mut Core<M>,
+        sink: &dyn MountSink,
+    ) -> bool {
+        let stopped: Vec<TenantId> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|t| {
+                self.vms
+                    .get(t)
+                    .is_some_and(|vm| vm.script.fatal().is_some())
+            })
+            .collect();
+        if stopped.is_empty() {
+            return false;
+        }
+        for tenant in stopped {
+            if let Some(vm) = self.remove_tenant(tenant) {
+                let reason = vm.script.fatal().unwrap_or_default();
+                let message = format!("[plugin:{}] {reason}", vm.id);
+                sink.report(&AppError::new(AppErrorKind::Stopped, &message));
+                vm.posts.close();
+                drop(vm);
+                core.clear_tenant(tenant);
+            }
+        }
+        true
+    }
+
+    /// Helper for creating a guest `PluginVm` entry with its rolling CPU window.
+    pub(crate) fn make_vm(
+        id: String,
+        tenant: TenantId,
+        script: Script,
+        posts: nsh_core::element::Posts,
+        host: HostAttachment,
+        cpu_window_budget: Option<Duration>,
+    ) -> PluginVm {
+        PluginVm {
+            id,
+            tenant,
+            script,
+            posts,
+            _host: host,
+            dirty_since_gc: true,
+            cpu: CpuWindow::new(cpu_window_budget),
+        }
+    }
+}
+
+/// Loads (or replaces) a sandboxed guest plugin VM on the engine thread.
+pub(crate) fn load_plugin<M: TextEngine + 'static>(
+    state: &mut State<Rc<M>>,
+    env: &PluginHostEnv<M>,
+    sink: &Rc<dyn MountSink>,
+    plugin: PluginConfig,
+) {
+    state.plugins.unload(&plugin.id, &mut state.core);
+    let Some(tenant) = state.plugins.alloc_tenant() else {
+        log::error!(
+            "too many concurrent plugins loaded; refused `{}`",
+            plugin.id
+        );
+        return;
+    };
+    state
+        .core
+        .set_tenant_max_nodes(tenant, plugin.limits.max_nodes);
+    let posts = nsh_core::element::Posts::new();
+    let wake_tx = state.net.tx.clone();
+    posts.set_notify(Arc::new(move || {
+        let _ = wake_tx.send(Message::Wake);
+    }));
+    let tx = state.net.tx.clone();
+    let attachment = plugin.host.attach_tenant(tenant, tx.clone());
+    #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+    let system = {
+        let system_tx = tx.clone();
+        let bridge = plugin.host.bridge_tenant(tenant, tx);
+        script::SystemConfig {
+            access: plugin.bundle.policy.access(),
+            websocket: env.websocket.clone(),
+            refuse_connections: env.refuse_connections.clone(),
+            filesystem: env.filesystem.clone(),
+            updater: None,
+            app_url: env.app_url.clone(),
+            data_dir: env.data_dir.clone(),
+            paths: crate::bundle_system_paths(&plugin.bundle),
+            wake: Arc::new(move || {
+                let _ = system_tx.send(Message::Wake);
+            }),
+            host: Rc::new(bridge),
+            lazy_rows: state.plugins.lazy_rows,
+            #[cfg(feature = "js-core")]
+            shared_ids: Some(state.plugins.shared_ids()),
+            #[cfg(feature = "js-core")]
+            guest: true,
+        }
+    };
+    #[cfg(not(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32"))))]
+    let system = script::SystemConfig;
+    let Some((script, _)) = Script::start(
+        &plugin.bundle,
+        plugin.limits,
+        &env.ui_sets,
+        posts.clone(),
+        &state.environment,
+        &state.displays,
+        state.js_tokens.clone(),
+        state.core.theme_tokens(),
+        env.text_engine.clone(),
+        env.stop.clone(),
+        sink.clone(),
+        system,
+    ) else {
+        posts.close();
+        state.core.clear_tenant(tenant);
+        return;
+    };
+    if let Some(reason) = script.fatal() {
+        let message = format!("[plugin:{}] {reason}", plugin.id);
+        sink.report(&AppError::new(AppErrorKind::Stopped, &message));
+        posts.close();
+        drop(script);
+        state.core.clear_tenant(tenant);
+        return;
+    }
+    script.run_system();
+    let vm = Plugins::make_vm(
+        plugin.id,
+        tenant,
+        script,
+        posts,
+        attachment,
+        plugin.cpu_window_budget,
+    );
+    state.plugins.insert(vm);
+}
+
+/// Drops a removed plugin VM and cleans its entire [`Core`] tenant state.
+pub(crate) fn teardown_vm<M: TextEngine>(vm: PluginVm, core: &mut Core<M>) {
+    let tenant = vm.tenant;
+    vm.posts.close();
+    drop(vm);
+    core.clear_tenant(tenant);
+}
+
+/// Short op kind label for tenant-violation diagnostics.
+pub(crate) fn op_debug_tag(op: &nsh_core::Op) -> &'static str {
+    use nsh_core::Op;
+    match op {
+        Op::Create { .. } => "Create",
+        Op::CreateText { .. } => "CreateText",
+        Op::Evaluate { .. } => "Evaluate",
+        Op::Draw { .. } => "Draw",
+        Op::SetText { .. } => "SetText",
+        Op::SetStyle { .. } => "SetStyle",
+        Op::SetProp { .. } => "SetProp",
+        Op::Listen { .. } => "Listen",
+        Op::Insert { .. } => "Insert",
+        Op::Remove { .. } => "Remove",
+        Op::Placeholder { .. } => "Placeholder",
+        Op::Release { .. } => "Release",
+        Op::AttachSlot { .. } => "AttachSlot",
+        Op::DetachSlot { .. } => "DetachSlot",
+        Op::Command { .. } => "Command",
+        Op::Rust(_) => "Rust",
+        Op::RenderCanvas { .. } => "RenderCanvas",
+        Op::Animation(_) => "Animation",
+    }
+}
+
+#[cfg(all(test, feature = "js-core"))]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use nsh_core::{AttributedText, Points, Size, TextEngine, TextLayout, access::Capabilities};
+
+    use crate::{
+        App, AppError, Bundle, Engine, EngineConfig, HostChannel, MountSink, PluginConfig, Policy,
+    };
+
+    struct DummyText;
+    impl TextEngine for DummyText {
+        type Prepared = ();
+        fn prepare(&self, _: &AttributedText) -> Self::Prepared {}
+        fn measure(&self, _: &Self::Prepared, _: Option<Points>) -> Size<Points> {
+            Size::new(Points(40.0), Points(16.0))
+        }
+        fn layout(&self, _: &Self::Prepared, _: Size<Points>) -> TextLayout {
+            TextLayout(Arc::new(()))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct DummySink(Arc<Mutex<Vec<String>>>);
+    impl MountSink for DummySink {
+        fn submit(&self, _: nsh_core::MountBatch) {}
+        fn report(&self, err: &AppError) {
+            self.0.lock().unwrap().push(err.to_string());
+        }
+    }
+
+    fn bundle_tsx(code: &str) -> Bundle {
+        let compiled = nsh_bundler::compile_module("App.tsx", code, &[]).expect("compile");
+        let mut policy = Policy::default();
+        let mut declared = Capabilities::all();
+        declared.host = vec!["probe".into()];
+        policy.declared = Some(declared);
+        Bundle::source(compiled).with_policy(policy)
+    }
+
+    #[test]
+    fn guest_100_mount_slot_ops_never_touch_root() {
+        let shell_tsx = r#"
+import { host, mount, Scroll, Text, View } from "nsh";
+const ROWS = Array.from({ length: 100 }, (_, i) => i);
+function Shell() {
+  host.post("probe", "shell.ready");
+  return (
+    <Scroll style={{ flex: 1 }}>
+      {ROWS.map((i) => (
+        <View testID={`row-${i}`} style={{ flexDirection: "column", width: 760 }}>
+          <View style={{ height: 16 }}><Text>{`Session ${i}`}</Text></View>
+          <View slotTarget={`row:${i}`} style={{ flexDirection: "row", gap: 4 }} />
+        </View>
+      ))}
+    </Scroll>
+  );
+}
+mount(Shell);
+"#;
+        let plugin_a_tsx = r##"
+import { host, mountSlot, signal, Text, View } from "nsh";
+const expanded = Array.from({ length: 100 }, () => signal(false));
+for (let i = 0; i < 100; i++) {
+  mountSlot(`row:${i}`, () => (
+    <View
+      testID={`pa-badge-${i}`}
+      onPress={() => host.post("probe", `pa.click.${i}`)}
+      style={{ width: 120, height: expanded[i]() ? 76 : 20, backgroundColor: "#224466" }}
+    >
+      <Text>{expanded[i]() ? `Expanded ${i}` : `Tag ${i}`}</Text>
+    </View>
+  ));
+}
+host.on("toggle", (d: any) => {
+  expanded[d.row].set(!expanded[d.row]());
+});
+host.post("probe", "pa.ready");
+"##;
+        let sink = DummySink::default();
+        let mut cfg = EngineConfig::new(App::Js(bundle_tsx(shell_tsx)));
+        cfg.content_culling = true;
+        cfg.ui_sets = vec![nsh_base::registry()];
+        cfg.viewport = Size::new(Points(800.0), Points(600.0));
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        let engine = Engine::start(cfg, || DummyText, sink.clone()).expect("engine");
+        engine.control().set_content_culling(false);
+        engine
+            .control()
+            .resize(Size::new(Points(800.0), Points(600.0)));
+        engine.control().set_displays(vec![]);
+        let (tx0, rx0) = std::sync::mpsc::channel();
+        engine.control().snapshot_stats(move |s| {
+            let _ = tx0.send(s);
+        });
+        let _ = rx0
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("stats0");
+
+        let plugin_b_tsx = r##"
+import { host, mountSlot, Text, View } from "nsh";
+mountSlot("row:42", () => (
+  <View testID="pb-badge-42" onPress={() => host.post("probe", "pb.click.42")} style={{ width: 80, height: 20 }}>
+    <Text>Git</Text>
+  </View>
+));
+host.post("probe", "pb.ready");
+"##;
+        engine.control().load_plugin(
+            PluginConfig::new("plugin-a", bundle_tsx(plugin_a_tsx)).with_host(HostChannel::new()),
+        );
+        engine.control().load_plugin(
+            PluginConfig::new("plugin-b", bundle_tsx(plugin_b_tsx)).with_host(HostChannel::new()),
+        );
+        let mut env2 = nsh_core::platform::Environment::default();
+        env2.os = nsh_core::platform::Os::MacOs;
+        env2.window = Size::new(Points(800.0), Points(600.0));
+        engine.control().set_environment(env2);
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine.control().snapshot_stats(move |s| {
+            let _ = tx.send(s);
+        });
+        let stats = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("stats");
+        let errors = sink.0.lock().unwrap().clone();
+        assert!(errors.is_empty(), "errors: {errors:?}, stats={stats:?}");
+        assert_eq!(stats.plugins, 2, "stats={stats:?}");
+    }
+}

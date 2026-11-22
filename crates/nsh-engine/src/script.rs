@@ -24,6 +24,13 @@ pub(crate) struct SystemConfig {
     /// come near (`EngineConfig::content_culling`).
     #[cfg_attr(not(feature = "js-core"), allow(dead_code))]
     pub(crate) lazy_rows: bool,
+    /// Shared dense ID counters for VMs sharing one [`nsh_core::Core`].
+    #[cfg(feature = "js-core")]
+    pub(crate) shared_ids: Option<nsh_js::SharedIds>,
+    /// True for sandboxed guest plugin VMs (mounts via `mountSlot`, trips fuse
+    /// permanently on CPU budget overrun).
+    #[cfg(feature = "js-core")]
+    pub(crate) guest: bool,
 }
 
 #[cfg(not(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32"))))]
@@ -102,6 +109,9 @@ mod imp {
                 ui_sets: ui_sets.to_vec(),
                 posts,
                 base_url: bundle.base_url.as_deref().map(str::to_owned),
+                shared_ids: system.shared_ids,
+                guest: system.guest,
+                stop_on_budget_trip: system.guest,
             };
             let mut host = match Host::with_options(options) {
                 Ok(host) => host,
