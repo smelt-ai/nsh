@@ -3813,6 +3813,11 @@ unsafe extern "C" fn setup(
     {
         crate::env::set_app_info(cx, &json);
     }
+    // Guest plugin VMs inherit the shell's theme, status bar and appearance
+    // rather than mutating `ROOT_ID` during bundler prologue setup.
+    if dom(cx).guest {
+        return UNDEFINED;
+    }
     let root = dom(cx).root.get();
     for (i, name) in ["tailwindTheme", "uiTheme"].into_iter().enumerate() {
         let v = arg(argc, argv, i);
@@ -3833,7 +3838,11 @@ unsafe extern "C" fn setup(
         crate::env::take_theme(cx, &json);
     }
     // What this runtime cannot read (a newer NSH's) is left out.
-    let status_bar = string_arg(cx, arg(argc, argv, 3))
+    let status_bar_arg = arg(argc, argv, 3);
+    // SAFETY: an inline tag check.
+    let status_bar = unsafe { qjs::JS_IsString(status_bar_arg) }
+        .then(|| string_arg(cx, status_bar_arg))
+        .flatten()
         .and_then(|json| serde_json::from_str(&json).ok())
         .map(|v| nsh_core::StatusBarSetting::from_json(&v));
     if let Some(setting) = status_bar

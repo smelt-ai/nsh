@@ -1073,5 +1073,36 @@ host.on("poke", () => { throw new Error("cb-boom"); });
             assert_eq!(errs[0].kind, crate::AppErrorKind::Uncaught);
             assert_eq!(errs[0].plugin.as_deref(), Some("uncaught"));
         }
+
+        // 4. Full rolldown bundle (with `_$setup` prologue) in a guest VM never touches ROOT_ID.
+        sink.0.lock().unwrap().clear();
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-guest-bundle-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("nsh.json"), "{}").unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            r#"import { mountSlot, View } from "nsh";
+mountSlot("slot", () => <View style={{ width: 10, height: 10 }} />);
+"#,
+        )
+        .unwrap();
+        let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+            entry: dir.join("App.tsx"),
+            ..Default::default()
+        })
+        .expect("rolldown bundle");
+        let _ = std::fs::remove_dir_all(&dir);
+        engine.control().load_plugin(PluginConfig::new(
+            "bundled",
+            Bundle::source(bundled.code),
+        ));
+        let after_bundled = stats_of();
+        let errs = sink.0.lock().unwrap().clone();
+        assert!(errs.is_empty(), "bundled guest errors: {errs:?}");
+        assert_eq!(after_bundled.plugins, 2);
     }
 }
