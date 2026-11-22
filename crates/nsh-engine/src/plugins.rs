@@ -708,7 +708,10 @@ impl Plugins {
             if let Some(vm) = self.remove_tenant(tenant) {
                 let reason = vm.script.fatal().unwrap_or_default();
                 let message = format!("[plugin:{}] {reason}", vm.id);
-                sink.report(&AppError::new(AppErrorKind::Stopped, &message));
+                sink.report(
+                    &AppError::new(AppErrorKind::Stopped, &message)
+                        .with_plugin(Some(vm.id.clone())),
+                );
                 vm.posts.close();
                 drop(vm);
                 core.clear_tenant(tenant);
@@ -785,6 +788,8 @@ pub(crate) fn load_plugin<M: TextEngine + 'static>(
             shared_ids: Some(state.plugins.shared_ids()),
             #[cfg(feature = "js-core")]
             guest: true,
+            #[cfg(feature = "js-core")]
+            plugin_id: Some(plugin.id.clone()),
         }
     };
     #[cfg(not(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32"))))]
@@ -809,7 +814,9 @@ pub(crate) fn load_plugin<M: TextEngine + 'static>(
     };
     if let Some(reason) = script.fatal() {
         let message = format!("[plugin:{}] {reason}", plugin.id);
-        sink.report(&AppError::new(AppErrorKind::Stopped, &message));
+        sink.report(
+            &AppError::new(AppErrorKind::Stopped, &message).with_plugin(Some(plugin.id.clone())),
+        );
         posts.close();
         drop(script);
         state.core.clear_tenant(tenant);
@@ -883,11 +890,11 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct DummySink(Arc<Mutex<Vec<String>>>);
+    struct DummySink(Arc<Mutex<Vec<AppError>>>);
     impl MountSink for DummySink {
         fn submit(&self, _: nsh_core::MountBatch) {}
         fn report(&self, err: &AppError) {
-            self.0.lock().unwrap().push(err.to_string());
+            self.0.lock().unwrap().push(err.clone());
         }
     }
 
@@ -988,5 +995,83 @@ host.post("probe", "pb.ready");
         let errors = sink.0.lock().unwrap().clone();
         assert!(errors.is_empty(), "errors: {errors:?}, stats={stats:?}");
         assert_eq!(stats.plugins, 2, "stats={stats:?}");
+    }
+
+    #[test]
+    fn guest_errors_tag_plugin_id_and_cleanup_failed_load() {
+        let shell_tsx = r#"
+import { mount, View } from "nsh";
+mount(() => <View slotTarget="slot" style={{ width: 100, height: 40 }} />);
+"#;
+        let sink = DummySink::default();
+        let mut cfg = EngineConfig::new(App::Js(bundle_tsx(shell_tsx)));
+        cfg.viewport = Size::new(Points(200.0), Points(100.0));
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        let engine = Engine::start(cfg, || DummyText, sink.clone()).expect("engine");
+        let stats_of = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            engine.control().snapshot_stats(move |s| {
+                let _ = tx.send(s);
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("stats")
+        };
+        let baseline = stats_of();
+        assert_eq!(baseline.plugins, 0);
+
+        // 1. Top-level throw: reports Load tagged with plugin id and tears down partial slot nodes.
+        let bad_load = r#"
+import { mountSlot, View } from "nsh";
+mountSlot("slot", () => <View style={{ width: 20, height: 20 }} />);
+throw new Error("top-boom");
+"#;
+        engine
+            .control()
+            .load_plugin(PluginConfig::new("broken-load", bundle_tsx(bad_load)));
+        let after_bad = stats_of();
+        assert_eq!(after_bad.plugins, 0);
+        assert_eq!(after_bad.nodes, baseline.nodes);
+        {
+            let errs = sink.0.lock().unwrap();
+            assert_eq!(errs.len(), 1, "errors: {errs:?}");
+            assert_eq!(errs[0].kind, crate::AppErrorKind::Load);
+            assert_eq!(errs[0].plugin.as_deref(), Some("broken-load"));
+        }
+
+        // 2. Top-level infinite loop: reports a single Stopped error tagged with plugin id.
+        sink.0.lock().unwrap().clear();
+        let looper = r#"for (;;) {}"#;
+        let mut looper_cfg = PluginConfig::new("looper", bundle_tsx(looper));
+        looper_cfg.limits.load_budget = std::time::Duration::from_millis(40);
+        engine.control().load_plugin(looper_cfg);
+        let after_loop = stats_of();
+        assert_eq!(after_loop.plugins, 0);
+        {
+            let errs = sink.0.lock().unwrap();
+            assert_eq!(errs.len(), 1, "errors: {errs:?}");
+            assert_eq!(errs[0].kind, crate::AppErrorKind::Stopped);
+            assert_eq!(errs[0].plugin.as_deref(), Some("looper"));
+        }
+
+        // 3. Uncaught callback exception: reports Uncaught tagged with plugin id; plugin stays alive.
+        sink.0.lock().unwrap().clear();
+        let uncaught = r#"
+import { host } from "nsh";
+host.on("poke", () => { throw new Error("cb-boom"); });
+"#;
+        let ch = HostChannel::new();
+        engine
+            .control()
+            .load_plugin(PluginConfig::new("uncaught", bundle_tsx(uncaught)).with_host(ch.clone()));
+        assert_eq!(stats_of().plugins, 1);
+        ch.send("poke", serde_json::Value::Null).unwrap();
+        let after_uncaught = stats_of();
+        assert_eq!(after_uncaught.plugins, 1);
+        {
+            let errs = sink.0.lock().unwrap();
+            assert_eq!(errs.len(), 1, "errors: {errs:?}");
+            assert_eq!(errs[0].kind, crate::AppErrorKind::Uncaught);
+            assert_eq!(errs[0].plugin.as_deref(), Some("uncaught"));
+        }
     }
 }

@@ -2499,6 +2499,8 @@ impl<M: TextEngine + 'static> Driver<M> {
                         shared_ids: Some(shell_shared_ids),
                         #[cfg(feature = "js-core")]
                         guest: false,
+                        #[cfg(feature = "js-core")]
+                        plugin_id: None,
                     }
                 };
                 #[cfg(not(any(
