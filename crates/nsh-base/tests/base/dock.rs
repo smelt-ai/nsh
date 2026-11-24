@@ -93,6 +93,13 @@ fn with_two_docks() -> DockAreaLayout {
     )
 }
 
+fn with_outline() -> DockAreaLayout {
+    two_groups().with_dock(
+        DockPlacement::Right,
+        DockRegion::new(DockLayout::tabs().panel("outline")),
+    )
+}
+
 fn with_files() -> DockAreaLayout {
     two_groups().with_dock(
         DockPlacement::Left,
@@ -237,6 +244,10 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
                 .child(button(
                     "toggle-bottom",
                     Box::new(|a| a.toggle_dock(DockPlacement::Bottom)),
+                ))
+                .child(button(
+                    "toggle-right",
+                    Box::new(|a| a.toggle_dock(DockPlacement::Right)),
                 ))
                 .child(button(
                     "zoom-a",
@@ -426,31 +437,53 @@ fn a_dock_opens_and_closes_and_keeps_its_panels() {
     app.wait_for("Panel files").unwrap();
 }
 
-#[test]
-fn a_closed_dock_slides_out_at_its_size_and_the_center_takes_its_place() {
-    // Closing slides the dock past the area's edge rather than leaving it
-    // out of the layout: its panels stay laid out at the dock's size (and
-    // so slide in from there), while the center takes the whole width.
-    let mut app = start(with_files(), 1000.0);
-    app.wait_for("Panel files").unwrap();
+/// Closing the dock that shows `panel` (its toggle `toggle`) slides it past
+/// the area's edge rather than leaving it out of the layout: its panel
+/// stays laid out at the dock's size (and so slides in from there), while
+/// the center's `measure` (of the sizes of its panels) grows by the dock's
+/// 200; opening gives the dock its place back.
+fn assert_slides(
+    layout: DockAreaLayout,
+    panel: &str,
+    toggle: &str,
+    measure: fn(&std::collections::BTreeMap<String, (f32, f32)>) -> f32,
+) {
+    let shown = format!("Panel {panel}");
+    let mut app = start(layout, 1000.0);
+    app.wait_for(&shown).unwrap();
     app.wait(std::time::Duration::from_millis(100)).unwrap();
     let open = sizes(&app);
-    let center = |s: &std::collections::BTreeMap<String, (f32, f32)>| s["a"].0 + s["c"].0;
-    assert_eq!(open["files"].0, 200.0, "{open:?}");
 
-    app.press("id:toggle-left").unwrap();
-    app.wait_for_gone("Panel files", std::time::Duration::from_secs(5))
+    app.press(toggle).unwrap();
+    app.wait_for_gone(&shown, std::time::Duration::from_secs(5))
         .unwrap();
     app.wait(std::time::Duration::from_millis(100)).unwrap();
     let closed = sizes(&app);
-    assert_eq!(closed["files"], open["files"], "{closed:?}");
-    assert_eq!(center(&closed), center(&open) + 200.0, "{closed:?}");
+    assert_eq!(closed[panel], open[panel], "{panel}: {closed:?}");
+    assert_eq!(
+        measure(&closed),
+        measure(&open) + 200.0,
+        "{panel}: {closed:?}"
+    );
 
-    app.press("id:toggle-left").unwrap();
-    app.wait_for("Panel files").unwrap();
+    app.press(toggle).unwrap();
+    app.wait_for(&shown).unwrap();
     app.wait(std::time::Duration::from_millis(100)).unwrap();
     let reopened = sizes(&app);
-    assert_eq!(center(&reopened), center(&open), "{reopened:?}");
+    assert_eq!(measure(&reopened), measure(&open), "{panel}: {reopened:?}");
+}
+
+#[test]
+fn a_closed_side_dock_slides_out_at_its_size_and_the_center_takes_its_place() {
+    let width = |s: &std::collections::BTreeMap<String, (f32, f32)>| s["a"].0 + s["c"].0;
+    assert_slides(with_files(), "files", "id:toggle-left", width);
+    assert_slides(with_outline(), "outline", "id:toggle-right", width);
+}
+
+#[test]
+fn a_closed_bottom_dock_slides_out_at_its_size_and_the_center_takes_its_place() {
+    let height = |s: &std::collections::BTreeMap<String, (f32, f32)>| s["a"].1;
+    assert_slides(with_two_docks(), "terminal", "id:toggle-bottom", height);
 }
 
 /// A method naming a tab or panel the layout does not have runs at the
