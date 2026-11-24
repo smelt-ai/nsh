@@ -160,8 +160,9 @@ struct PopoverProps {
 }
 
 /// A popover whose popup fades for 200 ms between its look and its
-/// starting and ending looks, with its lifecycle and the side it went on
-/// on screen.
+/// starting and ending looks (its starting look a little less transparent
+/// above its trigger: `data-[side=top]:`), with its lifecycle and the side
+/// it went on on screen.
 #[component]
 fn PopoverScreen(props: PopoverProps) -> impl IntoElement {
     let life = signal(Vec::<&str>::new());
@@ -175,7 +176,9 @@ fn PopoverScreen(props: PopoverProps) -> impl IntoElement {
         .child(
             popover()
                 .popup_class("transition-opacity duration-200")
-                .popup_starting_class(looks.then(|| SharedString::from("opacity-0")))
+                .popup_starting_class(
+                    looks.then(|| SharedString::from("opacity-0 data-[side=top]:opacity-30")),
+                )
                 .popup_ending_class(looks.then(|| SharedString::from("opacity-0")))
                 .on_open(move || life.update(|l| l.push("open")))
                 .on_close(move || life.update(|l| l.push("close")))
@@ -218,6 +221,40 @@ fn a_popover_has_its_starting_look_in_its_first_frame() {
         1.0,
         "its look from its first frame on"
     );
+}
+
+/// It comes in once the core placed it, from its starting look on the side
+/// it went on (placed in the commit that made it, before its first frame):
+/// flipped above a trigger with no room below, its `data-[side=top]:`
+/// look; below one, not.
+#[test]
+fn a_popover_comes_in_from_the_side_it_went_on() {
+    let sided = |styles: &[f32]| styles.iter().position(|o| (o - 0.3).abs() < 1e-3);
+    let mut app = start(
+        Root::new::<PopoverScreen>(|| PopoverProps {
+            looks: true,
+            low: true,
+        }),
+        false,
+    );
+    app.app.press("id:trigger").unwrap();
+    app.app.wait_for("Body").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    let styles = app.popup_styles("body");
+    assert_eq!(
+        sided(&styles),
+        Some(0),
+        "placed before its first frame: made with its look above: {styles:?}"
+    );
+    assert_eq!(styles.last(), Some(&1.0), "then its look: {styles:?}");
+
+    let mut app = popover_app(true, false);
+    app.app.press("id:trigger").unwrap();
+    app.app.wait_for("Body").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    let styles = app.popup_styles("body");
+    assert_eq!(sided(&styles), None, "below its trigger: {styles:?}");
+    assert_eq!(styles.last(), Some(&1.0));
 }
 
 #[test]
