@@ -426,6 +426,33 @@ fn a_dock_opens_and_closes_and_keeps_its_panels() {
     app.wait_for("Panel files").unwrap();
 }
 
+#[test]
+fn a_closed_dock_slides_out_at_its_size_and_the_center_takes_its_place() {
+    // Closing slides the dock past the area's edge rather than leaving it
+    // out of the layout: its panels stay laid out at the dock's size (and
+    // so slide in from there), while the center takes the whole width.
+    let mut app = start(with_files(), 1000.0);
+    app.wait_for("Panel files").unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    let open = sizes(&app);
+    let center = |s: &std::collections::BTreeMap<String, (f32, f32)>| s["a"].0 + s["c"].0;
+    assert_eq!(open["files"].0, 200.0, "{open:?}");
+
+    app.press("id:toggle-left").unwrap();
+    app.wait_for_gone("Panel files", std::time::Duration::from_secs(5))
+        .unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    let closed = sizes(&app);
+    assert_eq!(closed["files"], open["files"], "{closed:?}");
+    assert_eq!(center(&closed), center(&open) + 200.0, "{closed:?}");
+
+    app.press("id:toggle-left").unwrap();
+    app.wait_for("Panel files").unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    let reopened = sizes(&app);
+    assert_eq!(center(&reopened), center(&open), "{reopened:?}");
+}
+
 /// A method naming a tab or panel the layout does not have runs at the
 /// commit, so it cannot throw: it leaves the layout as it is (and logs).
 #[test]
