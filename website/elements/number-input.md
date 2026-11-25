@@ -15,6 +15,37 @@ decimals, and stop at `min` and `max`; leaving the field holds a typed number to
 between the app's `prefix` and `suffix`, and the increment button (or the field between them and a column with both
 buttons, `controlsRight`), and the app styles each part and fills the buttons.
 
+```tsx tabs
+import { mount, signal, Text } from "nsh";
+import { NumberInput } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+function App() {
+  const tickets = signal<number | null>(2);
+  return (
+    <NumberInput
+      value={tickets()}
+      onChange={({ value }) => tickets.set(value)}
+      min={1}
+      max={10}
+      accessibilityLabel="Tickets"
+      class="h-8 flex-row overflow-hidden rounded-lg border border-input bg-field focus-within:outline-2 focus-within:outline-ring"
+      inputClass="flex-1 text-center text-foreground"
+      decrementButtonClass="w-8 items-center justify-center enabled:hover:bg-accent active:bg-muted disabled:opacity-40"
+      incrementButtonClass="w-8 items-center justify-center enabled:hover:bg-accent active:bg-muted disabled:opacity-40"
+      decrementButton={<Text>−</Text>}
+      incrementButton={<Text>+</Text>}
+    />
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <App />
+  </Window>
+));
+```
+
 ```rust tabs
 use nsh_base::{number_input, theme};
 use nsh_core::prelude::*;
@@ -37,32 +68,6 @@ fn tickets(count: Signal<Option<f64>>) -> impl IntoElement {
         .decrement_button(text("−"))
         .increment_button(text("+"))
 }
-```
-
-```tsx tabs
-import { mount, signal, Text } from "nsh";
-import { NumberInput } from "nsh/base";
-
-function App() {
-  const tickets = signal<number | null>(2);
-  return (
-    <NumberInput
-      value={tickets()}
-      onChange={({ value }) => tickets.set(value)}
-      min={1}
-      max={10}
-      accessibilityLabel="Tickets"
-      class="h-8 flex-row overflow-hidden rounded-lg border border-input bg-field focus-within:outline-2 focus-within:outline-ring"
-      inputClass="flex-1 text-center text-foreground"
-      decrementButtonClass="w-8 items-center justify-center enabled:hover:bg-accent active:bg-muted disabled:opacity-40"
-      incrementButtonClass="w-8 items-center justify-center enabled:hover:bg-accent active:bg-muted disabled:opacity-40"
-      decrementButton={<Text>−</Text>}
-      incrementButton={<Text>+</Text>}
-    />
-  );
-}
-
-mount(App);
 ```
 
 `NumberInput` comes from [`nsh/base`](../modules/nsh-base.md), the `nsh-base` crate in Rust. In Rust, `number_input()`

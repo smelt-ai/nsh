@@ -36,6 +36,13 @@ use crate::{App, AppOptions, AppView, Bundle, NativeComponent, view::NshView};
 
 type Posts = Arc<Mutex<Vec<(String, Instant)>>>;
 
+fn inline_options() -> AppOptions {
+    AppOptions {
+        inline_root: true,
+        ..AppOptions::default()
+    }
+}
+
 fn bundle_tsx(code: &str, harden: bool, host_names: &[&str]) -> Bundle {
     let sets = [nsh_base::registry().into()];
     let compiled = nsh_bundler::compile_module("App.tsx", code, &sets).expect("compile TSX");
@@ -268,8 +275,7 @@ impl NativeComponent for TerminalStub {
     }
 }
 
-#[gpui::test]
-fn a2_verify_all_gates(cx: &mut TestAppContext) {
+pub(crate) fn a2_verify_all_gates(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     crate::set_ui_sets(vec![nsh_base::registry()]);
 
@@ -286,7 +292,7 @@ fn a2_verify_all_gates(cx: &mut TestAppContext) {
 fn gate_1a_100_dynamic_row_slots(cx: &mut TestAppContext) {
     let posts = Posts::default();
     let (view, cx) =
-        cx.add_window_view(|window, cx| AppView::new(AppOptions::default(), window, cx));
+        cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
     cx.simulate_resize(size(px(800.0), px(600.0)));
 
     let shell_tsx = r#"
@@ -478,6 +484,9 @@ host.post("probe", "pb.ready");
         r43_after.1 - r43_before.1,
         r99_after.1 - r99_before.1
     );
+    view.update(cx, |v, _| v.stop());
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
 }
 
 // -----------------------------------------------------------------------------
@@ -486,7 +495,7 @@ host.post("probe", "pb.ready");
 fn gate_1b_cross_plugin_popover_focus_ime_a11y(cx: &mut TestAppContext) {
     let posts = Posts::default();
     let (view, cx) =
-        cx.add_window_view(|window, cx| AppView::new(AppOptions::default(), window, cx));
+        cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
     cx.simulate_resize(size(px(800.0), px(600.0)));
 
     let shell_tsx = r##"
@@ -690,6 +699,9 @@ host.post("probe", "pop.ready");
     println!(
         "A2 GATE-1B PASS: cross-plugin Popover escaped 40x40 clip (action at {ax:.0},{ay:.0}), Tab/Shift-Tab crossed Shell<->Plugin<->Popover, Chinese IME committed '你好', pressOutside closed Popover + reached Shell, unified AccessKit built {a11y_count} nodes"
     );
+    view.update(cx, |v, _| v.stop());
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
 }
 
 // -----------------------------------------------------------------------------
@@ -700,7 +712,7 @@ fn gate_2_isolation_and_recovery(cx: &mut TestAppContext) {
     let posts = Posts::default();
     let paints = Arc::new(AtomicU64::new(0));
     let (view, cx) =
-        cx.add_window_view(|window, cx| AppView::new(AppOptions::default(), window, cx));
+        cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
     cx.simulate_resize(size(px(800.0), px(600.0)));
 
     let paints_clone = paints.clone();
@@ -1003,6 +1015,9 @@ host.post("probe", "b.up");
         "A2 GATE-2 PASS: main-thread paint during hang={main_thread_ms:.2}ms, click-b during 80ms hang={click_during_hang_ms:.1}ms, post-hang click={post_hang_ms:.1}ms, slow-burn CPU window tripped in {slow_trip_ms:.0}ms, 64MB OOM reaped in {oom_reap_ms:.0}ms (nodes {}->{}->{}), prototype clean, max_nodes quota enforced",
         baseline.nodes, with_a.nodes, baseline.nodes
     );
+    view.update(cx, |v, _| v.stop());
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
 }
 
 // -----------------------------------------------------------------------------
@@ -1011,7 +1026,7 @@ host.post("probe", "b.up");
 fn gate_3_idle_20_plugins(cx: &mut TestAppContext) {
     let posts = Posts::default();
     let (view, cx) =
-        cx.add_window_view(|window, cx| AppView::new(AppOptions::default(), window, cx));
+        cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
     cx.simulate_resize(size(px(800.0), px(600.0)));
 
     let slots: String = (0..20)
@@ -1067,9 +1082,9 @@ host.post("probe", "idle.up.{idx}");"#
         rss_reports.push((target, rss_mb() - rss_base, thread_count()));
     }
 
-    // Let the engine sit completely quiet past IDLE_GC_INTERVAL (1s) + IDLE_GC_QUIET (0.3s)
-    // so the one-shot idle GC finishes without SnapshotStats resetting `last_active`.
-    std::thread::sleep(Duration::from_millis(1500));
+    // Let the engine sit completely quiet past IDLE_GC_INTERVAL (2s) + 20 * IDLE_GC_STEP (250ms) = 7s
+    // so incremental per-VM idle GC drains all 21 VMs without SnapshotStats resetting `last_active`.
+    std::thread::sleep(Duration::from_millis(8000));
     cx.run_until_parked();
     let stats_idle = wait_stats(&view, cx);
     assert_eq!(stats_idle.plugins, 20);
@@ -1101,6 +1116,9 @@ host.post("probe", "idle.up.{idx}");"#
             .map(|(n, mb, th)| format!("{n}:+{mb:.1}MB/{th}th"))
             .collect::<Vec<_>>()
     );
+    view.update(cx, |v, _| v.stop());
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
 }
 
 // -----------------------------------------------------------------------------
@@ -1109,7 +1127,7 @@ host.post("probe", "idle.up.{idx}");"#
 fn gate_4_dock_area_frame_cost(cx: &mut TestAppContext) {
     let posts = Posts::default();
     let (view, cx) =
-        cx.add_window_view(|window, cx| AppView::new(AppOptions::default(), window, cx));
+        cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
     cx.simulate_resize(size(px(1440.0), px(900.0)));
 
     let shell_tsx = r##"
@@ -1270,10 +1288,12 @@ host.post("probe", "dock.plugin.ready");
         "A2 GATE-4 BENCH: DockArea + 100-row list + plugin slots (core_nodes={}, a11y_nodes={}): paint p50={p50_paint:.2}ms p95={p95_paint:.2}ms max={max_paint:.2}ms | paint+a11y p50={p50_a11y:.2}ms p95={p95_a11y:.2}ms max={max_a11y:.2}ms",
         stats.nodes, a11y_nodes
     );
+    view.update(cx, |v, _| v.stop());
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
 }
 
-#[gpui::test]
-fn native_component_pointer_events_none_passes_clicks_to_parent(cx: &mut TestAppContext) {
+pub(crate) fn native_component_pointer_events_none_passes_clicks_to_parent(cx: &mut TestAppContext) {
     struct PassiveVisual;
     impl NativeComponent for PassiveVisual {
         fn render(&mut self, _: &mut Window, _: &mut GpuiApp) -> Option<AnyElement> {
@@ -1293,7 +1313,7 @@ fn native_component_pointer_events_none_passes_clicks_to_parent(cx: &mut TestApp
     cx.executor().allow_parking();
     let posts: Posts = Arc::default();
     let (view, cx) =
-        cx.add_window_view(|window, cx| AppView::new(AppOptions::default(), window, cx));
+        cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
     cx.simulate_resize(size(px(320.0), px(200.0)));
 
     let app_tsx = r#"
@@ -1353,4 +1373,7 @@ host.post("probe", "ready");
         !blocked_fired,
         "default native component must keep owning pointer hits"
     );
+    view.update(cx, |v, _| v.stop());
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
 }

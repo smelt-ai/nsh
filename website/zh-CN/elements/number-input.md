@@ -12,6 +12,37 @@ demo: el-number-input
 `NumberInput` 没有自己的颜色、尺寸、边框、图标或文字。它由减少按钮、夹在应用的 `prefix` 和 `suffix` 之间的输入框、增加按钮组成（或用 `controlsRight` 变成夹在两者之间的输入框和一列放着两个按钮的控件列），
 应用为每个部件设置样式并填充按钮内容。
 
+```tsx tabs
+import { mount, signal, Text } from "nsh";
+import { NumberInput } from "nsh/base";
+import { Window } from "nsh/desktop";
+
+function App() {
+  const tickets = signal<number | null>(2);
+  return (
+    <NumberInput
+      value={tickets()}
+      onChange={({ value }) => tickets.set(value)}
+      min={1}
+      max={10}
+      accessibilityLabel="Tickets"
+      class="h-8 flex-row overflow-hidden rounded-lg border border-input bg-field focus-within:outline-2 focus-within:outline-ring"
+      inputClass="flex-1 text-center text-foreground"
+      decrementButtonClass="w-8 items-center justify-center enabled:hover:bg-accent active:bg-muted disabled:opacity-40"
+      incrementButtonClass="w-8 items-center justify-center enabled:hover:bg-accent active:bg-muted disabled:opacity-40"
+      decrementButton={<Text>−</Text>}
+      incrementButton={<Text>+</Text>}
+    />
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <App />
+  </Window>
+));
+```
+
 ```rust tabs
 use nsh_base::{number_input, theme};
 use nsh_core::prelude::*;
@@ -34,32 +65,6 @@ fn tickets(count: Signal<Option<f64>>) -> impl IntoElement {
         .decrement_button(text("−"))
         .increment_button(text("+"))
 }
-```
-
-```tsx tabs
-import { mount, signal, Text } from "nsh";
-import { NumberInput } from "nsh/base";
-
-function App() {
-  const tickets = signal<number | null>(2);
-  return (
-    <NumberInput
-      value={tickets()}
-      onChange={({ value }) => tickets.set(value)}
-      min={1}
-      max={10}
-      accessibilityLabel="Tickets"
-      class="h-8 flex-row overflow-hidden rounded-lg border border-input bg-field focus-within:outline-2 focus-within:outline-ring"
-      inputClass="flex-1 text-center text-foreground"
-      decrementButtonClass="w-8 items-center justify-center enabled:hover:bg-accent active:bg-muted disabled:opacity-40"
-      incrementButtonClass="w-8 items-center justify-center enabled:hover:bg-accent active:bg-muted disabled:opacity-40"
-      decrementButton={<Text>−</Text>}
-      incrementButton={<Text>+</Text>}
-    />
-  );
-}
-
-mount(App);
 ```
 
 `NumberInput` 来自 [`nsh/base`](../modules/nsh-base.md)，在 Rust 中是 `nsh-base` crate。在 Rust 中，`number_input()` 创建一个数字输入框，每个属性一个

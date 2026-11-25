@@ -476,7 +476,6 @@ impl AppView {
             clipboard: None,
             host: options.host.clone(),
             picker: None,
-            speech: None,
             audio: None,
             windows: None,
             login_item: self.login_item(&options),
@@ -569,6 +568,8 @@ fn initial_environment() -> Environment {
         color_scheme: ColorScheme::Light,
         os: Os::Windows,
         idiom: Idiom::Desktop,
+        // `SetClipboardData` says whether it took the write.
+        clipboard_write_result: true,
         canvas_render: true,
         file_requests: true,
         notifications: true,
@@ -761,14 +762,9 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     crate::linking::attach(view.surface());
     install_shortcuts(&view);
     view.place_main_window(&launch, kept);
-    // nsh.json `window.defaultVisible: false`: the window is made and the
-    // app runs in it, unseen, until it shows it (a tray app).
-    if !held {
-        if launch.visible_at_launch() {
-            view.show();
-        } else {
-            log::info!("the main window starts hidden (nsh.json window.defaultVisible: false)");
-        }
+    // The host never shows: the app opens the windows it declares.
+    if !held && launch.visible_at_launch() {
+        view.show();
     }
     let code = crate::window::run_loop();
     view.stop();

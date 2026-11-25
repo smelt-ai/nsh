@@ -647,6 +647,9 @@ impl Plugins {
                         ApplyError::TooManyNodes(max) => {
                             format!("the app created more than {max} nodes and was stopped")
                         }
+                        ApplyError::TooDeep(max) => {
+                            format!("the app nested views more than {max} deep and was stopped")
+                        }
                         ApplyError::TenantViolation(id) => {
                             let kind = op_name.unwrap_or("op");
                             format!(
