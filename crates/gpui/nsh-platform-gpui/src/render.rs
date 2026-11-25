@@ -738,6 +738,39 @@ pub(crate) fn root_matrix(view: &NshView, origin: (f32, f32)) -> Mat4 {
     }
 }
 
+/// `world` for a scroll view's content, moved by under half a device pixel
+/// so the content lands on whole device pixels whatever the scroll offset
+/// (a trackpad scrolls by fractions of a point), as GPUI's own scroll layers
+/// snap theirs: the content's cached layers are then reused as it scrolls
+/// instead of drawn again at each new fraction, and text keeps its place on
+/// the pixel grid. Hit testing keeps the exact offset; the two differ by
+/// less than a pixel. Zoomed content and transformed views draw as they are.
+fn snap_scrolled_content(scale: f32, state: &crate::view::ViewState, world: Mat4) -> Mat4 {
+    let Some(scroll) = state.scroll.as_ref() else {
+        return world;
+    };
+    if scroll.zooms() || scroll.zoom != 1.0 {
+        return world;
+    }
+    let Some((tx, ty)) = crate::layer_cache::is_pure_translation(&world) else {
+        return world;
+    };
+    let offset = scroll.origin();
+    // Where a child at the content's origin lands.
+    let x = if scroll.mirrored {
+        tx + state.frame.size.width.0 + offset.x.0
+    } else {
+        tx - offset.x.0
+    };
+    let y = ty - offset.y.0;
+    let snap = |at: f32| (at * scale).round() / scale - at;
+    let (dx, dy) = (snap(x), snap(y));
+    if dx == 0.0 && dy == 0.0 {
+        return world;
+    }
+    Mat4::new().translate(dx, dy).then(&world)
+}
+
 /// Draws what `view` draws and its subtree at `world` (set on the
 /// context): the content's shadow, shadows and background, the content
 /// clipped to the bounds, the border,
@@ -781,10 +814,11 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
     }
     let natives = state.natives.clone();
     let culled = clip && cx.culled();
+    let content_world = snap_scrolled_content(cx.scale, &state, world);
     drop(state);
     if !culled {
         view.with_children(|children| {
-            crate::layer_cache::paint_children_with_cache(cx, view, world, children);
+            crate::layer_cache::paint_children_with_cache(cx, view, content_world, children);
         });
     }
     cx.set_transform(world);

@@ -345,6 +345,19 @@ fn meets_threshold(
     node_count >= MIN_LAYER_NODES || has_canvas || (text_count >= 2 && node_count >= 2)
 }
 
+/// Where content drawn at `at` (points, window coordinates) lands relative
+/// to a layer composited at `origin`, in 1/64 device pixels. GPUI captures
+/// a layer's content where it is drawn and composites its tiles at the
+/// layer origin rounded to whole device pixels, while text is placed on the
+/// device pixel grid by where it is drawn: a layer moved by part of a pixel
+/// (a scroll by a trackpad's fractional delta) is reused only when its
+/// content still lands where drawing it again would put it.
+#[inline]
+fn device_offset(scale: f32, at: f32, origin: Pixels) -> i32 {
+    let offset = at * scale - (f32::from(origin) * scale).round();
+    (offset * 64.0).round() as i32
+}
+
 #[inline]
 fn snap_rect_outward(x0: f32, y0: f32, x1: f32, y1: f32) -> Option<(f32, f32, f32, f32)> {
     let l = x0.floor();
@@ -460,8 +473,8 @@ pub(crate) fn try_paint_cached_subtree(cx: &mut DrawCx<'_>, view: &NshView, worl
     hasher.write_u64(view.revision());
     hasher.write_u32(cx.opacity.to_bits());
     hasher.write_u8(u8::from(cx.dark));
-    hasher.write_u32((tx - f32::from(layer_bounds.origin.x)).to_bits());
-    hasher.write_u32((ty - f32::from(layer_bounds.origin.y)).to_bits());
+    hasher.write_i32(device_offset(cx.scale, tx, layer_bounds.origin.x));
+    hasher.write_i32(device_offset(cx.scale, ty, layer_bounds.origin.y));
     let revision = hasher.finish();
 
     view.set_had_cached_layer(true);
@@ -657,8 +670,8 @@ fn flush_run(
     for entry in run.iter() {
         hasher.write_u64(entry.child.uid());
         hasher.write_u64(entry.child.revision());
-        hasher.write_u32((entry.tx - f32::from(layer_bounds.origin.x)).to_bits());
-        hasher.write_u32((entry.ty - f32::from(layer_bounds.origin.y)).to_bits());
+        hasher.write_i32(device_offset(cx.scale, entry.tx, layer_bounds.origin.x));
+        hasher.write_i32(device_offset(cx.scale, entry.ty, layer_bounds.origin.y));
     }
     let revision = hasher.finish();
 
