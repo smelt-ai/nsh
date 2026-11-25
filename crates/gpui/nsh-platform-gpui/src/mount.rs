@@ -292,6 +292,7 @@ impl Mounter {
             MountItem::Overflow { id, extent } => {
                 if let Some(view) = &self.get(*id) {
                     view.state_mut().overflow = *extent;
+                    view.bump_revision();
                 }
             }
             MountItem::Appearance { appearance } => {

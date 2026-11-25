@@ -1376,6 +1376,25 @@ pub(crate) struct ImageState {
     owner: (u64, NodeId),
     /// The placeholder and the image as last drawn turned.
     turned: RefCell<[turn::Turned; 2]>,
+    /// True if the last paint fell back to a stand-in texture while an exact
+    /// variant was still building on a worker.
+    pending_variant: Cell<bool>,
+    /// Last painted placeholder and main textures kept alive on the view so
+    /// cached layer captures never outlive their sprite atlas entries.
+    last_textures: RefCell<[Option<Rc<Texture>>; 2]>,
+}
+
+impl ImageState {
+    /// True when this image is static and settled (no animated playback,
+    /// fade-in, deferred/in-flight decode, or pending variant).
+    pub(crate) fn is_cacheable(&self) -> bool {
+        self.playback.is_none()
+            && self.fade.is_none()
+            && self.load.is_none()
+            && self.placeholder_load.is_none()
+            && !self.deferred
+            && !self.pending_variant.get()
+    }
 }
 
 /// Where an animation is in its timeline: pure bookkeeping, in monotonic
@@ -1593,11 +1612,14 @@ pub(crate) fn set(
             image.load = None;
             image.fade = None;
             image.playback = None;
+            image.pending_variant.set(false);
+            image.last_textures.borrow_mut()[1] = None;
         }
         if !same_placeholder {
             image.placeholder = None;
             image.placeholder_lease = Lease::none();
             image.placeholder_load = None;
+            image.last_textures.borrow_mut()[0] = None;
         }
     }
     view.changed();
@@ -1629,6 +1651,7 @@ pub(crate) fn set(
             i.generation == generation
         });
         if current {
+            view.bump_revision();
             start(&surface, &view);
         }
     });
@@ -2063,9 +2086,18 @@ fn draw_one(
             return;
         }
     }
+    let exact = look == Look::default()
+        || picture
+            .variants
+            .borrow()
+            .iter()
+            .any(|v| v.look == look && v.texture.is_some());
     let Some(texture) = texture_for(picture, look, blur_px, image.owner.0) else {
+        image.pending_variant.set(true);
         return;
     };
+    image.pending_variant.set(!exact);
+    image.last_textures.borrow_mut()[slot] = Some(texture.clone());
     // Its atlas copy counts in its entry once drawn.
     if Rc::ptr_eq(&texture, &picture.texture) && !picture.drawn.replace(true) {
         picture.count(picture.bytes() as isize);

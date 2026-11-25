@@ -219,6 +219,25 @@ impl CanvasState {
         }
     }
 
+    /// True when this canvas has no pending async rasterization, partial damage,
+    /// or unloading bitmaps, so its output can safely be captured into a GPU
+    /// cached layer.
+    pub(crate) fn is_cacheable(&self) -> bool {
+        if self.drawing.is_none() {
+            return true;
+        }
+        if self.inflight.get().is_some()
+            || self.images.values().any(Option::is_none)
+            || self.damage.get().is_some()
+        {
+            return false;
+        }
+        self.cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|recorded| recorded.version == self.version)
+    }
+
     /// The value of animated value slot `k`, as damage scans read it.
     fn slot(args: &[Option<AnimationValue>], k: u16) -> f32 {
         args.get(k as usize)

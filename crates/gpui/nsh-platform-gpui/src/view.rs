@@ -18,8 +18,9 @@
 //! drawn in one pass, so damage is the window.
 
 use std::{
-    cell::{Ref, RefCell, RefMut},
+    cell::{Cell, Ref, RefCell, RefMut},
     rc::{Rc, Weak},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 // The scroll position, extent and motion of a `ViewKind::Scroll` view.
@@ -314,15 +315,35 @@ impl ViewState {
     }
 }
 
+static NEXT_UID: AtomicU64 = AtomicU64::new(1);
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+
 /// Called when a view of the tree changed: the root's surface draws again.
 pub(crate) type Invalidate = Rc<dyn Fn()>;
 
 struct Node {
+    uid: u64,
+    revision: Cell<u64>,
+    stable: Cell<(u64, u64, u32)>,
+    cache_info: Cell<Option<(u64, crate::layer_cache::SubtreeCacheInfo)>>,
+    has_cached_layer: Cell<bool>,
+    cached_runs: RefCell<Vec<u64>>,
     state: RefCell<ViewState>,
     parent: RefCell<Weak<Node>>,
     children: RefCell<Vec<NshView>>,
     /// Set on a surface's root only.
     invalidate: RefCell<Option<Invalidate>>,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        if self.has_cached_layer.get() {
+            crate::layer_cache::enqueue_removed(crate::layer_cache::subtree_layer_id(self.uid));
+        }
+        for id in self.cached_runs.borrow().iter().copied() {
+            crate::layer_cache::enqueue_removed(gpui::CachedLayerId::new(id));
+        }
+    }
 }
 
 /// The view of one node (a cheap, reference-counted handle).
@@ -350,11 +371,94 @@ impl NshView {
     /// A new, detached view of node `id`.
     pub(crate) fn new(id: NodeId, kind: ViewKind) -> Self {
         NshView(Rc::new(Node {
+            uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
+            revision: Cell::new(NEXT_REVISION.fetch_add(1, Ordering::Relaxed)),
+            stable: Cell::new((0, 0, 0)),
+            cache_info: Cell::new(None),
+            has_cached_layer: Cell::new(false),
+            cached_runs: RefCell::new(Vec::new()),
             state: RefCell::new(ViewState::new(id, kind)),
             parent: RefCell::new(Weak::new()),
             children: RefCell::new(Vec::new()),
             invalidate: RefCell::new(None),
         }))
+    }
+
+    /// Stable process-unique view instance identifier (monotonic across node id recycling).
+    pub(crate) fn uid(&self) -> u64 {
+        self.0.uid
+    }
+
+    /// Monotonic subtree revision bumped on any change in this view or its descendants.
+    pub(crate) fn revision(&self) -> u64 {
+        self.0.revision.get()
+    }
+
+    /// Records a paint pass for this view and returns the count of consecutive
+    /// earlier paint passes that saw the exact same revision.
+    pub(crate) fn observe_stability(&self, paint_pass: u64) -> u32 {
+        let rev = self.0.revision.get();
+        let (last_pass, last_rev, streak) = self.0.stable.get();
+        if last_pass == paint_pass {
+            return streak;
+        }
+        let next = if last_rev == rev {
+            streak.saturating_add(1)
+        } else {
+            0
+        };
+        self.0.stable.set((paint_pass, rev, next));
+        next
+    }
+
+    /// Returns memoized [`crate::layer_cache::SubtreeCacheInfo`] if it matches
+    /// this view's current revision.
+    pub(crate) fn cached_info(&self) -> Option<crate::layer_cache::SubtreeCacheInfo> {
+        let (rev, info) = self.0.cache_info.get()?;
+        (rev == self.0.revision.get()).then_some(info)
+    }
+
+    /// Memoizes [`crate::layer_cache::SubtreeCacheInfo`] for this view's current revision.
+    pub(crate) fn set_cached_info(&self, info: crate::layer_cache::SubtreeCacheInfo) {
+        self.0.cache_info.set(Some((self.0.revision.get(), info)));
+    }
+
+    /// Marks whether this view currently owns an active single-subtree cached layer.
+    pub(crate) fn set_had_cached_layer(&self, active: bool) {
+        self.0.has_cached_layer.set(active);
+    }
+
+    /// Takes and clears whether this view owned a single-subtree cached layer.
+    pub(crate) fn take_had_cached_layer(&self) -> bool {
+        self.0.has_cached_layer.replace(false)
+    }
+
+    /// Takes active static sibling run layer ids owned by this container.
+    pub(crate) fn take_cached_runs(&self) -> Vec<u64> {
+        if self.0.cached_runs.borrow().is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut *self.0.cached_runs.borrow_mut())
+    }
+
+    /// Stores active static sibling run layer ids owned by this container.
+    pub(crate) fn set_cached_runs(&self, runs: Vec<u64>) {
+        if runs.is_empty() && self.0.cached_runs.borrow().is_empty() {
+            return;
+        }
+        *self.0.cached_runs.borrow_mut() = runs;
+    }
+
+    /// Immediately removes any cached layers owned by this view from `window`.
+    pub(crate) fn release_cached_layers(&self, window: &mut gpui::Window) {
+        if self.0.has_cached_layer.replace(false) {
+            window.remove_cached_layer(crate::layer_cache::subtree_layer_id(self.0.uid));
+        }
+        if !self.0.cached_runs.borrow().is_empty() {
+            for id in self.0.cached_runs.borrow_mut().drain(..) {
+                window.remove_cached_layer(gpui::CachedLayerId::new(id));
+            }
+        }
     }
 
     /// Its state.
@@ -397,8 +501,11 @@ impl NshView {
     /// Something it draws changed: its surface draws again (if it is in
     /// one).
     pub(crate) fn changed(&self) {
+        let rev = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         let mut node = self.0.clone();
         loop {
+            node.revision.set(rev);
+            node.cache_info.set(None);
             let parent = node.parent.borrow().upgrade();
             match parent {
                 Some(p) => node = p,
@@ -408,6 +515,22 @@ impl NshView {
         let invalidate = node.invalidate.borrow().clone();
         if let Some(f) = invalidate {
             f();
+        }
+    }
+
+    /// Bumps revision and clears memoized cache info up the ancestor chain
+    /// without triggering an extra surface invalidation.
+    pub(crate) fn bump_revision(&self) {
+        let rev = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
+        let mut node = self.0.clone();
+        loop {
+            node.revision.set(rev);
+            node.cache_info.set(None);
+            let parent = node.parent.borrow().upgrade();
+            match parent {
+                Some(p) => node = p,
+                None => break,
+            }
         }
     }
 

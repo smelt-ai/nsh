@@ -323,6 +323,8 @@ fn windows(cx: &mut TestAppContext) {
     // SMELT: Architecture A2 multi-tenant + pointerEvents: none suites share `crate::rt`.
     crate::a2_tests::a2_verify_all_gates(cx);
     crate::a2_tests::native_component_pointer_events_none_passes_clicks_to_parent(cx);
+    // Layer 2: GPU tile-cached layers for static sibling runs & subtrees.
+    static_sibling_run_caches_while_sibling_animates_and_invalidates_on_change(cx);
 }
 
 /// These cases exercise window state or attributes through `currentWindow()`.
@@ -2443,8 +2445,7 @@ mount(App);
 fn what_is_drawn_over_a_native_component_takes_the_pointer(cx: &mut TestAppContext) {
     let code = nsh_bundler::compile_module("App.tsx", OVER_COMPONENT, &[]).unwrap();
     let log = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
-    let (view, cx) =
-        cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
     let component_log = log.clone();
     view.update(cx, |view, _| {
         view.register_component(
@@ -2583,8 +2584,7 @@ mount(App);
 fn a_press_on_a_native_component_closes_a_popover(cx: &mut TestAppContext) {
     let code = nsh_bundler::compile_module("App.tsx", POPOVER_OVER_COMPONENT, &[]).unwrap();
     let log = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
-    let (view, cx) =
-        cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
     let component_log = log.clone();
     view.update(cx, |view, _| {
         view.register_component(
@@ -2642,6 +2642,151 @@ fn a_press_on_a_native_component_closes_a_popover(cx: &mut TestAppContext) {
     );
     heard(cx, "closed");
     assert!(log.borrow().iter().any(|line| line == "press under"));
+    view.update(cx, |view, _| view.stop());
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+const LAYER_CACHE_APP: &str = r##"
+import { mount, nativeComponent, signal, Text, View } from "nsh";
+
+const Pad = nativeComponent<{ name: string; heard?: string }, {}>("test.pad", { props: ["name", "heard"], events: [] });
+const ROWS = [0, 1, 2, 3, 4, 5];
+
+function App() {
+  const pulse = signal(0);
+  const label = signal("Static 0");
+  const showRows = signal(true);
+  const heard = signal("ready");
+
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      <View
+        role="button"
+        onPress={() => {
+          const next = pulse() + 1;
+          pulse.set(next);
+          heard.set(`pulse ${next}`);
+        }}
+        style={{
+          width: 300,
+          height: 30,
+          backgroundColor: pulse() % 2 === 0 ? "#114488" : "#884411",
+        }}
+      >
+        <Text>Pulse {pulse()}</Text>
+      </View>
+      <View
+        role="button"
+        onPress={() => {
+          label.set("Updated 0");
+          heard.set("mutated");
+        }}
+        style={{ width: 140, height: 30, backgroundColor: "#eeeeee" }}
+      />
+      <View
+        role="button"
+        onPress={() => {
+          showRows.set(false);
+          heard.set("unmounted");
+        }}
+        style={{ width: 140, height: 30, backgroundColor: "#dddddd" }}
+      />
+      {showRows() ? (
+        <View style={{ width: 320, height: 260 }}>
+          {ROWS.map((i) => (
+            <View key={i} style={{ width: 300, height: 36, backgroundColor: "#223344" }}>
+              <Text>{i === 0 ? label() : `Static ${i}`}</Text>
+            </View>
+          ))}
+          <Pad name="sibling" heard={heard()} style={{ width: 300, height: 40 }} />
+        </View>
+      ) : (
+        <Pad name="sibling" heard={heard()} style={{ width: 300, height: 40 }} />
+      )}
+    </View>
+  );
+}
+mount(App);
+"##;
+
+fn static_sibling_run_caches_while_sibling_animates_and_invalidates_on_change(
+    cx: &mut TestAppContext,
+) {
+    let code = nsh_bundler::compile_module("App.tsx", LAYER_CACHE_APP, &[]).unwrap();
+    let log = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    let component_log = log.clone();
+    view.update(cx, |view, _| {
+        view.register_component(
+            "test.pad",
+            Rc::new(move |_| {
+                Box::new(Pad {
+                    log: component_log.clone(),
+                    name: String::new(),
+                })
+            }),
+        );
+        view.load(App::Js(Bundle::source(code)));
+    });
+    let draw_frame = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    };
+    let wait_msg = |cx: &mut VisualTestContext, wanted: &str| {
+        wait_until_window(cx, wanted, |cx| {
+            draw_frame(cx);
+            log.borrow().iter().any(|line| line == wanted)
+        });
+    };
+
+    wait_msg(cx, "ready");
+    // Step through several pulses of the top button so the 6 static sibling rows
+    // surpass STABLE_FRAMES, populate the GPU cached layer, and hit cache while
+    // the sibling button and native Pad change on every step.
+    let none = gpui::Modifiers::default();
+    let at = |x: f32, y: f32| gpui::point(gpui::px(x), gpui::px(y));
+    for step in 1..=5 {
+        cx.simulate_click(at(50.0, 15.0), none);
+        wait_msg(cx, &format!("pulse {step}"));
+    }
+    let stats_hit = view.read_with(cx, |v, _| v.surface().last_layer_cache_stats.get());
+    assert!(
+        stats_hit.0 >= 1 && stats_hit.1 == 0,
+        "expected static sibling run cache hit with 0 misses after warmup, got {stats_hit:?}"
+    );
+
+    // Mutate Row 0 inside the static sibling run: cache must invalidate cleanly.
+    cx.simulate_click(at(50.0, 45.0), none);
+    wait_msg(cx, "mutated");
+    // Next pulse re-stabilizes and hits cache again.
+    for step in 6..=9 {
+        cx.simulate_click(at(50.0, 15.0), none);
+        wait_msg(cx, &format!("pulse {step}"));
+    }
+    let stats_rehit = view.read_with(cx, |v, _| v.surface().last_layer_cache_stats.get());
+    assert!(
+        stats_rehit.0 >= 1 && stats_rehit.1 == 0,
+        "expected static sibling run to re-cache after mutation, got {stats_rehit:?}"
+    );
+
+    // Native component (Hosted) right after the cached sibling run must still be
+    // placed and receive pointer events normally.
+    log.borrow_mut().clear();
+    cx.simulate_click(at(50.0, 315.0), none);
+    wait_msg(cx, "press sibling");
+
+    // Unmount the cached container: retired layer ids must flush cleanly.
+    cx.simulate_click(at(50.0, 75.0), none);
+    wait_msg(cx, "unmounted");
+    draw_frame(cx);
+    draw_frame(cx);
+    let stats_after_unmount = view.read_with(cx, |v, _| v.surface().last_layer_cache_stats.get());
+    assert_eq!(stats_after_unmount, (0, 0));
+
     view.update(cx, |view, _| view.stop());
     cx.update(|window, _| window.remove_window());
     cx.run_until_parked();
