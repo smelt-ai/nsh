@@ -786,7 +786,12 @@ fn spawn(job: Job) {
         }
         tx
     });
-    let _ = tx.send(job);
+    let surface = job.surface;
+    if tx.send(job).is_ok() {
+        sent(surface);
+    } else {
+        log::error!("canvas threads gone");
+    }
 }
 
 /// Rasterizes and uploads `job` (a worker), handing it to its canvas.
@@ -836,15 +841,130 @@ fn rasterize(job: Job) {
     });
 }
 
+/// The longest a canvas that landed waits for the others in flight on its
+/// surface (ms): about a frame of an animation paced to 30 Hz, so a slow
+/// one does not hold the rest back by more than that.
+const LANDING_WAIT_MS: u64 = 33;
+
+/// A surface's canvases rasterizing and landed ([`spawn`], [`deliver`]).
+#[derive(Default)]
+struct Landings {
+    /// Jobs sent and not landed yet.
+    inflight: u32,
+    /// Canvases landed and not drawn yet.
+    landed: Vec<nsh_core::NodeId>,
+    /// A timer draws `landed` after [`LANDING_WAIT_MS`].
+    timed: bool,
+}
+
+thread_local! {
+    /// By surface key: canvases changed by one animation tick land on
+    /// their own, the workers taking turns; drawn as they land, a tick of
+    /// many canvases costs frames that each show part of it.
+    static LANDINGS: RefCell<FxHashMap<u64, Landings>> = RefCell::default();
+}
+
+/// A job for a canvas of `surface` was sent to a worker.
+fn sent(surface: u64) {
+    LANDINGS.with(|l| l.borrow_mut().entry(surface).or_default().inflight += 1);
+}
+
+/// What a landing does next ([`Landings::land`]).
+#[derive(Debug, PartialEq)]
+enum Next {
+    /// None is in flight: draw the canvases landed.
+    Draw,
+    /// Others are in flight: a timer draws them ([`LANDING_WAIT_MS`]).
+    Wait,
+    /// A timer is set already, or nothing is to be drawn.
+    Nothing,
+}
+
+impl Landings {
+    /// A job landed (`id` when its canvas is drawn again).
+    fn land(&mut self, id: Option<nsh_core::NodeId>) -> Next {
+        self.inflight = self.inflight.saturating_sub(1);
+        self.landed.extend(id);
+        if self.landed.is_empty() {
+            Next::Nothing
+        } else if self.inflight == 0 {
+            Next::Draw
+        } else if !std::mem::replace(&mut self.timed, true) {
+            Next::Wait
+        } else {
+            Next::Nothing
+        }
+    }
+
+    /// The canvases landed, to draw now.
+    fn take(&mut self) -> Vec<nsh_core::NodeId> {
+        self.timed = false;
+        std::mem::take(&mut self.landed)
+    }
+
+    /// Nothing left to track.
+    fn done(&self) -> bool {
+        self.inflight == 0 && self.landed.is_empty() && !self.timed
+    }
+}
+
+/// A job of `surface` landed (`id` when its canvas is drawn again): the
+/// canvases landed are drawn once none is in flight, or after
+/// [`LANDING_WAIT_MS`].
+fn landed(surface: u64, id: Option<nsh_core::NodeId>) {
+    let next = LANDINGS.with(|l| {
+        let mut l = l.borrow_mut();
+        let batch = l.entry(surface).or_default();
+        let next = batch.land(id);
+        if batch.done() {
+            l.remove(&surface);
+        }
+        next
+    });
+    match next {
+        Next::Draw => draw_landed(surface),
+        Next::Wait => crate::rt::after_ms(LANDING_WAIT_MS, move || draw_landed(surface)),
+        Next::Nothing => {}
+    }
+}
+
+/// Draws the canvases of `surface` landed so far.
+fn draw_landed(surface: u64) {
+    let landed = LANDINGS.with(|l| {
+        let mut l = l.borrow_mut();
+        let batch = l.get_mut(&surface)?;
+        let landed = batch.take();
+        if batch.done() {
+            l.remove(&surface);
+        }
+        Some(landed)
+    });
+    let (Some(landed), Some(surface)) = (landed, Surface::by_key(surface)) else {
+        return;
+    };
+    for id in landed {
+        if let Some(view) = surface.view(id) {
+            view.changed();
+        }
+    }
+}
+
 /// A worker's rasterization of canvas `id` is done (main thread).
 fn deliver(surface: u64, id: nsh_core::NodeId, recorded: Recorded) {
+    let redraw = apply(surface, id, recorded);
+    landed(surface, redraw.then_some(id));
+}
+
+/// Takes in a worker's rasterization of canvas `id`; true when it is to be
+/// drawn again.
+fn apply(surface: u64, id: nsh_core::NodeId, recorded: Recorded) -> bool {
     let Some(view) = Surface::by_key(surface).and_then(|s| s.view(id)) else {
-        return;
+        return false;
     };
     {
         let mut state = view.state_mut();
         let Some(c) = state.canvas.as_mut() else {
-            return;
+            return false;
         };
         c.landed(recorded.version);
         let newer = c
@@ -854,9 +974,7 @@ fn deliver(surface: u64, id: nsh_core::NodeId, recorded: Recorded) {
             .is_none_or(|r| r.version < recorded.version);
         if !newer {
             // Drawn again to ask for the latest, if it is not this.
-            drop(state);
-            view.changed();
-            return;
+            return true;
         }
         // Values that moved while it was made: their areas are made again.
         if recorded.version == c.version
@@ -883,7 +1001,7 @@ fn deliver(surface: u64, id: nsh_core::NodeId, recorded: Recorded) {
         }
         *c.cache.get_mut() = Some(recorded);
     }
-    view.changed();
+    true
 }
 
 /// The rectangle to rasterize for `key` (device pixels from the pixel the
@@ -3361,6 +3479,34 @@ mod tests {
 
     fn close(a: Pt, b: Pt) -> bool {
         (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6
+    }
+
+    #[test]
+    fn canvases_landing_while_others_are_in_flight_are_drawn_together() {
+        let id = |n: nsh_core::NodeId| n;
+        let mut batch = Landings::default();
+        batch.inflight = 3;
+        // The first to land waits for the rest, a timer bounding the wait.
+        assert_eq!(batch.land(Some(id(1))), Next::Wait);
+        assert_eq!(batch.land(Some(id(2))), Next::Nothing);
+        // The last draws them all, once.
+        assert_eq!(batch.land(Some(id(3))), Next::Draw);
+        assert_eq!(batch.take(), vec![id(1), id(2), id(3)]);
+        assert!(batch.done());
+
+        // A slow one: the timer draws what landed, the slow one comes later.
+        batch.inflight = 2;
+        assert_eq!(batch.land(Some(id(1))), Next::Wait);
+        assert_eq!(batch.take(), vec![id(1)]);
+        assert!(!batch.done());
+        assert_eq!(batch.land(Some(id(2))), Next::Draw);
+        assert_eq!(batch.take(), vec![id(2)]);
+        assert!(batch.done());
+
+        // A landing not drawn again (its canvas gone) only counts.
+        batch.inflight = 1;
+        assert_eq!(batch.land(None), Next::Nothing);
+        assert!(batch.done());
     }
 
     const IDENTITY: Affine = Affine {
