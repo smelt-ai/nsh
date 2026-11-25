@@ -147,7 +147,7 @@ pub(crate) fn subtree_info(view: &NshView) -> SubtreeCacheInfo {
         return info;
     }
 
-    let (hidden, clips, mut bounds, mut has_uncacheable, text_count_self, has_canvas_self) = {
+    let (clips, mut bounds, mut has_uncacheable, text_count_self, has_canvas_self) = {
         let state = view.state();
         if state.style.hidden || state.concealed || state.opacity() <= 0.0 {
             let empty = SubtreeCacheInfo::EMPTY;
@@ -158,11 +158,8 @@ pub(crate) fn subtree_info(view: &NshView) -> SubtreeCacheInfo {
         let bounds = self_local_bounds(&state);
         let text = u32::from(state.text.is_some());
         let canvas = state.canvas.as_ref().is_some_and(|c| c.drawing.is_some());
-        (false, state.clips(), bounds, uncacheable, text, canvas)
+        (state.clips(), bounds, uncacheable, text, canvas)
     };
-    if hidden {
-        return SubtreeCacheInfo::EMPTY;
-    }
 
     let mut node_count = 1u32;
     let mut text_count = text_count_self;
@@ -404,6 +401,9 @@ fn inflate_bounds(bounds: Bounds<Pixels>, margin: f32) -> Bounds<Pixels> {
 /// completely clipped away); returns `false` when caller should paint directly.
 pub(crate) fn try_paint_cached_subtree(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) -> bool {
     if cx.in_cached_capture {
+        if view.take_had_cached_layer() {
+            cx.window.remove_cached_layer(subtree_layer_id(view.uid()));
+        }
         return false;
     }
     let streak = view.observe_stability(cx.paint_pass);
@@ -452,6 +452,7 @@ pub(crate) fn try_paint_cached_subtree(cx: &mut DrawCx<'_>, view: &NshView, worl
     let visual = crate::render::bounds(tx + lx, ty + ly, w, h);
     let Some(layer_bounds) = choose_layer_bounds(visual, cx.clip) else {
         // Offscreen and guaranteed free of Hosted/animated descendants.
+        view.release_cached_layers(cx.window);
         return true;
     };
 
@@ -520,14 +521,17 @@ pub(crate) fn paint_children_with_cache(
         let local = {
             let ps = parent.state();
             let cs = child.state();
-            if cs.style.hidden || cs.concealed || cs.opacity() <= 0.0 {
-                continue;
-            }
-            ps.child_matrix(&cs)
+            (!(cs.style.hidden || cs.concealed || cs.opacity() <= 0.0))
+                .then(|| ps.child_matrix(&cs))
+        };
+        let Some(local) = local else {
+            child.release_cached_layers(cx.window);
+            continue;
         };
         let child_world = Mat4::mul(&local, &world);
         let info = subtree_info(child);
         if info.node_count == 0 {
+            child.release_cached_layers(cx.window);
             continue;
         }
         if !info.has_uncacheable
@@ -542,6 +546,7 @@ pub(crate) fn paint_children_with_cache(
                 let child_visual = crate::render::bounds(tx + lx, ty + ly, w, h);
                 if child_visual.intersect(&keep_clip).is_empty() {
                     // Far outside viewport with zero Hosted/animated descendants.
+                    child.release_cached_layers(cx.window);
                     continue;
                 }
             }
@@ -629,7 +634,9 @@ fn flush_run(
 
     let visual = crate::render::bounds(anchor.0 + rx, anchor.1 + ry, w, h);
     let Some(layer_bounds) = choose_layer_bounds(visual, cx.clip) else {
-        run.clear();
+        for entry in run.drain(..) {
+            entry.child.release_cached_layers(cx.window);
+        }
         return;
     };
 
@@ -790,5 +797,91 @@ mod tests {
         native_child.insert_before(&child, None);
         let updated = subtree_info(&root);
         assert!(updated.has_uncacheable);
+    }
+
+    #[test]
+    fn clear_cache_info_invalidates_ancestors_without_resetting_stability() {
+        let root = NshView::new(30 as NodeId, ViewKind::View);
+        let parent = NshView::new(31 as NodeId, ViewKind::View);
+        let leaf = NshView::new(32 as NodeId, ViewKind::View);
+        parent.insert_before(&root, None);
+        leaf.insert_before(&parent, None);
+
+        assert_eq!(leaf.observe_stability(1), 0);
+        assert_eq!(leaf.observe_stability(2), 1);
+        assert_eq!(parent.observe_stability(2), 0);
+        let _ = subtree_info(&root);
+        assert!(root.cached_info().is_some());
+        assert!(parent.cached_info().is_some());
+        assert!(leaf.cached_info().is_some());
+
+        let rev_root = root.revision();
+        let rev_leaf = leaf.revision();
+        leaf.clear_cache_info();
+
+        assert_eq!(root.revision(), rev_root);
+        assert_eq!(leaf.revision(), rev_leaf);
+        assert!(root.cached_info().is_none());
+        assert!(parent.cached_info().is_none());
+        assert!(leaf.cached_info().is_none());
+        assert_eq!(leaf.observe_stability(3), 2);
+    }
+
+    #[test]
+    fn cached_in_subtree_flag_propagates_across_reparenting() {
+        let root_a = NshView::new(40 as NodeId, ViewKind::View);
+        let mid = NshView::new(41 as NodeId, ViewKind::View);
+        let leaf = NshView::new(42 as NodeId, ViewKind::View);
+        let root_b = NshView::new(43 as NodeId, ViewKind::View);
+        mid.insert_before(&root_a, None);
+        leaf.insert_before(&mid, None);
+
+        assert!(!root_a.has_cached_in_subtree_flag());
+        leaf.set_had_cached_layer(true);
+        assert!(leaf.has_cached_in_subtree_flag());
+        assert!(mid.has_cached_in_subtree_flag());
+        assert!(root_a.has_cached_in_subtree_flag());
+
+        mid.insert_before(&root_b, None);
+        assert!(root_b.has_cached_in_subtree_flag());
+
+        root_b.set_cached_runs(vec![123]);
+        assert!(root_b.has_any_cached_layer_in_subtree());
+    }
+
+    #[test]
+    fn canvas_settlement_clears_stale_uncacheable_info() {
+        use nsh_core::canvas::{CanvasOp, Drawing};
+        use std::sync::Arc;
+
+        let root = NshView::new(50 as NodeId, ViewKind::View);
+        let canvas_view = NshView::new(51 as NodeId, ViewKind::Canvas);
+        root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        {
+            let mut cs = canvas_view.state_mut();
+            cs.frame = rect(0.0, 0.0, 120.0, 120.0);
+            let mut state = crate::canvas::CanvasState::default();
+            state.drawing = Some(Arc::new(Drawing {
+                ops: vec![CanvasOp::Save],
+                ..Drawing::default()
+            }));
+            cs.canvas = Some(state);
+        }
+        canvas_view.insert_before(&root, None);
+
+        let before = subtree_info(&root);
+        assert!(before.has_uncacheable);
+
+        canvas_view
+            .state()
+            .canvas
+            .as_ref()
+            .unwrap()
+            .mark_settled_for_test();
+        canvas_view.clear_cache_info();
+
+        let after = subtree_info(&root);
+        assert!(!after.has_uncacheable);
+        assert!(after.has_canvas);
     }
 }

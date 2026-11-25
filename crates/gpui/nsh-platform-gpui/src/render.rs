@@ -760,16 +760,16 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
     }
     crate::shader::draw(cx, &state);
     crate::text::draw(cx, &state);
-    crate::image::draw(cx, &state);
+    crate::image::draw(cx, view, &state);
     match cx.measured {
         Some(_) => {
             let start = std::time::Instant::now();
-            crate::canvas::draw(cx, &state);
+            crate::canvas::draw(cx, view, &state);
             if let Some((_, ms)) = &mut cx.measured {
                 *ms += start.elapsed().as_secs_f64() * 1e3;
             }
         }
-        None => crate::canvas::draw(cx, &state),
+        None => crate::canvas::draw(cx, view, &state),
     }
     // As on iOS and macOS: a view that does not clip has its border over
     // its own content and under its children (a label on an outlined field
