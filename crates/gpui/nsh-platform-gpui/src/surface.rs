@@ -1008,7 +1008,10 @@ impl Surface {
             self.js_loop_since.set(Some(now));
         }
         self.js_last_run.set(Some(now));
-        self.control(|c| c.frame());
+        // The callbacks' timestamp is the time it was paced by: one that
+        // skips frames closer than a period apart sees them that far apart.
+        let at = self.epoch + std::time::Duration::from_secs_f64(now);
+        self.control(|c| c.frame_at(at));
     }
 
     /// Runs a paced JS loop's callbacks when they come due, without drawing
