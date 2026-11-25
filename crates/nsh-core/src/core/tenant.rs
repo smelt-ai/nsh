@@ -14,6 +14,7 @@ use super::{ApplyError, Core, NO_KEY};
 use crate::{
     Command, NodeId, Op, ROOT_ID, TextEngine,
     animation::{AnimationId, AnimationOp, NodeId as AnimNodeId},
+    desktop::{DesktopCommand, MenuItem},
     element::RustCall,
     mount::MountItem,
 };
@@ -49,7 +50,18 @@ pub(super) struct TenantState {
     anim_nodes: FxHashMap<TenantId, FxHashSet<AnimNodeId>>,
     /// Live animation composite keys created by each non-shell tenant.
     anim_composites: FxHashMap<TenantId, FxHashSet<u32>>,
+    /// The items of the plugin's context menu showing: their id at the
+    /// platform, their tenant and the id the plugin gave them.
+    guest_menu: Vec<(u32, TenantId, u32)>,
+    /// The next item of a plugin's context menu, from [`GUEST_MENU_FIRST_ID`].
+    next_guest_menu: u32,
 }
+
+/// The first id of a plugin's context menu item at the platform: above the
+/// ids JS gives (counted from 1 in each VM, which the plugins' would meet),
+/// below the views' (`element::menus::FIRST_ID`). The root's `Menu` event
+/// of one goes to its plugin with its own id ([`Core::guest_menu_item`]).
+const GUEST_MENU_FIRST_ID: u32 = 1 << 30;
 
 impl TenantState {
     /// Increments the live count for `tenant` (no-op for [`SHELL_TENANT`]).
@@ -89,7 +101,93 @@ impl TenantState {
     }
 }
 
+/// Whether a plugin VM may send `command` to the root: a layout animation
+/// there animates the plugin's own views (`layout_scope.rs`), a context
+/// menu's items report to the plugin ([`Core::guest_menu_item`]), and
+/// `ClearJsResponder` (`touch.rs`) is a benign global reset.
+fn guest_root_command(command: &Command) -> bool {
+    match command {
+        Command::ClearJsResponder | Command::LayoutAnimation(_) => true,
+        Command::Desktop(desktop) => matches!(**desktop, DesktopCommand::PopupMenu { .. }),
+        _ => false,
+    }
+}
+
+/// Whether `op` writes to the root, what only the shell does (the app's
+/// shortcuts, menus, theme, windows): [`Core::apply_as`] stops a plugin VM
+/// for it, and the VMs refuse it where a plugin asks, with its stack.
+pub fn guest_writes_root(op: &Op) -> bool {
+    let root = |id: &NodeId| *id == ROOT_ID;
+    match op {
+        Op::Create { id, .. }
+        | Op::CreateText { id, .. }
+        | Op::Evaluate { id, .. }
+        | Op::Draw { id, .. }
+        | Op::SetText { id, .. }
+        | Op::SetStyle { id, .. }
+        | Op::SetProp { id, .. }
+        | Op::Listen { id, .. }
+        | Op::Placeholder { id }
+        | Op::Release { id }
+        | Op::AttachSlot { child: id, .. }
+        | Op::DetachSlot { child: id } => root(id),
+        Op::Insert {
+            parent,
+            child,
+            before,
+        } => root(parent) || root(child) || before.as_ref().is_some_and(root),
+        Op::Remove { parent, child } => root(parent) || root(child),
+        Op::Command { id, command } => root(id) && !guest_root_command(command),
+        Op::Rust(rust_op) => matches!(&rust_op.run, RustCall::Method(host, _) if root(host)),
+        Op::RenderCanvas { .. } | Op::Animation(_) => false,
+    }
+}
+
 impl<M: TextEngine> Core<M> {
+    /// The context menu `items` of plugin `tenant`, with ids of their own
+    /// at the platform; they replace the plugin context menu that showed
+    /// (one shows at a time).
+    pub(super) fn guest_menu_ids(&mut self, tenant: TenantId, items: &[MenuItem]) -> Vec<MenuItem> {
+        self.tenants.guest_menu.clear();
+        self.renumber_guest_menu(tenant, items)
+    }
+
+    fn renumber_guest_menu(&mut self, tenant: TenantId, items: &[MenuItem]) -> Vec<MenuItem> {
+        items
+            .iter()
+            .map(|item| match item {
+                MenuItem::Action(action) if action.id != 0 => {
+                    let t = &mut self.tenants;
+                    let id = GUEST_MENU_FIRST_ID + t.next_guest_menu;
+                    t.next_guest_menu = (t.next_guest_menu + 1) % GUEST_MENU_FIRST_ID;
+                    t.guest_menu.push((id, tenant, action.id));
+                    let mut action = action.clone();
+                    action.id = id;
+                    MenuItem::Action(action)
+                }
+                MenuItem::Submenu { items, .. } => {
+                    let renumbered = self.renumber_guest_menu(tenant, items);
+                    let mut item = item.clone();
+                    if let MenuItem::Submenu { items, .. } = &mut item {
+                        *items = renumbered;
+                    }
+                    item
+                }
+                other => other.clone(),
+            })
+            .collect()
+    }
+
+    /// The plugin and its own id of the context menu item that reports as
+    /// `id` at the platform; `None` for one of the shell's.
+    pub fn guest_menu_item(&self, id: u32) -> Option<(TenantId, u32)> {
+        self.tenants
+            .guest_menu
+            .iter()
+            .find(|m| m.0 == id)
+            .map(|&(_, tenant, own)| (tenant, own))
+    }
+
     /// Sets the node + text-run quota for guest tenant `tenant`.
     pub fn set_tenant_max_nodes(&mut self, tenant: TenantId, max_nodes: usize) {
         if tenant == SHELL_TENANT {
@@ -203,15 +301,7 @@ impl<M: TextEngine> Core<M> {
                 check_owned(*child)?;
             }
             Op::Command { id, command } => {
-                // `touch.rs` sends `ClearJsResponder` on `ROOT_ID`, a benign
-                // global reset; a layout animation at the root
-                // (`LayoutAnimation.configureNext`) animates the plugin's own
-                // views (`layout_scope.rs`).
-                let at_root = matches!(
-                    command,
-                    Command::ClearJsResponder | Command::LayoutAnimation(_)
-                );
-                if !(*id == ROOT_ID && at_root) {
+                if !(*id == ROOT_ID && guest_root_command(command)) {
                     check_owned(*id)?;
                 }
             }

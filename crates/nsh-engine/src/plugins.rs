@@ -16,8 +16,8 @@ use std::{
 };
 
 use nsh_core::{
-    ApplyError, Core, EventKind, EventPayload, NodeId, Op, SHELL_TENANT, TenantId, TextEngine,
-    element::JsEvent, js::Limits, platform::Environment, time::Instant,
+    ApplyError, Core, EventKind, EventPayload, NodeId, Op, PayloadValue, SHELL_TENANT, TenantId,
+    TextEngine, element::JsEvent, js::Limits, platform::Environment, time::Instant,
 };
 use rustc_hash::FxHashMap;
 
@@ -503,6 +503,40 @@ impl Plugins {
         event: EventKind,
         payload: &EventPayload,
     ) {
+        if id == nsh_core::ROOT_ID && event == EventKind::Menu && !self.is_empty() {
+            let EventPayload::Map(fields) = payload else {
+                return;
+            };
+            // A context menu closing: each VM settles the one it showed.
+            if fields
+                .iter()
+                .any(|(k, v)| *k == "closed" && *v == PayloadValue::Bool(true))
+            {
+                if let Some(script) = script {
+                    script.dispatch_event(id, event, payload);
+                }
+                for tenant in self.tenants() {
+                    self.dispatch_event(tenant, id, event, payload);
+                }
+                return;
+            }
+            // A plugin's context menu item, with the id the plugin gave it.
+            let item = fields.iter().find_map(|(k, v)| match v {
+                PayloadValue::Number(n) if *k == "id" => Some(*n as u32),
+                _ => None,
+            });
+            if let Some((tenant, own)) = item.and_then(|item| core.guest_menu_item(item)) {
+                let fields = fields
+                    .iter()
+                    .map(|(k, v)| match *k {
+                        "id" => (*k, PayloadValue::Number(f64::from(own))),
+                        _ => (*k, v.clone()),
+                    })
+                    .collect();
+                self.dispatch_event(tenant, id, event, &EventPayload::Map(fields));
+                return;
+            }
+        }
         let tenant = core.node_tenant(id);
         if tenant == SHELL_TENANT {
             if let Some(script) = script {
@@ -1091,6 +1125,171 @@ host.on("toggle", () => {
         let stats = stats_of();
         let errs = sink.0.lock().unwrap().clone();
         assert!(errs.is_empty(), "errors: {errs:?}");
+        assert_eq!(stats.plugins, 1);
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingSink {
+        items: Arc<Mutex<Vec<nsh_core::MountItem>>>,
+        errors: Arc<Mutex<Vec<AppError>>>,
+    }
+    impl MountSink for RecordingSink {
+        fn submit(&self, batch: nsh_core::MountBatch) {
+            self.items.lock().unwrap().extend(batch.items);
+        }
+        fn report(&self, err: &AppError) {
+            self.errors.lock().unwrap().push(err.clone());
+        }
+    }
+
+    /// A plugin's context menu shows; its chosen item runs in the plugin,
+    /// not in the shell, whose menu ids are its own; its promise settles
+    /// when it closes.
+    #[test]
+    fn guest_context_menu_runs_its_items() {
+        let shell_tsx = r#"
+import { host, mount, View } from "nsh";
+import { Menu } from "nsh/desktop";
+mount(() => <View slotTarget="slot" style={{ width: 200, height: 100 }} />);
+host.on("menu", () => {
+  Menu.popup([{ label: "Shell", onSelect: () => host.post("probe", "shell") }]);
+});
+"#;
+        let plugin_tsx = r#"
+import { host, mountSlot, View } from "nsh";
+import { Menu } from "nsh/desktop";
+mountSlot("slot", () => <View style={{ width: 20, height: 20 }} />);
+host.on("menu", () => {
+  Menu.popup([{ label: "Open", onSelect: () => host.post("probe", "open") }], { x: 4, y: 4 })
+    .then(() => host.post("probe", "closed"));
+});
+"#;
+        let sink = RecordingSink::default();
+        let posts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let shell_channel = HostChannel::new();
+        let heard = posts.clone();
+        shell_channel.handle("probe", move |call| {
+            heard.lock().unwrap().push(format!("shell:{}", call.data()));
+        });
+        let mut cfg = EngineConfig::new(App::Js(bundle_tsx(shell_tsx)));
+        cfg.viewport = Size::new(Points(200.0), Points(100.0));
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.host = shell_channel.clone();
+        let engine = Engine::start(cfg, || DummyText, sink.clone()).expect("engine");
+        let settle = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            engine.control().flush(move |_| {
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("flush");
+        };
+        let ch = HostChannel::new();
+        let heard = posts.clone();
+        ch.handle("probe", move |call| {
+            heard
+                .lock()
+                .unwrap()
+                .push(format!("plugin:{}", call.data()));
+        });
+        engine
+            .control()
+            .load_plugin(PluginConfig::new("menus", bundle_tsx(plugin_tsx)).with_host(ch.clone()));
+        settle();
+        // The shell's menu first: its item's id is the shell's.
+        shell_channel.send("menu", serde_json::Value::Null).unwrap();
+        settle();
+        ch.send("menu", serde_json::Value::Null).unwrap();
+        settle();
+        let popups: Vec<u32> = sink
+            .items
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|item| match item {
+                nsh_core::MountItem::Command {
+                    id: nsh_core::ROOT_ID,
+                    command: nsh_core::Command::Desktop(desktop),
+                } => match &**desktop {
+                    nsh_core::desktop::DesktopCommand::PopupMenu { items, .. } => {
+                        match items.first() {
+                            Some(nsh_core::desktop::MenuItem::Action(a)) => Some(a.id),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(popups.len(), 2, "{popups:?}");
+        assert_ne!(popups[0], popups[1], "{popups:?}");
+        let menu = |fields: Vec<(&'static str, nsh_core::PayloadValue)>| {
+            engine.control().dispatch_event(
+                nsh_core::ROOT_ID,
+                nsh_core::EventKind::Menu,
+                nsh_core::EventPayload::Map(fields),
+            );
+        };
+        menu(vec![(
+            "id",
+            nsh_core::PayloadValue::Number(f64::from(popups[1])),
+        )]);
+        menu(vec![
+            ("id", nsh_core::PayloadValue::Number(0.0)),
+            ("closed", nsh_core::PayloadValue::Bool(true)),
+        ]);
+        settle();
+        let errs = sink.errors.lock().unwrap().clone();
+        assert!(errs.is_empty(), "errors: {errs:?}");
+        assert_eq!(
+            *posts.lock().unwrap(),
+            ["plugin:\"open\"", "plugin:\"closed\""]
+        );
+    }
+
+    /// What only the shell does to the whole window (a shortcut of the
+    /// app's, here) throws where a plugin asks for it, with its stack; the
+    /// plugin keeps running.
+    #[test]
+    fn guest_writing_the_root_throws_and_keeps_it_running() {
+        let shell_tsx = r#"
+import { mount, View } from "nsh";
+mount(() => <View slotTarget="slot" style={{ width: 200, height: 100 }} />);
+"#;
+        let plugin_tsx = r#"
+import { host, keymap, mountSlot, View } from "nsh";
+mountSlot("slot", () => <View style={{ width: 20, height: 20 }} />);
+function bindSearch() {
+  keymap.bind("mod+k", () => {});
+}
+host.on("bind", () => bindSearch());
+"#;
+        let sink = DummySink::default();
+        let mut cfg = EngineConfig::new(App::Js(bundle_tsx(shell_tsx)));
+        cfg.viewport = Size::new(Points(200.0), Points(100.0));
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        let engine = Engine::start(cfg, || DummyText, sink.clone()).expect("engine");
+        let stats_of = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            engine.control().snapshot_stats(move |s| {
+                let _ = tx.send(s);
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("stats")
+        };
+        let ch = HostChannel::new();
+        engine
+            .control()
+            .load_plugin(PluginConfig::new("binds", bundle_tsx(plugin_tsx)).with_host(ch.clone()));
+        assert_eq!(stats_of().plugins, 1, "{:?}", sink.0.lock().unwrap());
+        ch.send("bind", serde_json::Value::Null).unwrap();
+        let stats = stats_of();
+        let errs = sink.0.lock().unwrap().clone();
+        assert_eq!(errs.len(), 1, "errors: {errs:?} stats: {stats:?}");
+        assert_eq!(errs[0].kind, crate::AppErrorKind::Uncaught, "{errs:?}");
+        let stack = errs[0].stack.as_deref().unwrap_or_default();
+        assert!(stack.contains("bindSearch"), "{errs:?}");
         assert_eq!(stats.plugins, 1);
     }
 

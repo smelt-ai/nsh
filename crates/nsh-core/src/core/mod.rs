@@ -44,7 +44,7 @@ use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 pub use self::components::set_part_requester;
 pub use self::{
     measure::{ListScrollPosition, Measurement},
-    tenant::{SHELL_TENANT, TenantId},
+    tenant::{SHELL_TENANT, TenantId, guest_writes_root},
 };
 use self::{
     layout_tree::LayoutTree,
@@ -3129,6 +3129,20 @@ impl<M: TextEngine> Core<M> {
                 command: Command::MeasureScrollPosition { call },
             } if self.key(id).is_err() => {
                 self.answer_scroll_position(id, call);
+                Ok(())
+            }
+            // A plugin's context menu: its items report to it.
+            Op::Command {
+                id: crate::ROOT_ID,
+                command: Command::Desktop(mut desktop),
+            } if self.tenants.current != SHELL_TENANT
+                && matches!(*desktop, crate::desktop::DesktopCommand::PopupMenu { .. }) =>
+            {
+                if let crate::desktop::DesktopCommand::PopupMenu { items, .. } = &mut *desktop {
+                    *items = self.guest_menu_ids(self.tenants.current, items).into();
+                }
+                self.commands
+                    .push((crate::ROOT_ID, Command::Desktop(desktop)));
                 Ok(())
             }
             // A window's attributes go into its record, sent once per

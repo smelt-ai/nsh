@@ -417,8 +417,18 @@ impl Dom {
         });
     }
 
-    /// Queues `op`; `Err` (with a thrown error) over the VM's limit.
+    /// Queues `op`; `Err` (with a thrown error) over the VM's limit, or
+    /// for a plugin's write to the root (only the app's VM writes there).
     fn push(&self, cx: *mut JsContext, op: Op) -> Result<(), JsValue> {
+        if self.guest && nsh_core::guest_writes_root(&op) {
+            // SAFETY: throws on a live context.
+            return Err(unsafe {
+                qjs::JS_ThrowTypeError(
+                    cx,
+                    c"a plugin cannot change what belongs to the whole window (the app's shortcuts, menus, theme or windows): only the app does".as_ptr(),
+                )
+            });
+        }
         let mut ops = self.shared.ops.borrow_mut();
         if ops.len() >= self.shared.limits.max_op_values {
             drop(ops);
@@ -1696,7 +1706,10 @@ fn set_event(
         (None, None) => (false, None),
     };
     let now = handler.is_some();
-    let pushed = if was != now {
+    // A plugin hears the root's events the engine sends it (its context
+    // menus') without the root listening for it: only the app's VM writes
+    // there.
+    let pushed = if was != now && !(id == ROOT && dom(cx).guest) {
         dom(cx).push(
             cx,
             Op::Listen {

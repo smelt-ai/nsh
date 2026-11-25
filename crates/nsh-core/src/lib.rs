@@ -118,7 +118,7 @@ pub use crate::{
     color::{Hsla, Rgba},
     core::{
         ApplyError, Core, ListBind, ListScrollPosition, MAX_TREE_DEPTH, Measurement, SHELL_TENANT,
-        TenantId, set_part_requester,
+        TenantId, guest_writes_root, set_part_requester,
     },
     effects::{
         BackdropMaterial, BlendMode, BoxShadow, ClipInset, ColorStop, Cursor, Effects, Filter,
