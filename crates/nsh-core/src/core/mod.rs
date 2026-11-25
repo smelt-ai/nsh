@@ -1531,8 +1531,19 @@ pub struct Core<M: TextEngine> {
     /// ([`crate::element::ElementRef::focus_back_origin`]): one per
     /// trigger, its latest opening.
     focus_origins: Vec<(NodeId, Option<(Key, NodeId)>)>,
-    /// Animates the layout changes of the next commit.
+    /// Animates the layout changes of the next commit: the shell's, all
+    /// of them.
     layout_animation: Option<LayoutAnimation>,
+    /// The plugins' layout animations of the next commit, each animating
+    /// its own views (`layout_scope.rs`); the shell's replaces them.
+    guest_layout: Vec<(TenantId, LayoutAnimation)>,
+    /// The plugins' layout animations that lead this batch.
+    guest_layout_batch: Vec<(TenantId, LayoutAnimation)>,
+    /// The shell's layout animation leads this batch.
+    shell_layout_batch: bool,
+    /// The plugins' views deleted in this batch, with their tenant: a
+    /// deletion's view is gone when the batch is split.
+    guest_deleted: Vec<(NodeId, TenantId)>,
     /// Nodes whose change animates the frames it moves in the next commit,
     /// or their own frame alone when true (`layout_scope.rs`).
     scoped_layout: Vec<(NodeId, crate::LayoutTransition, bool)>,
@@ -1866,6 +1877,10 @@ impl<M: TextEngine> Core<M> {
             focus_back: None,
             focus_origins: Vec::new(),
             layout_animation: None,
+            guest_layout: Vec::new(),
+            guest_layout_batch: Vec::new(),
+            shell_layout_batch: false,
+            guest_deleted: Vec::new(),
             scoped_layout: Vec::new(),
             resized: Vec::new(),
             restructured: Vec::new(),
@@ -3043,11 +3058,19 @@ impl<M: TextEngine> Core<M> {
                 self.mark(key, flags);
                 Ok(())
             }
+            // A plugin's animates its own views (`layout_scope.rs`).
             Op::Command {
                 id: crate::ROOT_ID,
                 command: Command::LayoutAnimation(animation),
             } => {
-                self.layout_animation = Some(animation);
+                let tenant = self.tenants.current;
+                if tenant == SHELL_TENANT {
+                    self.layout_animation = Some(animation);
+                } else if let Some(g) = self.guest_layout.iter_mut().find(|g| g.0 == tenant) {
+                    g.1 = animation;
+                } else {
+                    self.guest_layout.push((tenant, animation));
+                }
                 Ok(())
             }
             // Sent to a node: the frames its change moves.
@@ -3670,8 +3693,16 @@ impl<M: TextEngine> Core<M> {
         // in the batch; ops may already have queued some.
         self.sync_env();
         if let Some(animation) = self.layout_animation.take() {
+            self.guest_layout.clear();
+            self.guest_layout_batch.clear();
+            self.shell_layout_batch = true;
             self.note_list_motion(animation);
             self.mount.insert(0, MountItem::LayoutAnimation(animation));
+        } else if !self.guest_layout.is_empty() {
+            if let Some(lead) = self.lead_guest_layout() {
+                self.note_list_motion(lead);
+                self.mount.insert(0, MountItem::LayoutAnimation(lead));
+            }
         }
         self.flush_pointer_events();
         if !self.relators.is_empty() {
@@ -7719,6 +7750,9 @@ impl<M: TextEngine> Core<M> {
             self.layout.remove(layout);
         }
         if node.created {
+            if node.tenant != SHELL_TENANT {
+                self.guest_deleted.push((id, node.tenant));
+            }
             self.mount.push(MountItem::Delete { id });
         }
         Ok(())

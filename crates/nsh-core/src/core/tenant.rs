@@ -203,9 +203,15 @@ impl<M: TextEngine> Core<M> {
                 check_owned(*child)?;
             }
             Op::Command { id, command } => {
-                // `touch.rs` sends `ClearJsResponder` on `ROOT_ID`; ignore
-                // ownership check only for that benign global reset.
-                if !(*id == ROOT_ID && matches!(command, Command::ClearJsResponder)) {
+                // `touch.rs` sends `ClearJsResponder` on `ROOT_ID`, a benign
+                // global reset; a layout animation at the root
+                // (`LayoutAnimation.configureNext`) animates the plugin's own
+                // views (`layout_scope.rs`).
+                let at_root = matches!(
+                    command,
+                    Command::ClearJsResponder | Command::LayoutAnimation(_)
+                );
+                if !(*id == ROOT_ID && at_root) {
                     check_owned(*id)?;
                 }
             }

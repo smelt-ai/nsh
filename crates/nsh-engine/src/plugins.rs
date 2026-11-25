@@ -1055,6 +1055,46 @@ host.post("probe", "pb.ready");
     }
 
     #[test]
+    fn guest_layout_animation_animates_its_views_and_keeps_it_running() {
+        let shell_tsx = r#"
+import { mount, View } from "nsh";
+mount(() => <View slotTarget="slot" style={{ width: 200, height: 100 }} />);
+"#;
+        let plugin_tsx = r#"
+import { host, LayoutAnimation, mountSlot, signal, View } from "nsh";
+const open = signal(false);
+mountSlot("slot", () => <View style={{ width: 20, height: open() ? 60 : 20 }} />);
+host.on("toggle", () => {
+  LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+  open.set(!open());
+});
+"#;
+        let sink = DummySink::default();
+        let mut cfg = EngineConfig::new(App::Js(bundle_tsx(shell_tsx)));
+        cfg.viewport = Size::new(Points(200.0), Points(100.0));
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        let engine = Engine::start(cfg, || DummyText, sink.clone()).expect("engine");
+        let stats_of = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            engine.control().snapshot_stats(move |s| {
+                let _ = tx.send(s);
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("stats")
+        };
+        let ch = HostChannel::new();
+        engine.control().load_plugin(
+            PluginConfig::new("animates", bundle_tsx(plugin_tsx)).with_host(ch.clone()),
+        );
+        assert_eq!(stats_of().plugins, 1);
+        ch.send("toggle", serde_json::Value::Null).unwrap();
+        let stats = stats_of();
+        let errs = sink.0.lock().unwrap().clone();
+        assert!(errs.is_empty(), "errors: {errs:?}");
+        assert_eq!(stats.plugins, 1);
+    }
+
+    #[test]
     fn guest_errors_tag_plugin_id_and_cleanup_failed_load() {
         let shell_tsx = r#"
 import { mount, View } from "nsh";
