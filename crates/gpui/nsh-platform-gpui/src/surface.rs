@@ -211,6 +211,8 @@ pub(crate) struct Surface {
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
     /// JS asked for a display frame.
     js_frame: Cell<bool>,
+    /// A low-rate ambient frame timer is already pending (`schedule_ambient_frame`).
+    ambient_frame_scheduled: Cell<bool>,
     /// Extra frame clients (transitions, glides, spinners), called on every
     /// frame until they are done, each with its deadline ([`Next::At`]; a
     /// new one's is when it was added, [`Surface::on_frame`]).
@@ -327,6 +329,7 @@ impl Surface {
             environment: Cell::new(environment),
             appearance: Cell::default(),
             js_frame: Cell::new(false),
+            ambient_frame_scheduled: Cell::new(false),
             frame_clients: RefCell::default(),
             last_tick: Cell::new(f64::NEG_INFINITY),
             ticking: Cell::new(false),
@@ -501,6 +504,7 @@ impl Surface {
         crate::keymap::clear(self);
         crate::text_input::surface_stopped(self.key);
         self.js_frame.set(false);
+        self.ambient_frame_scheduled.set(false);
         self.frame_clients.borrow_mut().clear();
         self.restep.set(false);
         // The timer waiting finds it no longer kept.
@@ -831,6 +835,65 @@ impl Surface {
             || !self.frame_clients.borrow().is_empty()
     }
 
+    /// Whether the next frame should run at full display vsync via
+    /// `window.request_animation_frame()` (finite transitions, frame clients,
+    /// explicit JS frames) rather than low-rate ambient pacing.
+    pub(crate) fn wants_immediate_frame(&self) -> bool {
+        if self.js_frame.get() || !self.frame_clients.borrow().is_empty() {
+            return true;
+        }
+        let anim = self.anim.borrow();
+        if !anim.animating() {
+            return false;
+        }
+        match anim.frame_rate() {
+            Some(hz) if hz > 0.0 && hz < 60.0 => false,
+            _ => anim.finishing(),
+        }
+    }
+
+    /// Interval in milliseconds for paced ambient animations when no full-rate
+    /// frame is requested (~30fps for endless/ambient animations, or derived
+    /// from an explicit sub-60Hz animation `frame_rate`).
+    pub(crate) fn paced_frame_delay_ms(&self) -> Option<u64> {
+        const AMBIENT_FRAME_MS: u64 = 33;
+        if self.wants_immediate_frame() {
+            return None;
+        }
+        let anim = self.anim.borrow();
+        if !anim.animating() {
+            return None;
+        }
+        Some(match anim.frame_rate() {
+            Some(hz) if hz > 0.0 && hz < 60.0 => ((1000.0 / hz).round() as u64).max(16),
+            _ => AMBIENT_FRAME_MS,
+        })
+    }
+
+    /// Coalesces one delayed redraw for ambient animations so infinite loops
+    /// do not keep the GPUI window running at 120Hz.
+    pub(crate) fn schedule_ambient_frame(self: &Rc<Self>, delay_ms: u64) {
+        if self.window_hidden.get() || self.ambient_frame_scheduled.replace(true) {
+            return;
+        }
+        let key = self.key;
+        let generation = self.generation.get();
+        crate::rt::after_ms(delay_ms, move || {
+            let Some(surface) = Surface::by_key(key) else {
+                return;
+            };
+            surface.ambient_frame_scheduled.set(false);
+            if surface.generation.get() != generation
+                || surface.window_hidden.get()
+                || !surface.wants_frames()
+            {
+                return;
+            }
+            surface.invalidate();
+            crate::window::invalidate_all(&surface);
+        });
+    }
+
     /// Draws frames while animations run or JS wants a frame, and keeps
     /// their deadlines while no frames come.
     pub(crate) fn ensure_ticking(self: &Rc<Self>) {
@@ -1121,5 +1184,99 @@ mod tests {
         assert_eq!(*heard, [stopped]);
         assert!(heard[0].is_fatal());
         assert_eq!(heard[0].package.as_ref().map(|p| p.build), Some(7));
+    }
+
+    #[test]
+    fn ambient_animations_are_paced_while_finite_and_js_frames_stay_immediate() {
+        use nsh_core::animation::{AnimationOp, Composite, Driver, Easing};
+
+        let surface = Surface::new(nsh_engine::Environment::default());
+        assert!(!surface.wants_frames());
+        assert!(!surface.wants_immediate_frame());
+        assert_eq!(surface.paced_frame_delay_ms(), None);
+
+        // Explicit JS frame request stays immediate.
+        surface.js_frame.set(true);
+        assert!(surface.wants_frames());
+        assert!(surface.wants_immediate_frame());
+        assert_eq!(surface.paced_frame_delay_ms(), None);
+        surface.js_frame.set(false);
+
+        // Endless loop without finite transition is paced (~30fps).
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Animation(AnimationOp::CreateValue {
+                    node: 1,
+                    value: 0.0,
+                }),
+                MountItem::Animation(AnimationOp::StartComposite {
+                    animation: 1,
+                    key: 1,
+                    spec: Composite::Loop {
+                        child: Box::new(Composite::Run {
+                            node: 1,
+                            driver: Driver::Timing {
+                                to: 360.0,
+                                duration_ms: 900.0,
+                                easing: Easing::Linear,
+                                delay_ms: 0.0,
+                                frame_rate: None,
+                            },
+                        }),
+                        iterations: None,
+                        reset: true,
+                    },
+                }),
+            ],
+        });
+        assert!(surface.wants_frames());
+        assert!(!surface.wants_immediate_frame());
+        assert_eq!(surface.paced_frame_delay_ms(), Some(33));
+
+        // Sub-60Hz explicit rate paces to the requested period.
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Animation(AnimationOp::StopAnimation { animation: 1 }),
+                MountItem::Animation(AnimationOp::CreateValue {
+                    node: 2,
+                    value: 0.0,
+                }),
+                MountItem::Animation(AnimationOp::Start {
+                    node: 2,
+                    animation: 2,
+                    driver: Driver::Timing {
+                        to: 1.0,
+                        duration_ms: 200.0,
+                        easing: Easing::Linear,
+                        delay_ms: 0.0,
+                        frame_rate: Some(25.0),
+                    },
+                }),
+            ],
+        });
+        assert!(surface.wants_frames());
+        assert!(!surface.wants_immediate_frame());
+        assert_eq!(surface.paced_frame_delay_ms(), Some(40));
+
+        // Uncapped finite transition runs at immediate display vsync.
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Animation(AnimationOp::StopAnimation { animation: 2 }),
+                MountItem::Animation(AnimationOp::Start {
+                    node: 2,
+                    animation: 3,
+                    driver: Driver::Timing {
+                        to: 2.0,
+                        duration_ms: 200.0,
+                        easing: Easing::Linear,
+                        delay_ms: 0.0,
+                        frame_rate: None,
+                    },
+                }),
+            ],
+        });
+        assert!(surface.wants_frames());
+        assert!(surface.wants_immediate_frame());
+        assert_eq!(surface.paced_frame_delay_ms(), None);
     }
 }
