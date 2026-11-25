@@ -120,6 +120,28 @@ impl MountSink for Sink {
 /// draws, its frames always come first.
 const LATE: f64 = 0.05;
 
+/// Ambient pacing period (milliseconds): endless animations and paced JS
+/// frame loops ([`Surface::js_loop_paced`]) run at about 30 frames a second.
+const AMBIENT_FRAME_MS: u64 = 33;
+
+/// A JS frame loop (`requestAnimationFrame` asked again frame after frame)
+/// running this long (seconds) is paced like an endless animation: short
+/// bursts (a spring, a JS transition) keep full rate.
+const JS_LOOP_PACE_AFTER: f64 = 1.0;
+
+/// A JS frame request coming this long (seconds) after the last run of the
+/// callbacks starts a new loop rather than continuing one.
+const JS_LOOP_GAP: f64 = 0.25;
+
+/// Seconds between runs of a paced JS loop's callbacks: 30 a second, never
+/// sooner, so a loop throttling itself to 30 frames a second never skips one.
+const JS_PACED_PERIOD: f64 = 1.0 / 30.0;
+
+/// The surface stayed invalid this long (seconds) without being drawn: it is
+/// not presented (another dock tab, a hidden panel) and a paced JS loop waits
+/// for its next frame instead of running.
+const NOT_PRESENTED_AFTER: f64 = 0.25;
+
 /// Called on every frame with the frame's time (seconds, [`Surface::clock`])
 /// until it is done ([`Surface::on_frame`]).
 pub(crate) type FrameClient = Box<dyn FnMut(&Rc<Surface>, f64) -> Next>;
@@ -221,6 +243,14 @@ pub(crate) struct Surface {
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
     /// JS asked for a display frame.
     js_frame: Cell<bool>,
+    /// When the current unbroken JS frame loop first ran its callbacks.
+    js_loop_since: Cell<Option<f64>>,
+    /// When the JS frame callbacks last ran.
+    js_last_run: Cell<Option<f64>>,
+    /// A paced JS loop's timer is pending ([`Surface::schedule_js_frame`]).
+    js_timer: Cell<bool>,
+    /// When the surface last turned invalid ([`Surface::invalidate`]).
+    invalid_since: Cell<f64>,
     /// A low-rate ambient frame timer is already pending (`schedule_ambient_frame`).
     ambient_frame_scheduled: Cell<bool>,
     /// Extra frame clients (transitions, glides, spinners), called on every
@@ -345,6 +375,10 @@ impl Surface {
             environment: Cell::new(environment),
             appearance: Cell::default(),
             js_frame: Cell::new(false),
+            js_loop_since: Cell::new(None),
+            js_last_run: Cell::new(None),
+            js_timer: Cell::new(false),
+            invalid_since: Cell::new(0.0),
             ambient_frame_scheduled: Cell::new(false),
             frame_clients: RefCell::default(),
             last_tick: Cell::new(f64::NEG_INFINITY),
@@ -523,6 +557,8 @@ impl Surface {
         crate::keymap::clear(self);
         crate::text_input::surface_stopped(self.key);
         self.js_frame.set(false);
+        self.js_loop_since.set(None);
+        self.js_last_run.set(None);
         self.ambient_frame_scheduled.set(false);
         self.frame_clients.borrow_mut().clear();
         self.restep.set(false);
@@ -650,6 +686,7 @@ impl Surface {
     /// before it is): [`flush_all`] notifies its view.
     pub(crate) fn invalidate(&self) {
         if !self.invalid.replace(true) {
+            self.invalid_since.set(self.clock());
             // Entry points flush when they end; a change made anywhere else
             // (a GPUI callback, an observer) is flushed by the main-thread
             // queue, which flushes after its jobs: GPUI's retained frames
@@ -738,7 +775,19 @@ impl Surface {
                         f(&error);
                     }
                 }
-                Message::Frame => self.js_frame.set(true),
+                Message::Frame => {
+                    // Asked long after the last run: a new loop, not the
+                    // last one going on.
+                    let now = self.clock();
+                    if self
+                        .js_last_run
+                        .get()
+                        .is_none_or(|last| now - last > JS_LOOP_GAP)
+                    {
+                        self.js_loop_since.set(None);
+                    }
+                    self.js_frame.set(true);
+                }
                 Message::HotUpdateFailed => {
                     let handler = self.on_hot_update_failed.borrow().clone();
                     if let Some(f) = handler {
@@ -860,9 +909,10 @@ impl Surface {
 
     /// Whether the next frame should run at full display vsync via
     /// `window.request_animation_frame()` (finite transitions, frame clients,
-    /// explicit JS frames) rather than low-rate ambient pacing.
+    /// JS frames not paced) rather than low-rate ambient pacing.
     pub(crate) fn wants_immediate_frame(&self) -> bool {
-        if self.js_frame.get() || !self.frame_clients.borrow().is_empty() {
+        if (self.js_frame.get() && !self.js_loop_paced()) || !self.frame_clients.borrow().is_empty()
+        {
             return true;
         }
         let anim = self.anim.borrow();
@@ -879,7 +929,6 @@ impl Surface {
     /// frame is requested (~30fps for endless/ambient animations, or derived
     /// from an explicit sub-60Hz animation `frame_rate`).
     pub(crate) fn paced_frame_delay_ms(&self) -> Option<u64> {
-        const AMBIENT_FRAME_MS: u64 = 33;
         if self.wants_immediate_frame() {
             return None;
         }
@@ -918,12 +967,92 @@ impl Surface {
     }
 
     /// Draws frames while animations run or JS wants a frame, and keeps
-    /// their deadlines while no frames come.
+    /// their deadlines while no frames come. A paced JS loop gets no frame
+    /// of its own: its callbacks run from a timer ([`Surface::schedule_js_frame`])
+    /// and what they change is drawn like any other change.
     pub(crate) fn ensure_ticking(self: &Rc<Self>) {
-        if self.wants_frames() {
+        let js_drawn = self.js_frame.get() && !self.js_loop_paced();
+        if js_drawn || self.anim.borrow().animating() || !self.frame_clients.borrow().is_empty() {
             self.invalidate();
             self.keep_deadline();
         }
+        self.schedule_js_frame();
+    }
+
+    /// The JS frame loop running now has run long enough to be paced, and
+    /// no mouse button is held on the surface (a drag follows the pointer
+    /// at full rate). Browsers run `requestAnimationFrame` at the display's
+    /// rate but draw nothing for a callback that changed nothing; here the
+    /// callbacks run in the engine after the frame that asked for them, so
+    /// that frame never shows what they do: a loop at full rate is a whole
+    /// window drawn at full rate, whatever the loop throttles itself to.
+    fn js_loop_paced(&self) -> bool {
+        self.input_pressed.get() == 0
+            && self
+                .js_loop_since
+                .get()
+                .is_some_and(|since| self.clock() - since >= JS_LOOP_PACE_AFTER)
+    }
+
+    /// A paced loop's callbacks are due at `now`.
+    fn js_frame_due(&self, now: f64) -> bool {
+        self.js_last_run
+            .get()
+            .is_none_or(|last| now - last >= JS_PACED_PERIOD)
+    }
+
+    /// Runs the JS frame callbacks now (on a frame, or a paced loop's timer).
+    fn run_js_frame(&self, now: f64) {
+        self.js_frame.set(false);
+        if self.js_loop_since.get().is_none() {
+            self.js_loop_since.set(Some(now));
+        }
+        self.js_last_run.set(Some(now));
+        self.control(|c| c.frame());
+    }
+
+    /// Runs a paced JS loop's callbacks when they come due, without drawing
+    /// a frame for them. One timer at a time.
+    fn schedule_js_frame(self: &Rc<Self>) {
+        if !self.js_frame.get() || !self.js_loop_paced() || self.js_timer.replace(true) {
+            return;
+        }
+        let now = self.clock();
+        let wait = self
+            .js_last_run
+            .get()
+            .map_or(0.0, |last| (last + JS_PACED_PERIOD - now).max(0.0));
+        let key = self.key;
+        let generation = self.generation.get();
+        crate::rt::after_ms((wait * 1000.0).ceil() as u64, move || {
+            let Some(surface) = Surface::by_key(key) else {
+                return;
+            };
+            surface.js_timer.set(false);
+            if surface.generation.get() != generation || !surface.js_frame.get() {
+                return;
+            }
+            if !surface.js_loop_paced() {
+                // A button went down: back to frames at full rate.
+                surface.ensure_ticking();
+                return;
+            }
+            let now = surface.clock();
+            // Not presented (a hidden window, a view no longer drawn: what
+            // the last run changed was never drawn): the request waits for
+            // the next frame drawn, which runs it ([`Surface::tick`]).
+            if surface.window_hidden.get()
+                || (surface.invalid.get()
+                    && now - surface.invalid_since.get() > NOT_PRESENTED_AFTER)
+            {
+                return;
+            }
+            if !surface.js_frame_due(now) {
+                surface.schedule_js_frame();
+                return;
+            }
+            surface.run_js_frame(now);
+        });
     }
 
     /// One animation frame (called while the surface is drawn, before its
@@ -937,8 +1066,10 @@ impl Surface {
             self.anim.borrow_mut().tick(now);
             self.write_animations();
         }
-        if self.js_frame.replace(false) {
-            self.control(|c| c.frame());
+        // A paced loop runs no sooner than its period, from whichever comes
+        // first: this frame or its timer.
+        if self.js_frame.get() && (!self.js_loop_paced() || self.js_frame_due(now)) {
+            self.run_js_frame(now);
         }
         let clients = std::mem::take(&mut *self.frame_clients.borrow_mut());
         let mut kept: Vec<(FrameClient, Option<f64>)> = clients
@@ -955,6 +1086,7 @@ impl Surface {
         *self.frame_clients.borrow_mut() = kept;
         self.ticking.set(false);
         self.keep_deadline();
+        self.schedule_js_frame();
     }
 
     /// When the next thing that changes the app's state comes due without
@@ -1283,7 +1415,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ambient_animations_are_paced_while_finite_and_js_frames_stay_immediate() {
+    fn ambient_animations_and_long_js_loops_are_paced_while_finite_ones_are_not() {
         use nsh_core::animation::{AnimationOp, Composite, Driver, Easing};
 
         let surface = Surface::new(nsh_engine::Environment::default());
@@ -1291,12 +1423,32 @@ pub(crate) mod tests {
         assert!(!surface.wants_immediate_frame());
         assert_eq!(surface.paced_frame_delay_ms(), None);
 
-        // Explicit JS frame request stays immediate.
+        // A JS frame request starting a loop is immediate.
         surface.js_frame.set(true);
         assert!(surface.wants_frames());
         assert!(surface.wants_immediate_frame());
         assert_eq!(surface.paced_frame_delay_ms(), None);
+
+        // A loop running past `JS_LOOP_PACE_AFTER` is paced: no frame of its
+        // own (its callbacks run from a timer), every `JS_PACED_PERIOD`.
+        let now = surface.clock();
+        surface
+            .js_loop_since
+            .set(Some(now - JS_LOOP_PACE_AFTER - 0.5));
+        assert!(surface.wants_frames());
+        assert!(!surface.wants_immediate_frame());
+        assert_eq!(surface.paced_frame_delay_ms(), None);
+        surface.js_last_run.set(Some(now));
+        assert!(!surface.js_frame_due(now + JS_PACED_PERIOD / 2.0));
+        assert!(surface.js_frame_due(now + JS_PACED_PERIOD * 1.01));
+
+        // A button held on the surface: the loop follows at full rate.
+        surface.input_pressed.set(1);
+        assert!(surface.wants_immediate_frame());
+        surface.input_pressed.set(0);
         surface.js_frame.set(false);
+        surface.js_loop_since.set(None);
+        surface.js_last_run.set(None);
 
         // Endless loop without finite transition is paced (~30fps).
         surface.apply(&MountBatch {

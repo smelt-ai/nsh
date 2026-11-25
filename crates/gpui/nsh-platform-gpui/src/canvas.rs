@@ -126,6 +126,9 @@ pub(crate) struct CanvasState {
     /// What was rasterized (made while drawing, which only sees the
     /// state).
     cache: RefCell<Option<Recorded>>,
+    /// Drawn since its last drawing came, and how ([`Shown`]): a new drawing
+    /// is rasterized straight away for it, not on a frame of its own.
+    shown: RefCell<Option<Shown>>,
     /// What animated value changes moved since it was rasterized (view
     /// coordinates): only that is rasterized again.
     damage: std::cell::Cell<Option<Damage>>,
@@ -295,6 +298,17 @@ struct Key {
     size: (f32, f32),
 }
 
+/// How a canvas was last drawn: what a worker needs to rasterize a new
+/// drawing for the same place without a frame first.
+struct Shown {
+    surface: u64,
+    system: Arc<gpui::TextSystem>,
+    key: Key,
+    region: IRect,
+    frac: (f32, f32),
+    opacity: f32,
+}
+
 /// A part of a rasterized drawing.
 enum Layer {
     /// Pixels, and the tiles they are uploaded in (made when first
@@ -356,9 +370,36 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
                 load.push(image.uri.clone());
             }
         }
-        c.drawing = Some(drawing);
+        c.drawing = Some(drawing.clone());
         c.stale();
     }
+    // Drawn since its last drawing: a worker rasterizes the new one for the
+    // same place now and its landing draws it ([`deliver`]), instead of a
+    // frame that only shows the last one while asking for it. A canvas
+    // redrawn on every tick of an animation otherwise costs two frames a
+    // tick. One in flight: its landing asks for the latest.
+    let eager = {
+        let state = view.state();
+        state.canvas.as_ref().and_then(|c| {
+            let shown = c.shown.borrow_mut().take()?;
+            if !load.is_empty() || c.images.values().any(Option::is_none) {
+                return None;
+            }
+            Some(c.ask().map(|version| Job {
+                surface: shown.surface,
+                id: state.id,
+                drawing: drawing.clone(),
+                args: c.args.clone(),
+                images: c.images.clone(),
+                system: shown.system,
+                key: shown.key,
+                region: shown.region,
+                frac: shown.frac,
+                version,
+                opacity: shown.opacity,
+            }))
+        })
+    };
     let text =
         |op: &CanvasOp| matches!(op, CanvasOp::FillText { .. } | CanvasOp::StrokeText { .. });
     if view
@@ -401,7 +442,14 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
             view.changed();
         });
     }
-    view.changed();
+    match eager {
+        Some(job) => {
+            if let Some(job) = job {
+                spawn(job);
+            }
+        }
+        None => view.changed(),
+    }
 }
 
 /// Updates a frame's animated value slots, drawing again if they changed.
@@ -647,6 +695,14 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
             }
         }
     }
+    *canvas.shown.borrow_mut() = Some(Shown {
+        surface: SURFACE.get(),
+        system: cx.app.text_system().clone(),
+        key,
+        region,
+        frac,
+        opacity: cx.opacity,
+    });
     if canvas.is_cacheable() != was_cacheable {
         view.clear_cache_info();
     }
