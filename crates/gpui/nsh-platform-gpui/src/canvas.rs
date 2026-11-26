@@ -68,7 +68,10 @@ use std::{
     cell::RefCell,
     f64::consts::{PI, TAU},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use gpui::{Font, FontStyle, Hsla, RenderImage, TextRun, WindowTextSystem, px};
@@ -855,8 +858,10 @@ struct Landings {
     inflight: u32,
     /// Canvases landed and not drawn yet.
     landed: Vec<nsh_core::NodeId>,
-    /// A timer draws `landed` after [`landing_wait_ms`].
-    timed: bool,
+    /// The timer that draws `landed` after [`landing_wait_ms`]: one drawing
+    /// them before it fires leaves it nothing, and the next batch a timer
+    /// of its own, which it does not cut short.
+    timer: Option<u64>,
 }
 
 thread_local! {
@@ -882,8 +887,9 @@ pub(crate) fn rasterizing(surface: u64) -> bool {
 enum Next {
     /// None is in flight: draw the canvases landed.
     Draw,
-    /// Others are in flight: a timer draws them ([`landing_wait_ms`]).
-    Wait,
+    /// Others are in flight: the timer with this id draws them
+    /// ([`landing_wait_ms`]).
+    Wait(u64),
     /// A timer is set already, or nothing is to be drawn.
     Nothing,
 }
@@ -897,22 +903,29 @@ impl Landings {
             Next::Nothing
         } else if self.inflight == 0 {
             Next::Draw
-        } else if !std::mem::replace(&mut self.timed, true) {
-            Next::Wait
+        } else if self.timer.is_none() {
+            static TIMERS: AtomicU64 = AtomicU64::new(0);
+            let timer = TIMERS.fetch_add(1, Ordering::Relaxed);
+            self.timer = Some(timer);
+            Next::Wait(timer)
         } else {
             Next::Nothing
         }
     }
 
-    /// The canvases landed, to draw now.
-    fn take(&mut self) -> Vec<nsh_core::NodeId> {
-        self.timed = false;
+    /// The canvases landed, to draw now: all of them, or for `timer`, none
+    /// if they were drawn since it was set.
+    fn take(&mut self, timer: Option<u64>) -> Vec<nsh_core::NodeId> {
+        if timer.is_some() && timer != self.timer {
+            return Vec::new();
+        }
+        self.timer = None;
         std::mem::take(&mut self.landed)
     }
 
     /// Nothing left to track.
     fn done(&self) -> bool {
-        self.inflight == 0 && self.landed.is_empty() && !self.timed
+        self.inflight == 0 && self.landed.is_empty() && self.timer.is_none()
     }
 }
 
@@ -930,18 +943,20 @@ fn landed(surface: u64, id: Option<nsh_core::NodeId>) {
         next
     });
     match next {
-        Next::Draw => draw_landed(surface),
-        Next::Wait => crate::rt::after_ms(landing_wait_ms(), move || draw_landed(surface)),
+        Next::Draw => draw_landed(surface, None),
+        Next::Wait(timer) => {
+            crate::rt::after_ms(landing_wait_ms(), move || draw_landed(surface, Some(timer)));
+        }
         Next::Nothing => {}
     }
 }
 
-/// Draws the canvases of `surface` landed so far.
-fn draw_landed(surface: u64) {
+/// Draws the canvases of `surface` landed so far ([`Landings::take`]).
+fn draw_landed(surface: u64, timer: Option<u64>) {
     let landed = LANDINGS.with(|l| {
         let mut l = l.borrow_mut();
         let batch = l.get_mut(&surface)?;
-        let landed = batch.take();
+        let landed = batch.take(timer);
         if batch.done() {
             l.remove(&surface);
         }
@@ -3495,20 +3510,37 @@ mod tests {
         let mut batch = Landings::default();
         batch.inflight = 3;
         // The first to land waits for the rest, a timer bounding the wait.
-        assert_eq!(batch.land(Some(id(1))), Next::Wait);
+        let Next::Wait(stale) = batch.land(Some(id(1))) else {
+            panic!("no timer");
+        };
         assert_eq!(batch.land(Some(id(2))), Next::Nothing);
         // The last draws them all, once.
         assert_eq!(batch.land(Some(id(3))), Next::Draw);
-        assert_eq!(batch.take(), vec![id(1), id(2), id(3)]);
+        assert_eq!(batch.take(None), vec![id(1), id(2), id(3)]);
+        assert!(batch.done());
+
+        // The next batch waits for its own timer: the last one's, firing
+        // now, draws none of it.
+        batch.inflight = 2;
+        let Next::Wait(timer) = batch.land(Some(id(4))) else {
+            panic!("no timer");
+        };
+        assert_ne!(timer, stale);
+        assert!(batch.take(Some(stale)).is_empty());
+        assert_eq!(batch.land(Some(id(5))), Next::Draw);
+        assert_eq!(batch.take(None), vec![id(4), id(5)]);
+        assert!(batch.take(Some(timer)).is_empty());
         assert!(batch.done());
 
         // A slow one: the timer draws what landed, the slow one comes later.
         batch.inflight = 2;
-        assert_eq!(batch.land(Some(id(1))), Next::Wait);
-        assert_eq!(batch.take(), vec![id(1)]);
+        let Next::Wait(timer) = batch.land(Some(id(1))) else {
+            panic!("no timer");
+        };
+        assert_eq!(batch.take(Some(timer)), vec![id(1)]);
         assert!(!batch.done());
         assert_eq!(batch.land(Some(id(2))), Next::Draw);
-        assert_eq!(batch.take(), vec![id(2)]);
+        assert_eq!(batch.take(None), vec![id(2)]);
         assert!(batch.done());
 
         // A landing not drawn again (its canvas gone) only counts.
