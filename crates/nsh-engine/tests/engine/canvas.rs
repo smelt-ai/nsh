@@ -7,6 +7,7 @@ use nsh_core::{
     ApproxTextEngine, MountBatch, MountItem, Size, ViewKind,
     canvas::{CanvasOp, Drawing, LineCap, Num, PathOp},
     geometry::px,
+    time::Clock,
 };
 use nsh_engine::{Bundle, Engine, EngineConfig};
 
@@ -45,13 +46,14 @@ mount(
 
 /// The app, compiled by nsh and loaded as bytecode.
 pub(crate) fn start(app: &str) -> (Engine, crossbeam_channel::Receiver<MountBatch>) {
-    start_with(app, false)
+    start_with(app, false, Clock::default())
 }
 
-/// [`start`], with scroll views culling their content or not.
+/// [`start`], with scroll views culling their content or not, on `clock`.
 fn start_with(
     app: &str,
     content_culling: bool,
+    clock: Clock,
 ) -> (Engine, crossbeam_channel::Receiver<MountBatch>) {
     static APPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -93,7 +95,7 @@ fn start_with(
         support_dir: None,
         cache: nsh_engine::CacheOptions::off(),
         storage: None,
-        clock: Default::default(),
+        clock,
         context: Default::default(),
         pinned: Default::default(),
         clipboard: None,
@@ -324,15 +326,27 @@ mount(() => (
 ));
 "#;
 
-/// The scroll view made, and the draws counted by the drawings sent within
-/// `wait`.
-fn drawn_within(
-    rx: &crossbeam_channel::Receiver<MountBatch>,
-    wait: Duration,
-) -> (Option<u32>, Vec<f32>) {
-    let until = std::time::Instant::now() + wait;
+/// A manual clock: the app's time moves only as [`advance`] moves it.
+fn manual_clock() -> Clock {
+    Clock::manual(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600))
+}
+
+/// Moves the app's clock `ms` forward, running what comes due on the way.
+fn advance(engine: &Engine, ms: u64) {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    engine
+        .control()
+        .advance_clock(Duration::from_millis(ms), move || {
+            let _ = tx.send(());
+        });
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+}
+
+/// The scroll view made, and the draws counted by the drawings sent, in
+/// what the app sent so far.
+fn drawn(rx: &crossbeam_channel::Receiver<MountBatch>) -> (Option<u32>, Vec<f32>) {
     let (mut scroll, mut out) = (None, Vec::new());
-    while let Ok(batch) = rx.recv_deadline(until) {
+    for batch in rx.try_iter() {
         for item in batch.items {
             match item {
                 MountItem::Create {
@@ -353,7 +367,7 @@ fn drawn_within(
 
 #[test]
 fn a_canvas_out_of_view_draws_again_only_once_back_in_view() {
-    let (engine, rx) = start_with(OUT_OF_VIEW, true);
+    let (engine, rx) = start_with(OUT_OF_VIEW, true, manual_clock());
     let scroll_to = |id: u32, y: f32| {
         engine
             .control()
@@ -361,26 +375,31 @@ fn a_canvas_out_of_view_draws_again_only_once_back_in_view() {
     };
     // Held back below the fold: nothing to draw into, and its value
     // changes on.
-    let (scroll, drawn) = drawn_within(&rx, Duration::from_millis(300));
+    advance(&engine, 300);
+    let (scroll, drawn_away) = drawn(&rx);
     let scroll = scroll.expect("a scroll view");
-    assert!(drawn.is_empty(), "{drawn:?}");
+    assert!(drawn_away.is_empty(), "{drawn_away:?}");
     // Scrolled into view: made with what it drew when it was made, and
     // drawn once more as it shows; then on with its value.
     scroll_to(scroll, 1950.0);
-    let (_, drawn) = drawn_within(&rx, Duration::from_millis(300));
-    let first_new = drawn.iter().copied().find(|&w| w > 1.0);
-    assert_eq!(first_new, Some(2.0), "{drawn:?}");
-    let before = *drawn.last().unwrap();
-    assert!(before > 4.0, "{drawn:?}");
-    // Scrolled away (its view kept): what was in flight lands, then
-    // nothing; back in view, one more draw.
+    advance(&engine, 100);
+    let (_, shown) = drawn(&rx);
+    let first_new = shown.iter().copied().find(|&w| w > 1.0);
+    assert_eq!(first_new, Some(2.0), "{shown:?}");
+    let before = *shown.last().unwrap();
+    assert!(before > 4.0, "{shown:?}");
+    // Scrolled away (its view kept): told so when the core commits next,
+    // so at most one more draw, then nothing however long its value
+    // changes; back in view, one more draw.
     scroll_to(scroll, 0.0);
-    let (_, away) = drawn_within(&rx, Duration::from_millis(300));
+    advance(&engine, 300);
+    let (_, away) = drawn(&rx);
     assert!(away.len() <= 1, "{away:?}");
     let last = away.last().copied().unwrap_or(before);
     scroll_to(scroll, 1950.0);
-    let (_, back) = drawn_within(&rx, Duration::from_millis(100));
-    assert_eq!(back.first().copied(), Some(last + 1.0), "{back:?}");
+    advance(&engine, 0);
+    let (_, back) = drawn(&rx);
+    assert_eq!(back, [last + 1.0]);
 }
 
 /// A `draw` that derives a node from an animated value, run again: the same
