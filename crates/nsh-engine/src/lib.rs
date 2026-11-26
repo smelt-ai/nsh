@@ -1743,8 +1743,6 @@ pub struct EngineControl {
     /// and an event cannot be delivered: the platform's last stop
     /// acknowledgement goes here.
     downloads: nsh_core::webview::downloads::DownloadCleanup,
-    /// Total engine loop wakeups (updated by `drive()`, readable without waking).
-    wakeups: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl EngineControl {
@@ -2043,11 +2041,6 @@ impl EngineControl {
         let _ = self.tx.send(Message::UnloadPlugin(id.into()));
     }
 
-    /// Reads the engine thread's loop wakeup counter without waking the engine.
-    pub fn wakeup_count(&self) -> u64 {
-        self.wakeups.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     /// Queries [`EngineStats`] on the engine thread once queued work settles.
     pub fn snapshot_stats(&self, done: impl FnOnce(EngineStats) + Send + 'static) {
         let _ = self.tx.send(Message::SnapshotStats(Box::new(done)));
@@ -2108,7 +2101,6 @@ impl Engine {
             tx: tx.clone(),
             modality: Arc::clone(&modality),
             downloads: downloads.clone(),
-            wakeups: Arc::clone(&wakeups),
         });
         let engine_tx = tx.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2117,7 +2109,6 @@ impl Engine {
         let engine_quit_listeners = quit_listeners.clone();
         let host = config.host.clone();
         let engine_downloads = downloads.clone();
-        let engine_wakeups = Arc::clone(&wakeups);
         let thread = std::thread::Builder::new()
             .name("nsh-engine".into())
             .stack_size(ENGINE_STACK_SIZE)
@@ -2130,7 +2121,7 @@ impl Engine {
                     engine_stop,
                     engine_quit_listeners,
                     engine_downloads,
-                    engine_wakeups,
+                    wakeups,
                 )
             })?;
         Ok(Engine {
@@ -2138,7 +2129,6 @@ impl Engine {
                 tx,
                 modality,
                 downloads,
-                wakeups,
             },
             thread: Some(thread),
             host,
@@ -2505,7 +2495,6 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             tx: tx.clone(),
             modality: Arc::default(),
             downloads: downloads.clone(),
-            wakeups: Arc::clone(&wakeups),
         };
         setup(&control);
         let _clock = config.clock.enter();
@@ -5484,7 +5473,6 @@ mod download_cleanup_tests {
             tx,
             modality: Arc::default(),
             downloads: cleanup.clone(),
-            wakeups: Arc::default(),
         };
         drop(rx);
 

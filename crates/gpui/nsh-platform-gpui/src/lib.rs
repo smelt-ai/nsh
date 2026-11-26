@@ -65,7 +65,7 @@ mod window;
 
 // Windows of GPUI's test platform, which `shot` turns on.
 #[cfg(all(test, feature = "shot"))]
-mod a2_tests;
+mod plugin_tests;
 #[cfg(all(test, feature = "shot"))]
 mod tests;
 
@@ -78,7 +78,7 @@ pub use nsh_core::{
 };
 pub use nsh_engine::{
     App, AppError, AppErrorKind, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy,
-    EngineStats, HostChannel, Limits, PackageInfo, PluginConfig, Root,
+    HostChannel, Limits, PackageInfo, PluginConfig, Root,
 };
 /// Signed packages: verifying, unpacking and accepting them
 /// (`docs/dev/signed-packages.md`).

@@ -320,9 +320,9 @@ fn windows(cx: &mut TestAppContext) {
     a_secondary_click_on_a_drag_area_reaches_its_on_context_menu(cx);
     props_and_commands_reach_a_native_component_whose_view_is_not_drawn(cx);
     a_command_without_a_search_field_takes_the_keyboard_on_focus(cx);
-    // SMELT: Architecture A2 multi-tenant + pointerEvents: none suites share `crate::rt`.
-    crate::a2_tests::a2_verify_all_gates(cx);
-    crate::a2_tests::native_component_pointer_events_none_passes_clicks_to_parent(cx);
+    // SMELT: guest plugin VMs + pointerEvents: none share `crate::rt`.
+    crate::plugin_tests::guest_plugins(cx);
+    crate::plugin_tests::native_component_pointer_events_none_passes_clicks_to_parent(cx);
     // Layer 2: GPU tile-cached layers for static sibling runs & subtrees.
     static_sibling_run_caches_while_sibling_animates_and_invalidates_on_change(cx);
     canvas_subtree_settles_and_caches_while_sibling_animates(cx);
