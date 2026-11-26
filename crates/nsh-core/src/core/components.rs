@@ -2415,7 +2415,16 @@ impl<M: TextEngine> Core<M> {
                     enabled: enabled || rust,
                 }))
             }
-            // The surface's shortcuts are JS's and the views'.
+            // A plugin's shortcuts join the table beside the app's.
+            Op::SetProp {
+                id: crate::ROOT_ID,
+                prop: Prop::Keymap(keymap),
+            } if self.tenants.current != super::SHELL_TENANT => {
+                self.set_guest_keymap(self.tenants.current, &keymap);
+                self.refresh_keymap();
+                Ok(None)
+            }
+            // The surface's shortcuts are JS's, the plugins' and the views'.
             Op::SetProp {
                 id: crate::ROOT_ID,
                 prop: Prop::Keymap(keymap),
@@ -2436,7 +2445,7 @@ impl<M: TextEngine> Core<M> {
                 Ok(Some(Op::Listen {
                     id: crate::ROOT_ID,
                     event: EventKind::KeyCommand,
-                    enabled: enabled || rust,
+                    enabled: enabled || rust || self.has_guest_keys(),
                 }))
             }
             // The component's events come from the core, not from the view.
@@ -8485,6 +8494,12 @@ impl<M: TextEngine> Core<M> {
         });
     }
 
+    /// Sends the root's table again (a plugin's shortcuts changed).
+    pub(super) fn refresh_keymap(&mut self) {
+        self.components.executor.keys.borrow_mut().changed = true;
+        self.sync_keys();
+    }
+
     /// The root's shortcuts follow the views' bindings coming and going:
     /// the table JS's and theirs make, listened to while either has one.
     pub(super) fn sync_keys(&mut self) {
@@ -8514,17 +8529,19 @@ impl<M: TextEngine> Core<M> {
             event: EventKind::KeyCommand,
             enabled: rust
                 || self.components.js_keys
+                || self.has_guest_keys()
                 || self.overlay_state.cancel
                 || self.overlay_state.hint_escape,
         });
     }
 
-    /// The surface's table: JS's bindings, then the views' (the newest that
-    /// may fire wins, so a view's wins over JS's of the same keystroke).
+    /// The surface's table: JS's bindings, the plugins', then the views'
+    /// (the newest that may fire wins, so a view's wins over JS's of the
+    /// same keystroke).
     fn keymap(&self) -> Arc<crate::keymap::Keymap> {
         let mut keys = self.components.executor.keys.borrow_mut();
         let overlay = self.overlay_key_binding();
-        if keys.list.is_empty() && overlay.is_none() {
+        if keys.list.is_empty() && overlay.is_none() && !self.has_guest_keys() {
             keys.unplaced = false;
             return self.components.js_keymap.clone();
         }
@@ -8547,7 +8564,15 @@ impl<M: TextEngine> Core<M> {
         // a focused component's keys win over the app's. Bindings
         // `OverFocused::Always` come after both, so they win over the components';
         // the overlay's Escape (a popup closing) stays last.
-        let js = self.components.js_keymap.bindings();
+        // The plugins' are JS's too: after the app's.
+        let js: Vec<crate::keymap::KeyBinding> = self
+            .components
+            .js_keymap
+            .bindings()
+            .iter()
+            .chain(self.guest_key_bindings())
+            .copied()
+            .collect();
         let bindings = js
             .iter()
             .filter(|b| !b.comes_after_views())
