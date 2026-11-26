@@ -144,6 +144,9 @@ pub(crate) struct CanvasState {
     version: u64,
     /// The version a worker rasterizes now.
     inflight: std::cell::Cell<Option<u64>>,
+    /// A worker panicked rasterizing this version ([`failed`]): it is not
+    /// asked for again, as it would again; the next one is.
+    failed: std::cell::Cell<Option<u64>>,
 }
 
 impl CanvasState {
@@ -210,7 +213,7 @@ impl CanvasState {
     /// time, as drawings that change on every frame would queue a job a
     /// frame, the workers falling behind and showing frames ever older.
     fn ask(&self) -> Option<u64> {
-        if self.inflight.get().is_some() {
+        if self.inflight.get().is_some() || self.failed.get() == Some(self.version) {
             return None;
         }
         self.inflight.set(Some(self.version));
@@ -223,6 +226,13 @@ impl CanvasState {
         if self.inflight.get() == Some(version) {
             self.inflight.set(None);
         }
+    }
+
+    /// A worker panicked rasterizing `version`: what was rasterized before
+    /// keeps showing until a new version comes.
+    fn failed(&self, version: u64) {
+        self.landed(version);
+        self.failed.set(Some(version));
     }
 
     /// True when this canvas has no pending async rasterization, partial damage,
@@ -780,7 +790,18 @@ fn spawn(job: Job) {
                 .spawn(move || {
                     crate::text::init_thread();
                     for job in rx {
-                        rasterize(job);
+                        let (surface, id, version) = (job.surface, job.id, job.version);
+                        // A panic would take the worker with it and leave the
+                        // job in flight for good: the canvas would never ask
+                        // for another, and its surface's landings would wait
+                        // for it ([`landed`]).
+                        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            rasterize(job);
+                        }));
+                        if run.is_err() {
+                            log::error!("canvas {id}: rasterizing version {version} panicked");
+                            crate::rt::invoke(move || failed(surface, id, version));
+                        }
                     }
                 });
             if let Err(e) = spawned {
@@ -976,6 +997,17 @@ fn draw_landed(surface: u64, timer: Option<u64>) {
 fn deliver(surface: u64, id: nsh_core::NodeId, recorded: Recorded) {
     let redraw = apply(surface, id, recorded);
     landed(surface, redraw.then_some(id));
+}
+
+/// A worker panicked rasterizing `version` of canvas `id` of `surface`
+/// ([`spawn`]): it lands with nothing to draw.
+fn failed(surface: u64, id: nsh_core::NodeId, version: u64) {
+    if let Some(view) = Surface::by_key(surface).and_then(|s| s.view(id))
+        && let Some(canvas) = view.state().canvas.as_ref()
+    {
+        canvas.failed(version);
+    }
+    landed(surface, None);
 }
 
 /// Takes in a worker's rasterization of canvas `id`; true when it is to be
@@ -3808,6 +3840,24 @@ mod tests {
         ]);
         assert_eq!(canvas.args[1], Some(batch_number(14.0)));
         assert_eq!(canvas.args[30], Some(batch_number(7.0)));
+    }
+
+    #[test]
+    fn a_version_a_worker_panicked_on_lands_and_is_not_asked_for_again() {
+        let mut canvas = CanvasState::default();
+        assert_eq!(canvas.ask(), Some(0));
+        canvas.failed(0);
+        assert_eq!(canvas.ask(), None);
+        // A new drawing is.
+        canvas.stale();
+        assert_eq!(canvas.ask(), Some(1));
+
+        // Its surface's landings do not wait for it.
+        let surface = u64::MAX;
+        sent(surface);
+        assert!(rasterizing(surface));
+        failed(surface, 1, 1);
+        assert!(!rasterizing(surface));
     }
 
     #[test]
