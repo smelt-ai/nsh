@@ -842,9 +842,11 @@ fn rasterize(job: Job) {
 }
 
 /// The longest a canvas that landed waits for the others in flight on its
-/// surface (ms): about a frame of an animation paced to 30 Hz, so a slow
+/// surface (ms): a paced frame ([`crate::surface::PACED_HZ`]), so a slow
 /// one does not hold the rest back by more than that.
-const LANDING_WAIT_MS: u64 = 33;
+fn landing_wait_ms() -> u64 {
+    (crate::surface::paced_period(crate::surface::PACED_HZ) * 1000.0).ceil() as u64
+}
 
 /// A surface's canvases rasterizing and landed ([`spawn`], [`deliver`]).
 #[derive(Default)]
@@ -853,7 +855,7 @@ struct Landings {
     inflight: u32,
     /// Canvases landed and not drawn yet.
     landed: Vec<nsh_core::NodeId>,
-    /// A timer draws `landed` after [`LANDING_WAIT_MS`].
+    /// A timer draws `landed` after [`landing_wait_ms`].
     timed: bool,
 }
 
@@ -869,12 +871,18 @@ fn sent(surface: u64) {
     LANDINGS.with(|l| l.borrow_mut().entry(surface).or_default().inflight += 1);
 }
 
+/// Canvases of `surface` are being rasterized: their landing draws it
+/// ([`landed`]).
+pub(crate) fn rasterizing(surface: u64) -> bool {
+    LANDINGS.with(|l| l.borrow().get(&surface).is_some_and(|b| b.inflight > 0))
+}
+
 /// What a landing does next ([`Landings::land`]).
 #[derive(Debug, PartialEq)]
 enum Next {
     /// None is in flight: draw the canvases landed.
     Draw,
-    /// Others are in flight: a timer draws them ([`LANDING_WAIT_MS`]).
+    /// Others are in flight: a timer draws them ([`landing_wait_ms`]).
     Wait,
     /// A timer is set already, or nothing is to be drawn.
     Nothing,
@@ -910,7 +918,7 @@ impl Landings {
 
 /// A job of `surface` landed (`id` when its canvas is drawn again): the
 /// canvases landed are drawn once none is in flight, or after
-/// [`LANDING_WAIT_MS`].
+/// [`landing_wait_ms`].
 fn landed(surface: u64, id: Option<nsh_core::NodeId>) {
     let next = LANDINGS.with(|l| {
         let mut l = l.borrow_mut();
@@ -923,7 +931,7 @@ fn landed(surface: u64, id: Option<nsh_core::NodeId>) {
     });
     match next {
         Next::Draw => draw_landed(surface),
-        Next::Wait => crate::rt::after_ms(LANDING_WAIT_MS, move || draw_landed(surface)),
+        Next::Wait => crate::rt::after_ms(landing_wait_ms(), move || draw_landed(surface)),
         Next::Nothing => {}
     }
 }

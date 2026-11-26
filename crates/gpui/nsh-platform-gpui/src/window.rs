@@ -2241,8 +2241,8 @@ impl Element for WindowElement {
         crate::surface::place_items(&w.placed, drawn);
         if surface.wants_immediate_frame() || w.invalid.get() {
             window.request_animation_frame();
-        } else if let Some(delay_ms) = surface.paced_frame_delay_ms() {
-            surface.schedule_ambient_frame(delay_ms);
+        } else {
+            surface.arm_pacer();
         }
         {
             let _in = enter(&surface, Some(w.id));

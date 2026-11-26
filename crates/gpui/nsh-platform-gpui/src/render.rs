@@ -984,17 +984,11 @@ impl Element for SurfaceElement {
         // Animations tick on the window's frames while they run (and stop
         // asking when idle); a change made while painting (a frame client
         // added, an item placed) is drawn in the next frame, as no entry
-        // point flushes after a paint.
-        let immediate = surface.wants_immediate_frame() || surface.invalidated();
-        let paced = (!immediate)
-            .then(|| surface.paced_frame_delay_ms())
-            .flatten();
-        if immediate {
+        // point flushes after a paint. What is paced comes from the pacer.
+        let requested = surface.frame_drawn();
+        if requested {
             window.request_animation_frame();
-        } else if let Some(delay_ms) = paced {
-            surface.schedule_ambient_frame(delay_ms);
         }
-        let requested = immediate || paced.is_some();
         crate::access::paint(&surface, window, cx);
         if let Some(stats) = surface.stats.borrow_mut().as_mut() {
             if requested {
