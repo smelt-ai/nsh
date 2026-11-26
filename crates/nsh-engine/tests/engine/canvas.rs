@@ -402,6 +402,56 @@ fn a_canvas_out_of_view_draws_again_only_once_back_in_view() {
     assert_eq!(back, [last + 1.0]);
 }
 
+/// A canvas whose `draw` reads a value that changes every 20 ms, in a view
+/// with `display: none` from 100 ms to 400 ms; its line width counts its
+/// draws.
+const DISPLAY_NONE: &str = r#"import { signal, mount } from "nsh";
+import { Canvas, View } from "nsh";
+
+const n = signal(0);
+setInterval(() => n.set(n() + 1), 20);
+const hidden = signal(false);
+setTimeout(() => hidden.set(true), 100);
+setTimeout(() => hidden.set(false), 400);
+let draws = 0;
+
+mount(() => (
+  <View style={{ display: hidden() ? "none" : "flex" }}>
+    <Canvas
+      style={{ width: 10, height: 10 }}
+      draw={(cx) => {
+        n();
+        cx.lineWidth = ++draws;
+        cx.stroke();
+      }}
+    />
+  </View>
+));
+"#;
+
+#[test]
+fn a_canvas_in_a_view_displayed_none_draws_again_only_once_shown() {
+    let (engine, rx) = start_with(DISPLAY_NONE, false, manual_clock());
+    advance(&engine, 90);
+    let (_, shown) = drawn(&rx);
+    let before = *shown.last().unwrap();
+    assert!(before > 2.0, "{shown:?}");
+    // Hidden: told so when the core commits next, then nothing however
+    // long its value changes.
+    advance(&engine, 20);
+    drawn(&rx);
+    advance(&engine, 280);
+    let (_, hidden) = drawn(&rx);
+    assert!(hidden.is_empty(), "{hidden:?}");
+    // Shown again: one draw, then on with its value.
+    advance(&engine, 10);
+    let (_, back) = drawn(&rx);
+    assert!(!back.is_empty(), "{back:?}");
+    advance(&engine, 100);
+    let (_, on) = drawn(&rx);
+    assert!(on.len() > 2, "{on:?}");
+}
+
 /// A `draw` that derives a node from an animated value, run again: the same
 /// node (no new one in the graph each time), the same slot.
 const DERIVED: &str = r#"import { signal, mount } from "nsh";

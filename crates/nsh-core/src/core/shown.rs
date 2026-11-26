@@ -3,7 +3,8 @@
 //! back, and `<Canvas>` runs its drawing code only while it shows.
 //!
 //! A canvas shows while its native view is made (one a scroll view holds
-//! back, `cull.rs`, does not) and its rectangle, widened by how far the
+//! back, `cull.rs`, does not), it is laid out (`display: none` on it or a
+//! view around it gives it no box) and its rectangle, widened by how far the
 //! transforms around it may move it ([`Core::reach_of`]), meets the
 //! viewport of each scroll view it is in. Where that cannot be told (a
 //! transform without a bound, a list's cell, a view laid out on its own or
@@ -55,7 +56,7 @@ impl<M: TextEngine> Core<M> {
     /// Whether `key` shows in the scroll views around it.
     fn shows(&self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
-        if !node.created {
+        if !node.created || self.displays_none(key) {
             return false;
         }
         let f = node.frame;
