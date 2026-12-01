@@ -12,10 +12,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{ApplyError, Core, NO_KEY};
 use crate::{
-    Command, NodeId, Op, ROOT_ID, TextEngine,
+    Command, NodeId, Op, Prop, ROOT_ID, TextEngine,
     animation::{AnimationId, AnimationOp, NodeId as AnimNodeId},
     desktop::{DesktopCommand, MenuItem},
     element::RustCall,
+    keymap::{KeyBinding, Keymap},
     mount::MountItem,
 };
 
@@ -55,6 +56,12 @@ pub(super) struct TenantState {
     guest_menu: Vec<(u32, TenantId, u32)>,
     /// The next item of a plugin's context menu, from [`GUEST_MENU_FIRST_ID`].
     next_guest_menu: u32,
+    /// The plugins' keyboard shortcuts (`nsh/keymap` in a plugin VM), with
+    /// ids of their own at the platform: the tenant, the id the plugin gave
+    /// the binding and the binding as the root's table holds it.
+    guest_keys: Vec<(TenantId, u32, KeyBinding)>,
+    /// The next id of a plugin's binding, from [`GUEST_KEY_FIRST_ID`].
+    next_guest_key: u32,
 }
 
 /// The first id of a plugin's context menu item at the platform: above the
@@ -62,6 +69,12 @@ pub(super) struct TenantState {
 /// below the views' (`element::menus::FIRST_ID`). The root's `Menu` event
 /// of one goes to its plugin with its own id ([`Core::guest_menu_item`]).
 const GUEST_MENU_FIRST_ID: u32 = 1 << 30;
+
+/// The first id of a plugin's keyboard shortcut at the platform: above the
+/// ids JS gives (counted from 1 in each VM), below the views'
+/// (`element::keys::FIRST_ID`). The root's `KeyCommand` of one goes to its
+/// plugin with its own id ([`Core::guest_key_binding`]).
+const GUEST_KEY_FIRST_ID: u32 = 1 << 30;
 
 impl TenantState {
     /// Increments the live count for `tenant` (no-op for [`SHELL_TENANT`]).
@@ -113,19 +126,28 @@ fn guest_root_command(command: &Command) -> bool {
     }
 }
 
+/// Whether a plugin VM may set `prop` on the root: its keyboard shortcuts,
+/// which join the root's table with ids of their own
+/// ([`Core::set_guest_keymap`]) rather than replace the app's.
+fn guest_root_prop(prop: &Prop) -> bool {
+    matches!(prop, Prop::Keymap(_))
+}
+
 /// Whether `op` writes to the root, what only the shell does (the app's
 /// shortcuts, menus, theme, windows): [`Core::apply_as`] stops a plugin VM
-/// for it, and the VMs refuse it where a plugin asks, with its stack.
+/// for it, and the VMs refuse it where a plugin asks, with its stack. A
+/// plugin's own shortcuts and context menus are not the app's: they join
+/// the app's and report to the plugin.
 pub fn guest_writes_root(op: &Op) -> bool {
     let root = |id: &NodeId| *id == ROOT_ID;
     match op {
+        Op::SetProp { id, prop } => root(id) && !guest_root_prop(prop),
         Op::Create { id, .. }
         | Op::CreateText { id, .. }
         | Op::Evaluate { id, .. }
         | Op::Draw { id, .. }
         | Op::SetText { id, .. }
         | Op::SetStyle { id, .. }
-        | Op::SetProp { id, .. }
         | Op::Listen { id, .. }
         | Op::Placeholder { id }
         | Op::Release { id }
@@ -176,6 +198,40 @@ impl<M: TextEngine> Core<M> {
                 other => other.clone(),
             })
             .collect()
+    }
+
+    /// Plugin `tenant`'s shortcuts are `keymap` (its whole table, as
+    /// `nsh/keymap` sends it), with ids of their own at the platform.
+    pub(super) fn set_guest_keymap(&mut self, tenant: TenantId, keymap: &Keymap) {
+        let t = &mut self.tenants;
+        t.guest_keys.retain(|k| k.0 != tenant);
+        for binding in keymap.bindings() {
+            let id = GUEST_KEY_FIRST_ID + t.next_guest_key;
+            t.next_guest_key = (t.next_guest_key + 1) % GUEST_KEY_FIRST_ID;
+            t.guest_keys
+                .push((tenant, binding.id, KeyBinding { id, ..*binding }));
+        }
+    }
+
+    /// The plugins' shortcuts as the root's table holds them, oldest
+    /// plugin first.
+    pub(super) fn guest_key_bindings(&self) -> impl Iterator<Item = &KeyBinding> {
+        self.tenants.guest_keys.iter().map(|k| &k.2)
+    }
+
+    /// A plugin has a shortcut: the root listens to `KeyCommand` for it.
+    pub(super) fn has_guest_keys(&self) -> bool {
+        !self.tenants.guest_keys.is_empty()
+    }
+
+    /// The plugin and its own id of the shortcut that reports as `id` at
+    /// the platform; `None` for one of the shell's or the views'.
+    pub fn guest_key_binding(&self, id: u32) -> Option<(TenantId, u32)> {
+        self.tenants
+            .guest_keys
+            .iter()
+            .find(|k| k.2.id == id)
+            .map(|&(tenant, own, _)| (tenant, own))
     }
 
     /// The plugin and its own id of the context menu item that reports as
@@ -275,11 +331,15 @@ impl<M: TextEngine> Core<M> {
                     return Err(ApplyError::TenantViolation(*id));
                 }
             }
+            Op::SetProp { id, prop } => {
+                if !(*id == ROOT_ID && guest_root_prop(prop)) {
+                    check_owned(*id)?;
+                }
+            }
             Op::Evaluate { id, .. }
             | Op::Draw { id, .. }
             | Op::SetText { id, .. }
             | Op::SetStyle { id, .. }
-            | Op::SetProp { id, .. }
             | Op::Listen { id, .. }
             | Op::Placeholder { id }
             | Op::Release { id }
@@ -615,6 +675,12 @@ impl<M: TextEngine> Core<M> {
         self.tenants.counts.remove(&tenant);
         self.tenants.quotas.remove(&tenant);
 
+        // 7. Its shortcuts leave the root's table.
+        if self.tenants.guest_keys.iter().any(|k| k.0 == tenant) {
+            self.tenants.guest_keys.retain(|k| k.0 != tenant);
+            self.refresh_keymap();
+        }
+
         self.tenants.current = prev;
     }
 }
@@ -762,6 +828,63 @@ mod tests {
         assert_eq!(core.tenant_node_count(2), 0);
         assert_eq!(core.nodes[k2 as usize].children.len(), 0);
         assert!(core.key(2).is_ok());
+    }
+
+    #[test]
+    fn guest_shortcuts_join_the_table_and_go_with_the_plugin() {
+        use crate::keymap::{KeyBinding, Keymap, Keystroke, When};
+        let bind = |id: u32, key: &str| {
+            KeyBinding::new(
+                id,
+                Keystroke::parse_with(key, true).unwrap(),
+                When::Auto,
+                false,
+            )
+        };
+        let set = |bindings: Vec<KeyBinding>| Op::SetProp {
+            id: ROOT_ID,
+            prop: Prop::Keymap(Arc::new(Keymap::new(bindings))),
+        };
+        let table = |core: &mut Core<ApproxTextEngine>| -> Vec<u32> {
+            core.commit()
+                .unwrap()
+                .items
+                .iter()
+                .rev()
+                .find_map(|i| match i {
+                    MountItem::Keymap(k) => Some(k.bindings().iter().map(|b| b.id).collect()),
+                    _ => None,
+                })
+                .expect("a table")
+        };
+        let mut core = make_core();
+        core.apply_as(SHELL_TENANT, set(vec![bind(1, "mod+k")]))
+            .unwrap();
+        assert_eq!(table(&mut core), [1]);
+        // A plugin's table is no write to the app's: it joins it.
+        let op = set(vec![bind(1, "up"), bind(2, "down")]);
+        assert!(!guest_writes_root(&op));
+        core.apply_as(3, op).unwrap();
+        let ids = table(&mut core);
+        let [1, up, down] = ids.as_slice() else {
+            panic!("{ids:?}");
+        };
+        assert_eq!(core.guest_key_binding(*up), Some((3, 1)));
+        assert_eq!(core.guest_key_binding(*down), Some((3, 2)));
+        assert_eq!(core.guest_key_binding(1), None);
+        // The app's table changing keeps the plugin's.
+        core.apply_as(SHELL_TENANT, set(vec![bind(1, "mod+k"), bind(2, "mod+j")]))
+            .unwrap();
+        assert_eq!(table(&mut core), [1, 2, *up, *down]);
+        // Its other root writes are still refused.
+        assert!(guest_writes_root(&Op::SetProp {
+            id: ROOT_ID,
+            prop: Prop::LayoutDirection(true),
+        }));
+        // Its shortcuts go with it.
+        core.clear_tenant(3);
+        assert_eq!(table(&mut core), [1, 2]);
+        assert_eq!(core.guest_key_binding(*up), None);
     }
 
     #[test]

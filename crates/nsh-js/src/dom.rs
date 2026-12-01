@@ -418,14 +418,15 @@ impl Dom {
     }
 
     /// Queues `op`; `Err` (with a thrown error) over the VM's limit, or
-    /// for a plugin's write to the root (only the app's VM writes there).
+    /// for a plugin's write to the root (only the app's VM writes there;
+    /// a plugin's shortcuts join the app's).
     fn push(&self, cx: *mut JsContext, op: Op) -> Result<(), JsValue> {
         if self.guest && nsh_core::guest_writes_root(&op) {
             // SAFETY: throws on a live context.
             return Err(unsafe {
                 qjs::JS_ThrowTypeError(
                     cx,
-                    c"a plugin cannot change what belongs to the whole window (the app's shortcuts, menus, theme or windows): only the app does".as_ptr(),
+                    c"a plugin cannot change what belongs to the whole window (the app's menus, theme or windows): only the app does".as_ptr(),
                 )
             });
         }

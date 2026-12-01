@@ -537,6 +537,16 @@ impl Plugins {
                 return;
             }
         }
+        // A plugin's shortcut, with the id the plugin gave it.
+        if id == nsh_core::ROOT_ID
+            && event == EventKind::KeyCommand
+            && let EventPayload::Value(PayloadValue::Number(binding)) = payload
+            && let Some((tenant, own)) = core.guest_key_binding(*binding as u32)
+        {
+            let payload = EventPayload::Value(PayloadValue::Number(f64::from(own)));
+            self.dispatch_event(tenant, id, event, &payload);
+            return;
+        }
         let tenant = core.node_tenant(id);
         if tenant == SHELL_TENANT {
             if let Some(script) = script {
@@ -1142,6 +1152,102 @@ host.on("toggle", () => {
         }
     }
 
+    /// A plugin's shortcuts join the app's table with ids of their own; a
+    /// key of one runs in the plugin, the app's own in the shell; they
+    /// leave the table as the plugin unbinds them.
+    #[test]
+    fn guest_shortcuts_run_in_the_plugin() {
+        let shell_tsx = r#"
+import { host, keymap, mount, View } from "nsh";
+mount(() => <View slotTarget="slot" style={{ width: 200, height: 100 }} />);
+keymap.bind("mod+k", () => host.post("probe", "k"));
+"#;
+        let plugin_tsx = r#"
+import { host, keymap, mountSlot, View } from "nsh";
+mountSlot("slot", () => <View style={{ width: 20, height: 20 }} />);
+let off: (() => void) | undefined;
+host.on("bind", () => {
+  off = keymap.bind({ up: (e) => host.post("probe", e.keystroke) }, { when: "always" });
+});
+host.on("unbind", () => off?.());
+"#;
+        let sink = RecordingSink::default();
+        let posts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let shell_channel = HostChannel::new();
+        let heard = posts.clone();
+        shell_channel.handle("probe", move |call| {
+            heard.lock().unwrap().push(format!("shell:{}", call.data()));
+        });
+        let mut cfg = EngineConfig::new(App::Js(bundle_tsx(shell_tsx)));
+        cfg.viewport = Size::new(Points(200.0), Points(100.0));
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.host = shell_channel.clone();
+        let engine = Engine::start(cfg, || DummyText, sink.clone()).expect("engine");
+        let settle = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            engine.control().flush(move |_| {
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("flush");
+        };
+        let ch = HostChannel::new();
+        let heard = posts.clone();
+        ch.handle("probe", move |call| {
+            heard
+                .lock()
+                .unwrap()
+                .push(format!("plugin:{}", call.data()));
+        });
+        engine
+            .control()
+            .load_plugin(PluginConfig::new("keys", bundle_tsx(plugin_tsx)).with_host(ch.clone()));
+        settle();
+        let last_table = || -> Vec<u32> {
+            sink.items
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    nsh_core::MountItem::Keymap(k) => {
+                        Some(k.bindings().iter().map(|b| b.id).collect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
+        let errs = sink.errors.lock().unwrap().clone();
+        assert!(errs.is_empty(), "errors: {errs:?}");
+        assert_eq!(last_table(), [1]);
+        ch.send("bind", serde_json::Value::Null).unwrap();
+        settle();
+        let table = last_table();
+        // The app's first, then the plugin's under an id of its own (the
+        // plugin counts from 1 too).
+        let [1, ours] = table.as_slice() else {
+            panic!("{table:?}");
+        };
+        let ours = *ours;
+        assert_ne!(ours, 1);
+        let key = |id: u32| {
+            engine.control().dispatch_event(
+                nsh_core::ROOT_ID,
+                nsh_core::EventKind::KeyCommand,
+                nsh_core::EventPayload::Value(nsh_core::PayloadValue::Number(f64::from(id))),
+            );
+        };
+        key(ours);
+        key(1);
+        settle();
+        ch.send("unbind", serde_json::Value::Null).unwrap();
+        settle();
+        assert_eq!(last_table(), [1]);
+        let errs = sink.errors.lock().unwrap().clone();
+        assert!(errs.is_empty(), "errors: {errs:?}");
+        assert_eq!(*posts.lock().unwrap(), ["plugin:\"up\"", "shell:\"k\""]);
+    }
+
     /// A plugin's context menu shows; its chosen item runs in the plugin,
     /// not in the shell, whose menu ids are its own; its promise settles
     /// when it closes.
@@ -1258,12 +1364,12 @@ import { mount, View } from "nsh";
 mount(() => <View slotTarget="slot" style={{ width: 200, height: 100 }} />);
 "#;
         let plugin_tsx = r#"
-import { host, keymap, mountSlot, View } from "nsh";
+import { host, mountSlot, setColorScheme, View } from "nsh";
 mountSlot("slot", () => <View style={{ width: 20, height: 20 }} />);
-function bindSearch() {
-  keymap.bind("mod+k", () => {});
+function goDark() {
+  setColorScheme("dark");
 }
-host.on("bind", () => bindSearch());
+host.on("bind", () => goDark());
 "#;
         let sink = DummySink::default();
         let mut cfg = EngineConfig::new(App::Js(bundle_tsx(shell_tsx)));
@@ -1289,7 +1395,7 @@ host.on("bind", () => bindSearch());
         assert_eq!(errs.len(), 1, "errors: {errs:?} stats: {stats:?}");
         assert_eq!(errs[0].kind, crate::AppErrorKind::Uncaught, "{errs:?}");
         let stack = errs[0].stack.as_deref().unwrap_or_default();
-        assert!(stack.contains("bindSearch"), "{errs:?}");
+        assert!(stack.contains("goDark"), "{errs:?}");
         assert_eq!(stats.plugins, 1);
     }
 
@@ -1372,10 +1478,8 @@ host.on("poke", () => { throw new Error("cb-boom"); });
 
         // 4. Full rolldown bundle (with `_$setup` prologue) in a guest VM never touches ROOT_ID.
         sink.0.lock().unwrap().clear();
-        let dir = std::env::temp_dir().join(format!(
-            "nsh-guest-bundle-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nsh-guest-bundle-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("nsh.json"), "{}").unwrap();
@@ -1392,10 +1496,9 @@ mountSlot("slot", () => <View style={{ width: 10, height: 10 }} />);
         })
         .expect("rolldown bundle");
         let _ = std::fs::remove_dir_all(&dir);
-        engine.control().load_plugin(PluginConfig::new(
-            "bundled",
-            Bundle::source(bundled.code),
-        ));
+        engine
+            .control()
+            .load_plugin(PluginConfig::new("bundled", Bundle::source(bundled.code)));
         let after_bundled = stats_of();
         let errs = sink.0.lock().unwrap().clone();
         assert!(errs.is_empty(), "bundled guest errors: {errs:?}");
@@ -1463,9 +1566,21 @@ mountSlot("fill", () => (
             let top = seen.iter().rfind(|v| v["slot"] == "top").cloned();
             let fill = seen.iter().rfind(|v| v["slot"] == "fill").cloned();
             if let (Some(top), Some(fill)) = (top, fill) {
-                assert_eq!(top["bounds"]["size"]["height"].as_f64(), Some(48.0), "top={top}");
-                assert_eq!(fill["bounds"]["size"]["width"].as_f64(), Some(260.0), "fill={fill}");
-                assert_eq!(fill["bounds"]["size"]["height"].as_f64(), Some(552.0), "fill={fill}");
+                assert_eq!(
+                    top["bounds"]["size"]["height"].as_f64(),
+                    Some(48.0),
+                    "top={top}"
+                );
+                assert_eq!(
+                    fill["bounds"]["size"]["width"].as_f64(),
+                    Some(260.0),
+                    "fill={fill}"
+                );
+                assert_eq!(
+                    fill["bounds"]["size"]["height"].as_f64(),
+                    Some(552.0),
+                    "fill={fill}"
+                );
                 break;
             }
             assert!(
