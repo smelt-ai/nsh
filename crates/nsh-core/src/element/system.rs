@@ -36,6 +36,13 @@ pub struct System {
     pub access: Arc<Access>,
     /// The app's own data directory (`${dataDir}`), when the host has one.
     pub data_dir: Option<PathBuf>,
+    /// Where the app's bundled (`asset:/…`) files are on disk, when the
+    /// host has them in directories it can name: a packaged desktop app's
+    /// own, beside the running runner. `process.run` of an `asset:/…`
+    /// program resolves it through this; `None` on the web (the dev server
+    /// serves the files over HTTP) and on iOS and Android, where a bundled
+    /// file cannot run.
+    pub asset_base: Option<crate::image::AssetBase>,
     /// The host's anchors of `${pluginDir}` and `${homeDir}`.
     pub paths: TrustedPaths,
     /// The VM's counts of limited resources.
@@ -88,6 +95,7 @@ impl System {
         Self {
             access,
             data_dir,
+            asset_base: None,
             paths,
             quotas,
             locals: Locals::default(),
@@ -114,6 +122,25 @@ impl System {
         }
     }
 
+    /// The real path of the local file `path` names (absolute, or a
+    /// placeholder path such as `${dataDir}/report.pdf`), checked as
+    /// `fs/promises` reads it: within the roots `capabilities.fs.read`
+    /// grants (the app's declaration and the host's grant), or a file the
+    /// user pasted or dropped, its links resolved and still inside
+    /// the root that grants it. For a module that hands a file the app
+    /// names to the system or to another app (a share sheet, a print job,
+    /// an upload), so the file is checked as the app's own reads are.
+    ///
+    /// Rejects as `fs/promises` would: `ERR_ACCESS_DENIED` for a path no
+    /// grant covers or a link leading out of its root, `ENOENT` for one that
+    /// does not exist, `EISDIR` for a folder (`EINVAL` for a FIFO or device),
+    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where the app's
+    /// files are not native files (the web) or the platform has no native
+    /// filesystem.
+    pub fn readable_file(&self, path: &str) -> Result<PathBuf, JsError> {
+        crate::runtime::fs::readable_file(self, path)
+    }
+
     /// Refuses the app's connections with what `refuse` gives
     /// ([`System::refuse_connections`]).
     pub fn with_refuse_connections(mut self, refuse: Option<RefuseConnections>) -> Self {
@@ -127,6 +154,14 @@ impl System {
         websocket: Option<Arc<dyn crate::websocket::WebSocketTransport>>,
     ) -> Self {
         self.websocket = websocket;
+        self
+    }
+
+    /// Sets where the app's bundled (`asset:/…`) files are on disk, when
+    /// the host has them in directories it can name (`process.run` of an
+    /// `asset:/…` program resolves through this).
+    pub fn with_asset_base(mut self, base: Option<crate::image::AssetBase>) -> Self {
+        self.asset_base = base;
         self
     }
 
@@ -444,7 +479,7 @@ impl<T: Ret + 'static> Later<T> {
     pub(crate) fn into_future(self) -> ModuleFuture {
         Box::pin(async move {
             let result: JsResult = match self.0.await {
-                Ok(v) => Ok(Box::new(v)),
+                Ok(v) => Ok(v.boxed()),
                 Err(e) => Err(e),
             };
             result

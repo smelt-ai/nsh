@@ -58,9 +58,10 @@ enum Part {
     Network,
     HorizontalSizeClass,
     VerticalSizeClass,
+    ReservedRegions,
 }
 
-const PARTS: usize = 21;
+const PARTS: usize = 22;
 
 /// The environment's part of a context's state.
 pub(crate) struct Env {
@@ -90,6 +91,52 @@ pub(crate) struct Env {
     displays: RefCell<Vec<Display>>,
     /// What `appInfo()` reports: the build's ([`set_app_info`]).
     app: RefCell<AppInfo>,
+    /// The header of the verified package the bundle came from
+    /// ([`set_package_app_info`]): its known fields win over the build's.
+    package: RefCell<Option<nsh_core::platform::AppInfo>>,
+    /// The release the bundle was built for ([`set_target`]); `None`: a
+    /// bundle that names none, the first compatible release's.
+    target: Cell<Option<Release>>,
+}
+
+/// A release of NSH: what a bundle is built for (`target`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Release(pub u32, pub u32, pub u32);
+
+impl Release {
+    /// The first compatible release: what a bundle that names no target
+    /// is built for (docs/dev/compatibility.md).
+    pub const FIRST_COMPATIBLE: Release = Release(0, 9, 0);
+
+    /// `major.minor.patch`, a pre-release or build suffix left out.
+    pub fn parse(text: &str) -> Option<Release> {
+        let core = text.trim().split(['-', '+']).next()?;
+        let mut parts = core.split('.').map(|p| p.parse::<u32>().ok());
+        let release = Release(parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(release)
+    }
+}
+
+/// The release the VM's bundle was built for.
+pub(crate) fn target(cx: *mut JsContext) -> Release {
+    env(cx).target.get().unwrap_or(Release::FIRST_COMPATIBLE)
+}
+
+/// `target(release)` of `nsh:rt`: the release the bundle was built for, as
+/// its compiler writes it before any module of the app runs. One this
+/// runtime cannot read is left out (the first compatible release's).
+pub(crate) unsafe extern "C" fn set_target(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let release = crate::dom::string_arg(cx, arg(argc, argv, 0));
+    match release.as_deref().and_then(Release::parse) {
+        Some(release) => env(cx).target.set(Some(release)),
+        None => log::warn!("target: {release:?} is no release, ignored"),
+    }
+    UNDEFINED
 }
 
 /// The app as it was built (`appInfo()`), from the JSON the bundler writes.
@@ -118,6 +165,8 @@ impl Default for Env {
             built_theme: RefCell::default(),
             displays: RefCell::default(),
             app: RefCell::default(),
+            package: RefCell::default(),
+            target: Cell::new(None),
         }
     }
 }
@@ -131,25 +180,46 @@ pub(crate) fn set_app_info(cx: *mut JsContext, json: &str) {
     }
 }
 
-/// `appInfo()`: the app as it was built.
+/// Takes in the app as the verified package the bundle came from names it
+/// (its signed header): its known fields win over what the build wrote,
+/// which may be older (a bundle signed again under a new build number).
+pub(crate) fn set_package_app_info(cx: *mut JsContext, info: nsh_core::platform::AppInfo) {
+    *env(cx).package.borrow_mut() = Some(info);
+}
+
+/// `appInfo()`: the app as it was built, or as its verified package's
+/// header names it.
 unsafe extern "C" fn app_info(
     cx: *mut JsContext,
     _this: JsValue,
     _argc: c_int,
     _argv: *mut JsValue,
 ) -> JsValue {
-    let app = env(cx).app.borrow();
-    let text = |value: &Option<String>| match value {
+    let e = env(cx);
+    let app = e.app.borrow();
+    let package = e.package.borrow();
+    let signed = package.as_ref();
+    // The header's known fields first, then the build's.
+    let id = signed.and_then(|p| p.id.as_ref()).or(app.id.as_ref());
+    let name = signed.and_then(|p| p.name.as_ref()).or(app.name.as_ref());
+    let version = signed
+        .and_then(|p| p.version.as_ref())
+        .or(app.version.as_ref());
+    let build = signed
+        .and_then(|p| p.build)
+        .map(|build| build as f64)
+        .or(app.build);
+    let text = |value: Option<&String>| match value {
         Some(value) => string(cx, value),
         None => qjs::JS_NULL,
     };
     object(
         cx,
         &[
-            (c"id", text(&app.id)),
-            (c"name", text(&app.name)),
-            (c"version", text(&app.version)),
-            (c"build", app.build.map_or(qjs::JS_NULL, qjs::JS_NewFloat64)),
+            (c"id", text(id)),
+            (c"name", text(name)),
+            (c"version", text(version)),
+            (c"build", build.map_or(qjs::JS_NULL, qjs::JS_NewFloat64)),
             (c"development", boolean(app.development)),
         ],
     )
@@ -160,7 +230,7 @@ pub(crate) const APP_INFO_EXPORT: crate::modules::Item = (
     "appInfo",
     Export::Function(app_info, 0),
     Ts::function(
-        "The app as it was built: its id, name, version and build number\n(`nsh.json`'s; a package's as `nsh package` and `nsh publish` name and\nversion it, `--id`, `--name`, `--version` and `--build` included, with\nversion `1.0.0` and build `1` where nothing gives them), and whether it\nis a development build (`nsh run`, `nsh dev`, `nsh test`, `nsh build`\nwithout `--release`). `nsh/updater`'s `shellInfo()` reports the\ninstalled app's.",
+        "The app as it was built: its id, name, version and build number\n(`nsh.json`'s; a signed package's as its verified header names and\nversions it, which `nsh package` and `nsh publish` write from `--id`,\n`--name`, `--version` and `--build`, with version `1.0.0` and build `1`\nwhere nothing gives them), and whether it\nis a development build (`nsh run`, `nsh dev`, `nsh test`, `nsh build`\nwithout `--release`). `nsh/updater`'s `shellInfo()` reports the\ninstalled app's.",
         &["(): AppInfo"],
     ),
 );
@@ -189,9 +259,9 @@ impl Env {
 pub(crate) fn init(cx: *mut JsContext) {
     let e = env(cx);
     for i in 0..PARTS {
-        // The displays are an empty list until the platform reports any
-        // (off desktops, for good).
-        let initial = if i == Part::Displays as usize {
+        // The displays and the reserved regions are empty lists until the
+        // platform reports any (displays off desktops, for good).
+        let initial = if i == Part::Displays as usize || i == Part::ReservedRegions as usize {
             // SAFETY: a new array, borrowed by the signal and freed after.
             unsafe { qjs::JS_NewArray(cx) }
         } else if i == Part::Fps as usize {
@@ -330,6 +400,44 @@ pub(crate) const SET_THEME_EXPORT: crate::modules::Item = (
     ),
 );
 
+/// `setSnapToWindowMargin(points)`: the distance overlays without a `margin`
+/// keep from the window's edges ([`nsh_core::element::set_snap_to_window_margin`]).
+unsafe extern "C" fn set_snap_to_window_margin(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let v = arg(argc, argv, 0);
+    let mut n = 0.0f64;
+    // SAFETY: an inline tag check, then a number read on a live context.
+    let number = unsafe { qjs::JS_IsNumber(v) && qjs::JS_ToFloat64(cx, &mut n, v) == 0 };
+    if !number || !n.is_finite() || n < 0.0 {
+        return type_error(
+            cx,
+            "setSnapToWindowMargin: expected a number of points, 0 or more",
+        );
+    }
+    let op = nsh_core::Op::SetProp {
+        id: nsh_core::ROOT_ID,
+        prop: nsh_core::Prop::SnapToWindowMargin(nsh_core::geometry::Points(n as f32)),
+    };
+    if let Err(err) = crate::dom::push_op(cx, op) {
+        return err;
+    }
+    reactive::finish_value(cx, UNDEFINED)
+}
+
+/// `setSnapToWindowMargin` of `nsh`.
+pub(crate) const SET_SNAP_TO_WINDOW_MARGIN_EXPORT: crate::modules::Item = (
+    "setSnapToWindowMargin",
+    Export::Function(set_snap_to_window_margin, 1),
+    Ts::function(
+        "Sets the distance, in points, that every overlay without a `margin` of its\nown (menus and their submenus, popovers, tooltips, hover cards, popups)\nkeeps from the edges of the window's safe area: it is placed, flipped and\nshrunk within it, so none touches the window's edge. The default is 8;\n`0` lets them reach the edges. A `TypeError` for a negative or non-finite\nnumber.",
+        &["(points: number): void"],
+    ),
+);
+
 /// `token(name)`: the design token `name` in the appearance shown (a
 /// color as `#rrggbbaa`, a number, a font family), `undefined` when there
 /// is none. Reading it tracks the tokens and the appearance.
@@ -408,6 +516,34 @@ fn object(cx: *mut JsContext, fields: &[(&CStr, JsValue)]) -> JsValue {
 fn number(v: f32) -> JsValue {
     let shortest = v.to_string().parse::<f64>().unwrap_or(v as f64);
     qjs::JS_NewFloat64(shortest)
+}
+
+/// `reservedRegions()`'s list: `{ kind, bounds: { origin, size } }` each.
+fn reserved_regions(cx: *mut JsContext, regions: &nsh_core::platform::ReservedRegions) -> JsValue {
+    let mut items: Vec<JsValue> = regions
+        .iter()
+        .map(|r| {
+            let b = r.bounds;
+            let origin = object(
+                cx,
+                &[(c"x", number(b.origin.x.0)), (c"y", number(b.origin.y.0))],
+            );
+            let size = object(
+                cx,
+                &[
+                    (c"width", number(b.size.width.0)),
+                    (c"height", number(b.size.height.0)),
+                ],
+            );
+            let bounds = object(cx, &[(c"origin", origin), (c"size", size)]);
+            object(
+                cx,
+                &[(c"kind", string(cx, r.kind.name())), (c"bounds", bounds)],
+            )
+        })
+        .collect();
+    // SAFETY: the array takes the objects.
+    unsafe { qjs::JS_NewArrayFrom(cx, items.len() as c_int, items.as_mut_ptr()) }
 }
 
 fn boolean(v: bool) -> JsValue {
@@ -514,6 +650,12 @@ pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<
     }
     if changed(&|p| p.safe_area == next.safe_area) {
         writes.push((Part::SafeArea, object(cx, &insets(&next.safe_area))));
+    }
+    if changed(&|p| p.reserved_regions == next.reserved_regions) {
+        writes.push((
+            Part::ReservedRegions,
+            reserved_regions(cx, &next.reserved_regions),
+        ));
     }
     if changed(&|p| p.title_bar == next.title_bar) {
         let t = next.title_bar;
@@ -971,6 +1113,14 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
         ),
     ),
     (
+        "reservedRegions",
+        Export::Value(|cx| accessor(cx, Part::ReservedRegions)),
+        Ts::value(
+            "The parts of the surface the device reserves inside the safe area, in\nthe surface's points (reactive): the fold of a partly folded display\n(`\"division\"`, iPhone Duo's inner display while it is partly open), a\ncamera that shows through it (`\"occlusion\"`). Keep what matters clear of\nthem, with small adjustments rather than a new layout; the system's own\ncontrols (alerts, menus, sheets) move by themselves. Empty where the\nplatform reports none.",
+            "Accessor<readonly ReservedRegion[]>",
+        ),
+    ),
+    (
         "windowSize",
         Export::Value(|cx| accessor(cx, Part::Window)),
         Ts::value(
@@ -1088,6 +1238,17 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
 pub(crate) const DEVICE_TYPES: &str = r#"/** Space available along one axis of the surface. */
 export type SizeClass = "compact" | "regular";
 
+/** A part of the surface the device reserves (`reservedRegions()`). */
+export interface ReservedRegion {
+  /** What it asks of the content in it: `"occlusion"`, something covers it
+   * (a camera); `"division"`, the display divides there (a fold), so keep
+   * content on either side of it. */
+  readonly kind: "occlusion" | "division";
+  /** Where it is, in the surface's points (as layout places views), with
+   * the margin interactive content keeps from it. */
+  readonly bounds: Bounds;
+}
+
 export interface PlatformSelectSpec<T> {
   ios?: T;
   android?: T;
@@ -1120,6 +1281,10 @@ export interface PerfStats {
   /** The share of recent frames that took longer than one refresh, from 0
    * to 1 (`0.05` is 5%), as Rust's `dropped` (a `Percentage`) reads it. */
   readonly dropped: number;
+  /** Memory the process owns, in bytes: the physical footprint on Apple
+   * platforms (Activity Monitor's Memory column), the resident set
+   * elsewhere; `null` where the platform does not say, and on the web. */
+  readonly memory: number | null;
 }
 
 /** The kind of link the device's default route takes (`network().kind`):

@@ -6,22 +6,25 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::VecDeque,
     rc::Rc,
     sync::Arc,
     time::Duration,
 };
 
 use nsh_core::{
+    EventPayload, PayloadValue,
     keymap::{Modifiers, When},
+    platform::Os,
     prelude::*,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
     RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
-    RichEditorSelection,
+    RichEditorSelection, RichEditorUnreadFile,
     geometry::{DOC, Geometry, Hit, slot_id},
     keys::{self, Move, Unit},
     node_view::{NodeView, NodeViewEvent},
@@ -45,12 +48,16 @@ use crate::{
         tables::{CellSelection, cell_around, is_table, table_role},
         transform::drop_point,
     },
-    sink_text::{sink_edit, utf16_to_byte},
+    sink_text::{common_prefix, exact_deletion, sink_edit, utf16_to_byte},
 };
 
 /// The sink is emptied once it holds this many bytes (and no composition
 /// is in progress).
 const SINK_LIMIT: usize = 256;
+
+/// How much of the text before the caret the sink holds on iOS, at most
+/// (bytes, [`Rv::sink_context`]).
+const SINK_CONTEXT: usize = 128;
 
 /// How long a forward move of the sink's own caret waits for the text it
 /// may belong to (`sink_selection`).
@@ -86,9 +93,10 @@ impl PartialEq for BlockItem {
 /// The blocks' ids, positions and tables.
 #[derive(Default)]
 pub(crate) struct Tree {
-    pub(crate) children: HashMap<u64, Vec<BlockItem>>,
+    pub(crate) children: FxHashMap<u64, Vec<BlockItem>>,
     pub(crate) positions: rustc_hash::FxHashMap<u64, usize>,
-    pub(crate) by_pos: rustc_hash::FxHashMap<usize, u64>,
+    /// The blocks by position, in document order.
+    pub(crate) by_pos: Vec<(usize, u64)>,
     pub(crate) tables: Vec<(u64, Node)>,
     /// The tables in each box around a table (the blocks and node views'
     /// slots it is in, and the document's box, [`DOC`]): what a move of
@@ -97,6 +105,10 @@ pub(crate) struct Tree {
     /// The boxes the walk is in, outermost first.
     path: Vec<u64>,
     next: u64,
+    /// The blocks the walks have visited: what an edit costs.
+    pub(crate) walked: usize,
+    /// The size of the document's content the tree is of.
+    doc_size: usize,
 }
 
 impl Tree {
@@ -105,7 +117,10 @@ impl Tree {
     }
 
     pub(crate) fn id_at(&self, pos: usize) -> Option<u64> {
-        self.by_pos.get(&pos).copied()
+        self.by_pos
+            .binary_search_by_key(&pos, |&(at, _)| at)
+            .ok()
+            .map(|i| self.by_pos[i].1)
     }
 }
 
@@ -173,6 +188,7 @@ struct Sink {
     /// The sink's own caret as the platform last reported it (UTF-16), to
     /// be read against the text it belongs to (`follow_sink_caret`).
     reported: Option<u32>,
+    /// The text the platform last reported, once the sink was set since.
     emptied: Option<String>,
     composing: bool,
     /// The composition whose commit is still to come (its id).
@@ -180,6 +196,41 @@ struct Sink {
     /// The sink's text last reported while composing, taken when the
     /// composition ends.
     held: Option<String>,
+    /// The sink's edit is being applied on iOS: the keys it makes leave the
+    /// sink as the platform holds it, checked once they ran.
+    editing: bool,
+    /// The range of its text (UTF-16) the platform said it is about to
+    /// delete, read with the text it reports next (`sink_edited`): iOS
+    /// says where each deletion is, which the text after it cannot (a
+    /// deletion in "hello" reads "helo" whichever "l" went).
+    deletion: Option<(usize, usize)>,
+}
+
+impl Sink {
+    /// Whether the text before the place the editor's caret stands for ends
+    /// with `context`, and is empty when that is.
+    fn holds(&self, context: &str) -> bool {
+        let before = &self.text[..self.caret.unwrap_or(self.text.len())];
+        before.ends_with(context) && (before.is_empty() || !context.is_empty())
+    }
+}
+
+/// Whether the sink holds the text before the caret ([`Rv::sink_context`])
+/// rather than nothing: UIKit's keyboard repeats a held Delete (and speeds
+/// up to words) only over text it sees before the input's caret; in an
+/// empty input it deletes once. On macOS, input methods that put a space
+/// between Chinese and Latin text read the character before the caret
+/// from it.
+fn sink_holds_context() -> bool {
+    matches!(os(), Os::Ios | Os::MacOs)
+}
+
+/// How much of the text before the caret the sink holds ([`SINK_CONTEXT`]):
+/// on macOS a character or two, what an input method reads, and no more:
+/// the sink is a point wide, so each character it holds is a line of it,
+/// and the candidates open where its text ends.
+fn sink_context_limit() -> usize {
+    if os() == Os::MacOs { 8 } else { SINK_CONTEXT }
 }
 
 /// The view's controller. Cloned into the closures that need it.
@@ -541,54 +592,26 @@ impl Rv {
         let mut tree = self.tree.borrow_mut();
         let mut geo = self.geo.borrow_mut();
         let views = self.node_views.borrow();
-        let prev_blocks = tree.positions.len();
-        let prev_texts = geo.texts.len();
-        tree.positions.clear();
-        tree.by_pos.clear();
-        tree.tables.clear();
-        tree.table_holders.clear();
-        tree.path.clear();
-        tree.path.push(DOC);
-        geo.text_order.clear();
-        let mut alive = HashSet::with_capacity(prev_blocks);
-        let mut texts = HashMap::with_capacity(prev_texts);
-        let mut atoms = HashMap::new();
-        walk(
-            &mut tree,
-            &views,
-            DOC,
-            DOC,
-            state.doc(),
-            0,
-            &mut alive,
-            &mut texts,
-            &mut geo.text_order,
-            &mut atoms,
-        );
-        tree.path.clear();
-        tree.children
-            .retain(|id, _| *id == DOC || alive.contains(id));
-        geo.frames
-            .retain(|id, _| alive.contains(&(id & !(1 << 62))));
-        let mut old_texts = std::mem::take(&mut geo.texts);
-        for (id, start) in texts {
-            let mut entry = old_texts.remove(&id).unwrap_or_default();
-            entry.start = start;
-            geo.texts.insert(id, entry);
-        }
-        geo.atoms = atoms;
+        sync_blocks(&mut tree, &mut geo, &views, state.doc());
     }
 
     pub(crate) fn block_pos(&self, id: u64) -> Option<usize> {
         self.tree.borrow().pos(id)
     }
 
+    /// Whether block `id` is selected (a node selection holds it) and
+    /// focused, kept up to date by `sync_active_blocks`. One signal per
+    /// block, watched once, by the block's view: whatever else in it needs
+    /// the state shares the block's.
     pub(crate) fn watch_block(&self, id: u64) -> ReadSignal<(bool, bool)> {
         let sig = {
             let mut ab = self.active_blocks.borrow_mut();
             let init = (ab.selected == Some(id), ab.focused.contains(&id));
             let sig = signal(init);
-            ab.signals.insert(id, sig);
+            let old = ab.signals.insert(id, sig);
+            // A second watch would take the first one's place, and its
+            // watchers would no longer follow the block.
+            debug_assert!(old.is_none(), "block {id} is watched twice");
             sig
         };
         let active = self.active_blocks.clone();
@@ -946,35 +969,69 @@ impl Rv {
     /// Applies the sink's `text`: what was deleted and typed since, at the
     /// place in it the editor's caret stands for.
     fn sink_edited(&self, text: &str) {
-        let (edit, composed) = {
+        let holds_context = sink_holds_context();
+        let (edit, composed, astray) = {
             let mut sink = self.sink.borrow_mut();
-            let (base, caret) = match sink.emptied.take() {
-                // The platform dropped the empty value: the text still extends
-                // what it held. A text equal to what it held was typed again
-                // into the emptied sink: platforms report each edit, so an
-                // edit to the text the platform kept would show. Linux reports
-                // the edits made before it is idle as one: there, the text
-                // deleted and typed again before the empty value arrives reads
-                // the same, and is inserted a second time.
-                Some(old) if text != old && text.starts_with(old.as_str()) => {
-                    let len = old.len();
-                    (old, len)
-                }
-                Some(_) => (String::new(), 0),
-                None => {
-                    let caret = sink.caret.take();
-                    let old = std::mem::take(&mut sink.text);
-                    let caret = caret.unwrap_or(old.len());
-                    (old, caret)
-                }
-            };
-            let edit = sink_edit(&base, caret, text);
-            sink.reported = None;
-            sink.text = text.to_owned();
-            sink.caret = (edit.caret < text.len()).then_some(edit.caret);
-            (edit, sink.composition.is_some())
+            // What the sink was set to when emptied: nothing, or on iOS the
+            // text before the caret.
+            let set = std::mem::take(&mut sink.text);
+            // Where the editor's caret stands in what was set: the end,
+            // unless the platform moved the sink's own caret since
+            // (`follow_sink_caret`, the keyboard's trackpad).
+            let set_caret = sink.caret.take().unwrap_or(set.len());
+            let emptied = sink.emptied.take();
+            // A deletion the platform said it makes, where it makes it: read
+            // against the text it held, the value set or, when it dropped
+            // that, the text it last reported.
+            let exact = sink.deletion.take().and_then(|range| {
+                exact_deletion(&set, set_caret, range, text).or_else(|| {
+                    let old = emptied.as_deref()?;
+                    exact_deletion(old, old.len(), range, text)
+                })
+            });
+            if let Some((edit, aligned)) = exact {
+                sink.reported = None;
+                sink.text = text.to_owned();
+                sink.caret = (edit.caret < text.len()).then_some(edit.caret);
+                sink.editing = holds_context;
+                (edit, sink.composition.is_some(), !aligned)
+            } else {
+                let (base, caret) = match emptied {
+                    // The platform dropped the value set: the text still extends
+                    // what it last reported, at least as far as it extends the
+                    // value set (read against the value set, the edit would have
+                    // typed again the text the platform held). A text equal to
+                    // what it held was typed again into the emptied sink:
+                    // platforms report each edit, so an edit to the text the
+                    // platform kept would show. Linux reports the edits made
+                    // before it is idle as one: there, the text deleted and typed
+                    // again before the empty value arrives reads the same, and is
+                    // inserted a second time.
+                    Some(old)
+                        if text != old
+                            && text.starts_with(old.as_str())
+                            && old.len() >= common_prefix(&set, text) =>
+                    {
+                        let len = old.len();
+                        (old, len)
+                    }
+                    Some(_) | None => (set, set_caret),
+                };
+                let edit = sink_edit(&base, caret, text);
+                sink.reported = None;
+                sink.text = text.to_owned();
+                sink.caret = (edit.caret < text.len()).then_some(edit.caret);
+                sink.editing = holds_context;
+                (edit, sink.composition.is_some(), false)
+            }
         };
         self.sink_value.set(text.to_owned());
+        // Reported here, not in `text_input`: a soft keyboard's text reaches
+        // the editor only through the sink, and `text_input` also takes the
+        // app's own `insertText`, which is not the user typing.
+        if !edit.inserted.is_empty() && !self.editable() {
+            self.cx.emit(RichEditorEvent::ReadonlyInput);
+        }
         for _ in 0..edit.backspaces {
             self.key(&KeyEvent::new("Backspace"));
         }
@@ -990,13 +1047,22 @@ impl Rv {
                 self.key(&KeyEvent::new("Enter"));
             }
         }
-        {
+        let context = self.sink_context();
+        let refill = {
             let mut sink = self.sink.borrow_mut();
+            sink.editing = false;
             if !sink.composing {
                 sink.composition = None;
             }
-        }
-        if self.sink.borrow().text.len() > SINK_LIMIT {
+            // On iOS the platform's text stays while it still ends with the
+            // caret's (setting it again would stop a held Delete), unless the
+            // edit went elsewhere (an input rule, a new block).
+            // A deletion the platform made away from the editor's caret
+            // (the two had parted) was made at the caret, where it shows:
+            // the sink no longer holds what is before it.
+            astray || sink.text.len() > SINK_LIMIT || holds_context && !sink.holds(&context)
+        };
+        if refill {
             self.empty_sink();
         }
     }
@@ -1109,17 +1175,52 @@ impl Rv {
         sink.caret = (to < sink.text.len()).then_some(to);
     }
 
-    /// Empties the sink, unless an input method is composing there.
+    /// Empties the sink, unless an input method is composing there or its
+    /// edit is being applied; on iOS, sets it to the text before the caret
+    /// ([`Self::sink_context`]).
     fn empty_sink(&self) {
+        let context = self.sink_context();
         let mut sink = self.sink.borrow_mut();
-        if sink.composing || sink.text.is_empty() {
+        if sink.composing || sink.editing || sink.text == context {
             return;
         }
         sink.caret = None;
         sink.reported = None;
-        sink.emptied = Some(std::mem::take(&mut sink.text));
+        let held = std::mem::replace(&mut sink.text, context.clone());
+        // Kept until the platform's next report: the text it last reported,
+        // which it still holds if it drops the values set since (an edit
+        // made before they arrived), not a value set and replaced since.
+        sink.emptied.get_or_insert(held);
         drop(sink);
-        self.sink_value.set(String::new());
+        self.sink_value.set(context);
+    }
+
+    /// The text the sink holds for the caret on iOS ([`sink_holds_context`]):
+    /// its textblock's before it, the last [`SINK_CONTEXT`] bytes. Empty for
+    /// a range, a node selection or a gap cursor, and on other platforms.
+    fn sink_context(&self) -> String {
+        if !sink_holds_context() {
+            return String::new();
+        }
+        let state = self.session.state();
+        let selection = state.selection();
+        if selection.as_text().is_none() || !selection.empty() {
+            return String::new();
+        }
+        let head = selection.head();
+        let Ok(at) = state.doc().resolve(head) else {
+            return String::new();
+        };
+        if !at.parent().inline_content() {
+            return String::new();
+        }
+        let line = inline_text(at.parent());
+        let before = utf16_slice(&line, 0, head - at.start(at.depth));
+        let mut cut = before.len().saturating_sub(sink_context_limit());
+        while !before.is_char_boundary(cut) {
+            cut += 1;
+        }
+        before[cut..].to_owned()
     }
 
     /// An input method's composition started, changed or ended: its text
@@ -1151,11 +1252,48 @@ impl Rv {
     }
 
     /// A key the sink reports itself (soft keyboards: Backspace in an
-    /// empty sink).
-    pub(crate) fn sink_key(&self, key: &str) {
+    /// empty sink), and on iOS where a deletion it is about to make goes
+    /// (`range`, UTF-16 in its text).
+    pub(crate) fn sink_key(&self, key: &str, range: Option<(usize, usize)>) {
         if key == "Backspace" && self.sink.borrow().text.is_empty() {
             self.key(&KeyEvent::new("Backspace"));
+            return;
         }
+        let mut sink = self.sink.borrow_mut();
+        // Where the platform is about to delete (iOS says): read with the
+        // text it reports next. Composing, the text is the composition's.
+        sink.deletion = match (key, range) {
+            ("Backspace", Some((start, end))) if start < end && !sink.composing => {
+                Some((start, end))
+            }
+            _ => None,
+        };
+    }
+
+    /// The sink's key press: its key, and where the platform says the edit
+    /// goes (`start`, `end`, UTF-16, on iOS).
+    pub(crate) fn sink_key_event(&self, payload: &EventPayload) {
+        let EventPayload::Map(fields) = payload else {
+            return;
+        };
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value)
+        };
+        let Some(PayloadValue::Str(key)) = field("key") else {
+            return;
+        };
+        let range = match (field("start"), field("end")) {
+            (Some(PayloadValue::Number(start)), Some(PayloadValue::Number(end)))
+                if *start >= 0.0 && *end >= *start =>
+            {
+                Some((*start as usize, *end as usize))
+            }
+            _ => None,
+        };
+        self.sink_key(key, range);
     }
 
     // Keys.
@@ -1396,6 +1534,20 @@ impl Rv {
                 self.set_selection(Selection::near(&p, m.dir), true);
             }
             return;
+        }
+        // Left or Right onto a selectable inline atom drawn by a node view
+        // (a chip) selects it as a node, as ProseMirror does; the next one
+        // leaves it on the far side. Only a node view shows it is selected
+        // (its `selected`): an atom drawn otherwise (a built-in image) is
+        // stepped over, as the caret, hidden under a node selection, would
+        // leave nothing to see.
+        if !m.extend
+            && m.unit == Unit::Char
+            && let Some(node) = inline_node_beside(&doc, &sel, m.dir, |node| {
+                self.node_view(node.ty().name()).is_some()
+            })
+        {
+            return self.set_selection(node, true);
         }
         let head = sel.head();
         let affinity = sel.affinity();
@@ -1733,8 +1885,11 @@ impl Rv {
         tr.set_origin(TransactionOrigin::Api);
         self.session
             .dispatch(tr)
-            .map(|_| ())
-            .map_err(|e| format!("setDocJson: {e}"))
+            .map_err(|e| format!("setDocJson: {e}"))?;
+        // The sink held what was typed into the document this replaced:
+        // an input method must not read it as text still there.
+        self.empty_sink();
+        Ok(())
     }
 
     // The clipboard.
@@ -1772,10 +1927,12 @@ impl Rv {
     /// `clipboard_text_parser`; then `transform_pasted`, and `handle_paste`
     /// or a replace of the selection. Into code, the plain text is pasted
     /// as it is; HTML that parses to nothing falls back to the text.
-    /// A paste: files go to the app (`onPasteFiles`), text and HTML into
-    /// the document.
+    /// A paste: files go to the app (`onPasteFiles`) with any text and HTML
+    /// copied along with them, which the app inserts if it wants; otherwise
+    /// text and HTML go into the document.
     pub(crate) fn paste_event(&self, p: &nsh_core::PasteEvent) {
-        if self.editable() && (!p.files.is_empty() || !p.uris.is_empty()) {
+        if self.editable() && (!p.files.is_empty() || !p.too_large.is_empty() || !p.uris.is_empty())
+        {
             let files = p
                 .files
                 .iter()
@@ -1788,7 +1945,18 @@ impl Rv {
             self.cx
                 .emit(RichEditorEvent::PasteFiles(RichEditorPastedFiles {
                     files,
+                    too_large: p
+                        .too_large
+                        .iter()
+                        .map(|file| RichEditorUnreadFile {
+                            name: file.name.clone(),
+                            mime: file.mime.clone(),
+                            size: file.len,
+                        })
+                        .collect(),
                     uris: p.uris.clone(),
+                    text: p.text.clone(),
+                    html: p.html.clone(),
                 }));
             return;
         }
@@ -2919,6 +3087,205 @@ impl Rv {
     }
 }
 
+/// Gives the blocks of `doc` their ids ([`Rv::sync_tree`]): walks only the
+/// top-level blocks between the unchanged ones at its start and end, and
+/// moves those after them by the size the edit added; the whole document
+/// when that cannot be done (the first document, a table in the change).
+fn sync_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, doc: &Node) {
+    if !sync_changed_blocks(tree, geo, views, doc) {
+        sync_all_blocks(tree, geo, views, doc);
+    }
+}
+
+/// [`sync_blocks`] over the whole document.
+fn sync_all_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, doc: &Node) {
+    let prev_blocks = tree.positions.len();
+    let prev_texts = geo.texts.len();
+    tree.positions.clear();
+    tree.by_pos.clear();
+    tree.tables.clear();
+    tree.table_holders.clear();
+    tree.path.clear();
+    tree.path.push(DOC);
+    geo.text_order.clear();
+    let mut alive = FxHashSet::with_capacity_and_hasher(prev_blocks, Default::default());
+    let mut texts = FxHashMap::with_capacity_and_hasher(prev_texts, Default::default());
+    let mut atoms = FxHashMap::default();
+    walk(
+        tree,
+        views,
+        DOC,
+        DOC,
+        doc,
+        0,
+        &mut alive,
+        &mut texts,
+        &mut geo.text_order,
+        &mut atoms,
+    );
+    tree.path.clear();
+    tree.children
+        .retain(|id, _| *id == DOC || alive.contains(id));
+    geo.frames
+        .retain(|id, _| alive.contains(&(id & !(1 << 62))));
+    geo.texts.retain(|id, _| texts.contains_key(id));
+    for (id, start) in texts {
+        geo.texts.entry(id).or_default().start = start;
+    }
+    geo.atoms = atoms;
+    tree.doc_size = doc.content().size();
+}
+
+/// [`sync_blocks`] over the changed top-level blocks; false when it cannot
+/// be done that way.
+fn sync_changed_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, doc: &Node) -> bool {
+    let Some(old) = tree.children.get(&DOC) else {
+        return false;
+    };
+    let content = doc.content();
+    let (old_len, new_len) = (old.len(), content.child_count());
+    let mut head = 0;
+    while head < old_len.min(new_len) && old[head].node.ptr_eq(content.child(head)) {
+        head += 1;
+    }
+    let mut tail = 0;
+    while tail < (old_len - head).min(new_len - head)
+        && old[old_len - 1 - tail]
+            .node
+            .ptr_eq(content.child(new_len - 1 - tail))
+    {
+        tail += 1;
+    }
+    let (old_end, new_end) = (old_len - tail, new_len - tail);
+    // Where the changed blocks start (the same before and after), and where
+    // the unchanged ones after them start, before and after: the edit added
+    // what the document grew by.
+    let delta = content.size() as isize - tree.doc_size as isize;
+    let block_end = |item: &BlockItem| tree.pos(item.id).map(|pos| pos + item.node.node_size());
+    let mid_start = match head {
+        0 => Some(0),
+        _ => block_end(&old[head - 1]),
+    };
+    let old_tail_start = match old.get(old_end) {
+        Some(item) => tree.pos(item.id),
+        None => Some(usize::MAX),
+    };
+    let (Some(mid_start), Some(old_tail_start)) = (mid_start, old_tail_start) else {
+        return false;
+    };
+    let mut new = Vec::with_capacity(new_end - head);
+    let mut pos = mid_start;
+    for i in head..new_end {
+        let child = content.child(i);
+        new.push((child.clone(), pos));
+        pos += child.node_size();
+    }
+    // The blocks the change had, however deep.
+    let mut old_mid = Vec::new();
+    for item in &old[head..old_end] {
+        subtree_ids(tree, item.id, &mut old_mid);
+    }
+    // Tables are kept whole-document lists: a change with one walks all.
+    if old_mid
+        .iter()
+        .any(|id| tree.tables.iter().any(|(t, _)| t == id))
+        || new.iter().any(|(n, _)| holds_table(n))
+    {
+        return false;
+    }
+    // The blocks after the change, however deep: the end of the list by
+    // position. The walk adds the change's between those before and them.
+    let first_moved = tree
+        .by_pos
+        .partition_point(|&(pos, _)| pos < old_tail_start);
+    let mut moved = tree.by_pos.split_off(first_moved);
+    let first_mid = tree.by_pos.partition_point(|&(pos, _)| pos < mid_start);
+    tree.by_pos.truncate(first_mid);
+
+    let mut items = tree.children.remove(&DOC).unwrap_or_default();
+    let mut alive = FxHashSet::default();
+    let mut texts = FxHashMap::default();
+    let mut text_order = Vec::new();
+    let mut atoms = FxHashMap::default();
+    tree.path.clear();
+    tree.path.push(DOC);
+    let mid = walk_items(
+        tree,
+        views,
+        DOC,
+        &items[head..old_end],
+        &new,
+        &mut alive,
+        &mut texts,
+        &mut text_order,
+        &mut atoms,
+    );
+    tree.path.clear();
+    items.splice(head..old_end, mid);
+    tree.children.insert(DOC, items);
+
+    for id in old_mid {
+        if alive.contains(&id) {
+            continue;
+        }
+        tree.children.remove(&id);
+        tree.positions.remove(&id);
+        geo.frames.remove(&id);
+        geo.frames.remove(&slot_id(id));
+        geo.texts.remove(&id);
+        geo.atoms.remove(&id);
+    }
+    let shift = |pos: &mut usize| *pos = pos.wrapping_add_signed(delta);
+    if delta != 0 {
+        for (pos, id) in &mut moved {
+            shift(pos);
+            if let Some(at) = tree.positions.get_mut(id) {
+                *at = *pos;
+            }
+            if let Some(at) = geo.atoms.get_mut(id) {
+                shift(at);
+            }
+            if let Some(text) = geo.texts.get_mut(id) {
+                shift(&mut text.start);
+            }
+        }
+    }
+    tree.by_pos.append(&mut moved);
+    for (id, start) in texts {
+        geo.texts.entry(id).or_default().start = start;
+    }
+    geo.atoms.extend(atoms);
+    // The textblocks in order: those before the change, the change's, those
+    // after it moved.
+    let order = &mut geo.text_order;
+    let before = order.partition_point(|&(start, _)| start <= mid_start);
+    let after = order.partition_point(|&(start, _)| start <= old_tail_start);
+    let mut rest = order.split_off(after);
+    order.truncate(before);
+    order.extend(text_order);
+    for entry in &mut rest {
+        shift(&mut entry.0);
+    }
+    order.append(&mut rest);
+    tree.doc_size = content.size();
+    true
+}
+
+/// Block `id` and the blocks in it, however deep.
+fn subtree_ids(tree: &Tree, id: u64, out: &mut Vec<u64>) {
+    out.push(id);
+    if let Some(children) = tree.children.get(&id) {
+        for child in children {
+            subtree_ids(tree, child.id, out);
+        }
+    }
+}
+
+/// Whether `node` is or holds a table.
+fn holds_table(node: &Node) -> bool {
+    is_table(node) || (!node.is_textblock() && node.content().iter().any(holds_table))
+}
+
 /// The walk of [`Rv::sync_tree`] over `node`'s children (content starting
 /// at `start`), rendered in box `parent`.
 #[allow(clippy::too_many_arguments, reason = "the walk's accumulators")]
@@ -2929,17 +3296,25 @@ fn walk(
     parent: u64,
     node: &Node,
     start: usize,
-    alive: &mut HashSet<u64>,
-    texts: &mut HashMap<u64, usize>,
+    alive: &mut FxHashSet<u64>,
+    texts: &mut FxHashMap<u64, usize>,
     text_order: &mut Vec<(usize, u64)>,
-    atoms: &mut HashMap<u64, usize>,
+    atoms: &mut FxHashMap<u64, usize>,
 ) {
     let old = tree.children.remove(&id).unwrap_or_default();
-    let mut used = vec![false; old.len()];
-    let mut by_ptr: Option<rustc_hash::FxHashMap<usize, VecDeque<usize>>> = None;
+    let children = child_blocks(node, start);
+    let items = walk_items(
+        tree, views, parent, &old, &children, alive, texts, text_order, atoms,
+    );
+    tree.children.insert(id, items);
+}
+
+/// The blocks among `node`'s children (content starting at `start`), with
+/// their positions.
+fn child_blocks(node: &Node, start: usize) -> Vec<(Node, usize)> {
     // A table's children are its cells, row after row: rows have no view,
     // the table is the grid its cells are placed in.
-    let children: Vec<(Node, usize)> = if is_table(node) {
+    if is_table(node) {
         let mut cells = Vec::new();
         let mut row_pos = start;
         for row in node.content().iter() {
@@ -2961,10 +3336,29 @@ fn walk(
                 (child.clone(), at)
             })
             .collect()
-    };
+    }
+}
+
+/// The blocks `children` are, in box `parent`, reusing the ids of `old`
+/// (the blocks they were).
+#[allow(clippy::too_many_arguments, reason = "the walk's accumulators")]
+fn walk_items(
+    tree: &mut Tree,
+    views: &NodeViews,
+    parent: u64,
+    old: &[BlockItem],
+    children: &[(Node, usize)],
+    alive: &mut FxHashSet<u64>,
+    texts: &mut FxHashMap<u64, usize>,
+    text_order: &mut Vec<(usize, u64)>,
+    atoms: &mut FxHashMap<u64, usize>,
+) -> Vec<BlockItem> {
+    let mut used = vec![false; old.len()];
+    let mut by_ptr: Option<rustc_hash::FxHashMap<usize, VecDeque<usize>>> = None;
     let mut items = Vec::with_capacity(children.len());
     for (index, (child, pos)) in children.iter().enumerate() {
         let (child, pos) = (child, *pos);
+        tree.walked += 1;
         // The same node first (at the same index in O(1), else indexed by
         // pointer), then the node at its index with its type.
         let same_ptr = if old
@@ -3009,7 +3403,7 @@ fn walk(
         };
         alive.insert(child_id);
         tree.positions.insert(child_id, pos);
-        tree.by_pos.insert(pos, child_id);
+        tree.by_pos.push((pos, child_id));
         items.push(BlockItem {
             id: child_id,
             node: child.clone(),
@@ -3062,7 +3456,7 @@ fn walk(
             tree.path.truncate(depth);
         }
     }
-    tree.children.insert(id, items);
+    items
 }
 
 /// The session of a view without one: from the `schema`, `content` and
@@ -3249,6 +3643,43 @@ pub(crate) fn drop_transaction(
     tr.set_meta("uiEvent", Value::from("drop"));
     tr.scroll_into_view();
     Some(tr)
+}
+
+/// The node selection of the inline atom right beside a caret toward
+/// `dir`, when its type can be selected and `shown` says its selection
+/// shows (prosemirror-view's `selectHorizontally`). Atoms whose spec turns
+/// `selectable` off (a mention, a hard break) are left to the caret, which
+/// steps over them.
+fn inline_node_beside(
+    doc: &Node,
+    sel: &Selection,
+    dir: i32,
+    shown: impl Fn(&Node) -> bool,
+) -> Option<Selection> {
+    if !sel.empty() || sel.as_text().is_none() {
+        return None;
+    }
+    let head = sel.resolved_head();
+    // An atom is a child of the textblock, so it is beside the caret only
+    // between children; inside a text, `node_after` and `node_before`
+    // would cut a copy of it on every press.
+    if head.text_offset() != 0 || !head.parent().inline_content() {
+        return None;
+    }
+    let node = if dir > 0 {
+        head.node_after()
+    } else {
+        head.node_before()
+    }?;
+    if node.is_text() || !node.is_atom() || !NodeSelection::is_selectable(&node) || !shown(&node) {
+        return None;
+    }
+    let from = if dir > 0 {
+        head.pos
+    } else {
+        head.pos - node.node_size()
+    };
+    Some(NodeSelection::create(doc, from))
 }
 
 /// A textblock's content as text: its texts, and U+FFFC for each inline
@@ -3456,8 +3887,12 @@ mod tests {
         use crate::rich_editor::tables::test_util::{cell_pos, doc, grid, p};
         let d = doc(vec![p("x"), grid(&[&["a", "b"], &["c", "d"]])]);
         let mut tree = Tree::default();
-        let (mut alive, mut texts, mut text_order, mut atoms) =
-            (HashSet::new(), HashMap::new(), Vec::new(), HashMap::new());
+        let (mut alive, mut texts, mut text_order, mut atoms) = (
+            FxHashSet::default(),
+            FxHashMap::default(),
+            Vec::new(),
+            FxHashMap::default(),
+        );
         let views = NodeViews::default();
         walk(
             &mut tree,
@@ -3487,6 +3922,102 @@ mod tests {
         assert_eq!(texts[&first.id], cell_pos(&d, "a") + 2);
     }
 
+    /// The tree and geometry [`sync_blocks`] gives, comparable.
+    fn synced_state(tree: &Tree, geo: &Geometry) -> impl PartialEq + std::fmt::Debug {
+        let mut positions: Vec<_> = tree.positions.iter().map(|(a, b)| (*a, *b)).collect();
+        positions.sort_unstable();
+        let by_pos = tree.by_pos.clone();
+        let mut children: Vec<(u64, Vec<(u64, u64)>)> = tree
+            .children
+            .iter()
+            .map(|(id, items)| (*id, items.iter().map(|b| (b.id, b.parent)).collect()))
+            .collect();
+        children.sort_unstable();
+        let mut texts: Vec<_> = geo.texts.iter().map(|(id, g)| (*id, g.start)).collect();
+        texts.sort_unstable();
+        let mut atoms: Vec<_> = geo.atoms.iter().map(|(a, b)| (*a, *b)).collect();
+        atoms.sort_unstable();
+        let tables: Vec<u64> = tree.tables.iter().map(|(id, _)| *id).collect();
+        (
+            positions,
+            by_pos,
+            children,
+            texts,
+            geo.text_order.clone(),
+            atoms,
+            tables,
+        )
+    }
+
+    #[test]
+    fn an_edit_walks_the_blocks_it_changed() {
+        use crate::rich_editor::tables::test_util::{doc, grid, p, schema};
+        let s = schema();
+        let quote = |text: &str| {
+            s.node(
+                "blockquote",
+                None,
+                Fragment::from(vec![p(text), p("more")]),
+                vec![],
+            )
+            .unwrap()
+        };
+        let views = NodeViews::default();
+        for n in [250, 1000, 4000] {
+            let blocks: Vec<Node> = (0..n)
+                .map(|i| {
+                    if i % 7 == 3 {
+                        quote(&format!("quote {i}"))
+                    } else {
+                        p(&format!("paragraph {i}"))
+                    }
+                })
+                .collect();
+            let (mut tree, mut geo) = (Tree::default(), Geometry::default());
+            sync_blocks(&mut tree, &mut geo, &views, &doc(blocks.clone()));
+            assert!(tree.walked > n);
+
+            // Typing in a paragraph, in a quote, splitting one, deleting one,
+            // and a table: each edit walks its blocks alone (the table, the
+            // whole document), and leaves what a new walk gives.
+            let mut edits: Vec<Vec<Node>> = Vec::new();
+            let mut typed = blocks.clone();
+            typed[10] = p("paragraph 10!");
+            edits.push(typed.clone());
+            typed[3] = quote("quote 3!");
+            edits.push(typed.clone());
+            typed.splice(20..21, [p("para"), p("graph 20")]);
+            edits.push(typed.clone());
+            typed.remove(n / 2);
+            edits.push(typed.clone());
+            typed[n - 10] = p("near the end");
+            edits.push(typed.clone());
+            typed.insert(5, grid(&[&["a", "b"]]));
+            edits.push(typed.clone());
+            typed[40] = p("after a table");
+            edits.push(typed.clone());
+            for (step, blocks) in edits.into_iter().enumerate() {
+                let d = doc(blocks);
+                tree.walked = 0;
+                sync_blocks(&mut tree, &mut geo, &views, &d);
+                let walked = tree.walked;
+                if step != 5 {
+                    assert!(walked <= 3, "{n} blocks, edit {step}: walked {walked}");
+                }
+                let (mut fresh, mut fresh_geo) = (Tree::default(), Geometry::default());
+                // The same ids: a walk from the tree before reuses them.
+                fresh.children = tree.children.clone();
+                fresh.next = tree.next;
+                sync_all_blocks(&mut fresh, &mut fresh_geo, &views, &d);
+                assert_eq!(
+                    synced_state(&tree, &geo),
+                    synced_state(&fresh, &fresh_geo),
+                    "{n} blocks, edit {step}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_boxes_around_a_table_hold_it() {
         use crate::rich_editor::{
@@ -3512,8 +4043,12 @@ mod tests {
             .unwrap();
         let d = doc(vec![p("x"), grid(&[&["top"]]), quote]);
         let mut tree = Tree::default();
-        let (mut alive, mut texts, mut text_order, mut atoms) =
-            (HashSet::new(), HashMap::new(), Vec::new(), HashMap::new());
+        let (mut alive, mut texts, mut text_order, mut atoms) = (
+            FxHashSet::default(),
+            FxHashMap::default(),
+            Vec::new(),
+            FxHashMap::default(),
+        );
         // As `sync_tree` starts it: in the document's box.
         tree.path.push(DOC);
         walk(

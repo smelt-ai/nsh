@@ -234,6 +234,9 @@ pub(crate) struct RareAttrs {
     pub(crate) selectable_view: bool,
     /// The text continues the one before it ([`Element::continues_text`]).
     pub(crate) continues_text: bool,
+    /// Its children take its position among its siblings
+    /// (`Element::__pass_position`).
+    pub(crate) pass_position: bool,
     /// The states it shows as its control's part
     /// ([`Interactive::project_checked`]).
     pub(crate) projected_states: u16,
@@ -269,6 +272,7 @@ impl RareAttrs {
             && self.bound.is_empty()
             && !self.selectable_view
             && !self.continues_text
+            && !self.pass_position
             && self.projected_states == 0
             && self.projected_data.is_empty()
             && self.projected_active.is_none()
@@ -440,6 +444,9 @@ impl Attrs {
             }
             if sr.continues_text != or.continues_text {
                 out.push(Prop::ContinuesText(sr.continues_text));
+            }
+            if sr.pass_position != or.pass_position {
+                out.push(Prop::PassPosition(sr.pass_position));
             }
             if sr.projected_states != or.projected_states {
                 out.push(Prop::ProjectedStates(sr.projected_states));
@@ -623,6 +630,7 @@ pub struct ListConfig {
     pub(crate) scrollbar_visible: Option<bool>,
     pub(crate) content: Option<ListContentStyle>,
     pub(crate) follow_end: Option<f32>,
+    pub(crate) follow_end_animated: Option<bool>,
     pub(crate) alignment: Option<crate::ListAlignment>,
     pub(crate) viewport: Option<crate::ListViewport>,
 }
@@ -652,8 +660,12 @@ impl ListConfig {
         if self.content != old.content {
             out.push(Prop::ListContent(self.content.unwrap_or_default()));
         }
-        if self.follow_end != old.follow_end {
-            out.push(Prop::FollowEnd(self.follow_end.map(Points)));
+        if self.follow_end != old.follow_end || self.follow_end_animated != old.follow_end_animated
+        {
+            out.push(Prop::FollowEnd(
+                self.follow_end.map(Points),
+                self.follow_end_animated.unwrap_or(false),
+            ));
         }
         if self.alignment != old.alignment {
             out.push(Prop::ListAlignment(self.alignment.unwrap_or_default()));
@@ -681,6 +693,10 @@ pub(crate) enum ElKind {
     /// What a view fills a nested component's slot `name` with: its
     /// children, placed as they are where the nested view places the slot.
     Fill(&'static str),
+    /// What a view gives a nested component as its root's tooltip
+    /// ([`ComponentElement::tooltip`]): its one child, an element of that
+    /// view, which the root's node shows as a `tooltip` prop's.
+    Tooltip,
     /// Where the nested view places what a view filled slot `name` with
     /// (no node of its own).
     Filled(&'static str),
@@ -1153,6 +1169,23 @@ pub trait Element: IntoElement + Sized {
         self
     }
 
+    /// Hands the view's position among its siblings to its children: their
+    /// `first:`, `last:`, `odd:`, `even:` and `only:` classes read the
+    /// view's place, not theirs among its children. For a view that only
+    /// wraps its content, as the root an [`each`](super::each) row needs
+    /// around a [`dynamic`](super::dynamic): the content then styles as
+    /// though it were the row. Off by default. Internal: only the base
+    /// components (`TextView`) use it; not part of the public API.
+    #[doc(hidden)]
+    fn __pass_position(mut self, pass: impl IntoReactive<bool>) -> Self {
+        self.node().bind_attr(pass, |a, pass| {
+            if pass || a.rare.is_some() {
+                a.rare_mut().pass_position = pass;
+            }
+        });
+        self
+    }
+
     /// What a copy of the text around the view gives in its place, when
     /// the view is inside a text (`copyText`): an inline formula's source
     /// (`$x^2$`), an emoji image's character. Selecting across the view
@@ -1171,6 +1204,16 @@ pub trait Element: IntoElement + Sized {
         super::host::bind_prop(self.node(), text, |text: SharedString| {
             Prop::CopyText(Some(text.to_arc()))
         });
+        self
+    }
+
+    /// Internal (components): the view already stands clear of the
+    /// software keyboard (a bottom sheet the keyboard lifts), so
+    /// `env(keyboard-inset-height)` reads 0 in it and in its subtree, and
+    /// content padded by it is not lifted a second time.
+    #[doc(hidden)]
+    fn clears_keyboard(mut self, clears: impl IntoReactive<bool>) -> Self {
+        super::host::bind_prop(self.node(), clears, Prop::ClearsKeyboard);
         self
     }
 
@@ -1279,9 +1322,46 @@ impl Style {
             .filter(|c| *c != crate::element::AdaptiveColor::from(crate::Color::TRANSPARENT))
     }
 
+    /// Internal (components): this style with its `maxHeight` at most
+    /// `cap`. A length or a percentage of `basis` (the height its view's
+    /// percentages are of) taller than `cap`, or none, gives way to `cap`;
+    /// a shorter one stays. A bottom sheet the keyboard lifts keeps its
+    /// top below the status bar so, whatever height the app gives it.
+    #[doc(hidden)]
+    pub fn max_height_at_most(&self, cap: Points, basis: Points) -> Self {
+        use taffy::CompactLength;
+        let declared = self.decls().iter().rev().find_map(|decl| match decl {
+            crate::StyleDecl::Set(crate::StyleKey::MaxHeight, crate::PropertyValue::Lpa(v)) => {
+                let raw = v.into_raw();
+                Some(match raw.tag() {
+                    CompactLength::LENGTH_TAG => Some(raw.value()),
+                    CompactLength::PERCENT_TAG => Some(basis.0 * raw.value()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        });
+        if declared.flatten().is_some_and(|height| height <= cap.0) {
+            return self.clone();
+        }
+        self.clone().with(
+            crate::StyleKey::MaxHeight,
+            crate::PropertyValue::Lpa(taffy::LengthPercentageAuto::length(cap.0.max(0.0))),
+        )
+    }
+
     /// Its declarations, in order (not its typed styles').
     pub fn decls(&self) -> &[crate::StyleDecl] {
         self.0.as_deref().map_or(&[], crate::StylePatch::decls)
+    }
+
+    /// Whether it has typed styles (Rust's [`StyleRefinement`], static or
+    /// bound): a style JS gives has none. A component that applies a style
+    /// it is given after its own bound styles reads it to bind only the
+    /// styles that need it ([`Element::inline_style`] of a closure binds
+    /// the typed styles after the element's own).
+    pub fn is_typed(&self) -> bool {
+        !self.1.is_empty()
     }
 
     /// Applies it to `node` in `variant`: the declarations with `attr`, the
@@ -1707,6 +1787,16 @@ pub trait Accessible: Element {
     ) -> Self {
         self.node()
             .bind_attr(target, |a, target: Option<super::ElementTarget>| {
+                // None leaves it unset rather than set to none: an element
+                // of the app's in a slot keeps the one the app names
+                // (`slots::merged`), and one named before goes back to none
+                // (`Attrs::changes`).
+                if target.is_none() {
+                    a.props.retain(|p| {
+                        !matches!(p, Prop::Accessibility(AccessibilityProp::DescribedBy(_)))
+                    });
+                    return;
+                }
                 super::host::set_in(
                     &mut a.props,
                     Prop::Accessibility(AccessibilityProp::DescribedBy(target)),
@@ -1805,6 +1895,44 @@ pub fn __hint_tooltip(node: &mut ElNode, hint: AnyElement) {
     let mut hint = hint.0;
     hint.key = Some("tooltip".into());
     node.children.push(hint);
+}
+
+/// A component element's node, given the host attributes of its root with
+/// the methods a view takes them by: the core puts them on the root's node,
+/// over the root's own ([`ComponentElement::focusable`] and the like).
+struct GivenHost(ElNode);
+
+impl Element for GivenHost {
+    fn node(&mut self) -> &mut ElNode {
+        &mut self.0
+    }
+}
+
+impl IntoElement for GivenHost {
+    fn into_element(self) -> AnyElement {
+        AnyElement(self.0)
+    }
+}
+
+impl Accessible for GivenHost {}
+impl Interactive for GivenHost {}
+
+/// Sets host attributes on component element `node` as `set` sets them on
+/// a view.
+fn give_host(node: &mut ElNode, set: impl FnOnce(GivenHost) -> GivenHost) {
+    let taken = std::mem::replace(node, ElNode::new(Tag::View));
+    *node = set(GivenHost(taken)).0;
+}
+
+/// Gives component element `node` `tooltip` for its root (in place of one
+/// given before): the element as [`Interactive::tooltip`] makes it for a
+/// view, out of the component's content.
+fn give_tooltip(node: &mut ElNode, tooltip: impl IntoTooltip) {
+    let mut given = ElNode::new(Tag::View);
+    given.kind = ElKind::Tooltip;
+    tooltip.apply_tooltip(&mut given);
+    node.children.retain(|c| !matches!(c.kind, ElKind::Tooltip));
+    node.children.push(given);
 }
 
 /// Elements that take touches.
@@ -1967,9 +2095,10 @@ pub trait Interactive: Element {
     /// The selection across the texts of a selectable view
     /// ([`Self::selectable`]) changed: the selected text, as a copy gives
     /// it, empty once nothing is selected, where it starts in the view's
-    /// whole text, and the box around it in the view and in its root view
-    /// (TSX `onSelectionChange` of a `<View selectable>`, `{ text, start,
-    /// bounds, pageBounds }`). Only the outermost selectable view of an area
+    /// whole text, the box around it in the view and in its root view, and
+    /// the list items its ends are in (TSX `onSelectionChange` of a
+    /// `<View selectable>`, `{ text, start, bounds, pageBounds, anchor,
+    /// focus }`). Only the outermost selectable view of an area
     /// reports it; an [`Input`](super::Input)'s own selection is its
     /// `on_selection_change`.
     fn on_text_selection_change<M>(
@@ -2981,17 +3110,29 @@ pub struct Child(ChildRef);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChildRef {
-    Js(NodeId),
+    /// A JS child, and whether it is text.
+    Js(NodeId, bool),
     Row,
 }
 
 impl Child {
-    pub(crate) fn js(id: NodeId) -> Self {
-        Self(ChildRef::Js(id))
+    pub(crate) fn js(id: NodeId, text: bool) -> Self {
+        Self(ChildRef::Js(id, text))
     }
 
     pub(crate) fn row() -> Self {
         Self(ChildRef::Row)
+    }
+
+    /// The child is text: a string (`<Button>Save</Button>`, Rust's
+    /// `.child("Save")`) or a `Text`. A component that wraps its children
+    /// in a text of its own (a label taking its text styles) wraps this
+    /// one, and places any other child (a view, an image, an icon) as it
+    /// is: in a text, a view is an inline attachment that sits on the
+    /// line, as tall as the text's line. A list row's content is never
+    /// text.
+    pub fn is_text(&self) -> bool {
+        matches!(self.0, ChildRef::Js(_, true))
     }
 }
 
@@ -2999,7 +3140,7 @@ impl IntoElement for Child {
     fn into_element(self) -> AnyElement {
         let mut node = ElNode::new(Tag::View);
         node.kind = match self.0 {
-            ChildRef::Js(id) => ElKind::JsChild(id),
+            ChildRef::Js(id, _) => ElKind::JsChild(id),
             ChildRef::Row => ElKind::Children,
         };
         AnyElement(node)
@@ -3069,7 +3210,18 @@ impl IntoElement for Children {
 /// follow the states of that root, as an app's `active:` / `hover:`
 /// classes on a TSX component do. It hears and is to
 /// assistive technologies what the component says (its events and props):
-/// it is not [`Interactive`] or [`Accessible`]. The element a
+/// it is not [`Interactive`] or [`Accessible`]. The few host attributes it
+/// takes besides ([`ComponentBuilder::tooltip`],
+/// [`ComponentBuilder::focusable`], the accessibility label, description,
+/// value, actions, active descendant and controlled element) go on that
+/// root's node as its test id does, over the root's own; given along a
+/// chain of components whose views' roots are components, the outer wins
+/// (accessibility actions add up: one named as the root's own replaces
+/// it), and a TSX app's on the component's host are the outermost. A
+/// component whose props have one
+/// of these names keeps its own: the prop's setter comes before the method
+/// (as TSX gives the component, not its root, a prop it declares), and
+/// nothing of that name goes on the root. The element a
 /// `#[component]`'s constructor makes (`button()`) wraps one
 /// ([`ComponentBuilder`]).
 pub struct ComponentElement<C: Component> {
@@ -3416,6 +3568,92 @@ pub trait ComponentBuilder: Element {
         self
     }
 
+    /// A hint about its root, shown as [`Interactive::tooltip`] shows a
+    /// view's (TS: `tooltip` given the component): the element is this
+    /// view's, its root's node shows it, over a tooltip the components
+    /// it holds give the same node.
+    fn tooltip(mut self, tooltip: impl IntoTooltip) -> Self {
+        give_tooltip(self.node(), tooltip);
+        self
+    }
+
+    /// Whether its root is a stop of the keyboard focus (Tab), as
+    /// [`Interactive::focusable`] says of a view: false leaves a root that
+    /// takes presses to the pointer, over what the component says.
+    fn focusable(mut self, focusable: impl IntoReactive<bool>) -> Self {
+        give_host(self.node(), |n| n.focusable(focusable));
+        self
+    }
+
+    /// What screen readers say of its root, as [`Accessible::label`] says
+    /// of a view (TS: `accessibilityLabel` given the component), over the
+    /// root's own. A component's own `accessibility_label` prop comes
+    /// before it.
+    fn accessibility_label(mut self, label: impl IntoReactive<SharedString>) -> Self {
+        give_host(self.node(), |n| n.label(label));
+        self
+    }
+
+    /// More about its root than its name, which screen readers read after
+    /// it, as [`Accessible::accessibility_description`] (TS:
+    /// `accessibilityDescription` given the component), over the root's
+    /// own.
+    fn accessibility_description(mut self, description: impl IntoReactive<SharedString>) -> Self {
+        give_host(self.node(), |n| n.accessibility_description(description));
+        self
+    }
+
+    /// Its root's value for screen readers, as
+    /// [`Accessible::accessibility_value`], over the root's own while it
+    /// is set.
+    fn accessibility_value(mut self, value: impl IntoReactive<Option<AccessibilityValue>>) -> Self {
+        give_host(self.node(), |n| n.accessibility_value(value));
+        self
+    }
+
+    /// The actions assistive technologies offer on its root, after the
+    /// root's own (one of the same name replaces it), as
+    /// [`Accessible::accessibility_actions`];
+    /// [`Self::on_accessibility_action`] hears them.
+    fn accessibility_actions(
+        mut self,
+        actions: impl IntoReactive<Vec<crate::AccessibilityActionDef>>,
+    ) -> Self {
+        give_host(self.node(), |n| n.accessibility_actions(actions));
+        self
+    }
+
+    /// An assistive technology performed an action on its root (its
+    /// name), after the component's own listener, as
+    /// [`Interactive::on_accessibility_action`].
+    fn on_accessibility_action<M>(self, listener: impl IntoListener<str, M>) -> Self {
+        let listener = events::typed(listener.into_listener(), events::action);
+        self.__listen(EventKind::AccessibilityAction, listener)
+    }
+
+    /// The element that is the active one while its root keeps the
+    /// keyboard focus, which screen readers read as it changes, as
+    /// [`Accessible::accessibility_active_descendant`]: a field's
+    /// highlighted option. `None` gives none: the root's own stays.
+    fn accessibility_active_descendant(
+        mut self,
+        target: impl IntoReactive<Option<super::ElementRef>>,
+    ) -> Self {
+        give_host(self.node(), |n| n.accessibility_active_descendant(target));
+        self
+    }
+
+    /// The element whose content its root controls, for assistive
+    /// technologies, as [`Accessible::accessibility_controls`]: a field's
+    /// listbox. `None` gives none: the root's own stays.
+    fn accessibility_controls(
+        mut self,
+        target: impl IntoReactive<Option<super::ElementRef>>,
+    ) -> Self {
+        give_host(self.node(), |n| n.accessibility_controls(target));
+        self
+    }
+
     /// Its root's frame, relative to its parent, after each layout that
     /// changes it (TS: `onLayout` given the component), as
     /// [`Interactive::on_layout`].
@@ -3505,6 +3743,14 @@ impl<C: Component> Element for ComponentElement<C> {
 /// view places the app's.
 impl<C: Component> ParentElement for ComponentElement<C> {}
 
+impl<C: Component> ComponentBuilder for ComponentElement<C> {
+    type Component = C;
+
+    fn __element(&mut self) -> &mut ComponentElement<C> {
+        self
+    }
+}
+
 impl<C: Component> IntoElement for ComponentElement<C> {
     fn into_element(self) -> AnyElement {
         AnyElement(self.node)
@@ -3546,5 +3792,39 @@ mod file_listener_tests {
             listener.1.call(&payload);
         }
         assert_eq!(calls.get(), 4);
+    }
+}
+
+#[cfg(test)]
+mod style_tests {
+    use super::*;
+    use crate::{PropertyValue, StyleKey, prelude::*};
+
+    fn red() -> PropertyValue {
+        PropertyValue::Color(Some(rgb(0xff0000).into()))
+    }
+
+    #[test]
+    fn a_style_is_typed_only_with_typed_styles() {
+        let declared = Style::default().with(StyleKey::Color, red());
+        let typed = Style::from(StyleRefinement::default().text_color(rgb(0xff0000)));
+        let bound = Style::from(StyleRefinement::default().text_color(move || rgb(0xff0000)));
+        assert!(!Style::default().is_typed());
+        assert!(!Style::from(StyleRefinement::default()).is_typed());
+        assert!(!Style::from_decls([]).is_typed());
+        assert!(!declared.is_typed());
+        assert!(typed.is_typed());
+        // Bound values alone, no static ones.
+        assert!(bound.is_typed());
+        // Kept by `with` and by `then` on either side.
+        assert!(
+            typed
+                .clone()
+                .with(StyleKey::Opacity, PropertyValue::Number(0.5.into()))
+                .is_typed()
+        );
+        assert!(declared.then(&typed).is_typed());
+        assert!(typed.then(&declared).is_typed());
+        assert!(!declared.then(&declared).is_typed());
     }
 }

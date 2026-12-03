@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nsh_core::{
     AttachmentAlignments, AttributedText, EllipsizeMode, FontExtent, Point, Points, Size,
-    TextAlign, TextEngine, TextLayout, TextLine,
+    TextAlign, TextEngine, TextLayout, TextLine, TextOptions,
 };
 use ratatui_core::style::{Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
@@ -15,6 +15,104 @@ use crate::CellSize;
 #[non_exhaustive]
 pub struct CellTextEngine {
     cells: CellSize,
+}
+
+/// Whether a row may break between `before` and `after` without a space:
+/// either is an ideograph (or kana, hangul, a full-width form), `after` is
+/// no closing mark and `before` no opening one.
+fn breaks_between(before: &Glyph, after: &Glyph) -> bool {
+    let (Some(b), Some(a)) = (before.text.chars().next_back(), after.text.chars().next()) else {
+        return false;
+    };
+    if before.attachment.is_some() || after.attachment.is_some() {
+        return false;
+    }
+    (ideographic(b) || ideographic(a))
+        && !closing(a)
+        && !opening(b)
+        && !a.is_whitespace()
+        && !b.is_whitespace()
+}
+
+/// A character text breaks around (UAX #14's ID class, roughly).
+fn ideographic(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F       // Hangul Jamo
+        | 0x2E80..=0x303E     // CJK radicals, punctuation
+        | 0x3041..=0x33FF     // kana, CJK compatibility
+        | 0x3400..=0x4DBF     // CJK extension A
+        | 0x4E00..=0x9FFF     // CJK unified ideographs
+        | 0xA960..=0xA97F
+        | 0xAC00..=0xD7A3     // Hangul syllables
+        | 0xF900..=0xFAFF     // CJK compatibility ideographs
+        | 0xFE30..=0xFE4F     // CJK compatibility forms
+        | 0xFF00..=0xFFEF     // full-width forms
+        | 0x20000..=0x3FFFD)
+}
+
+/// A mark that never starts a row (kinsoku's 行頭禁則).
+fn closing(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '）'
+            | '」'
+            | '』'
+            | '】'
+            | '》'
+            | '〉'
+            | '〕'
+            | '］'
+            | '｝'
+            | '…'
+            | '‥'
+            | '・'
+            | 'ー'
+            | '々'
+            | '〜'
+            | '％'
+            | ','
+            | '.'
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | ')'
+            | ']'
+            | '}'
+            | '%'
+            | 'ぁ'
+            | 'ぃ'
+            | 'ぅ'
+            | 'ぇ'
+            | 'ぉ'
+            | 'っ'
+            | 'ゃ'
+            | 'ゅ'
+            | 'ょ'
+            | 'ァ'
+            | 'ィ'
+            | 'ゥ'
+            | 'ェ'
+            | 'ォ'
+            | 'ッ'
+            | 'ャ'
+            | 'ュ'
+            | 'ョ'
+    )
+}
+
+/// A mark that never ends a row (行末禁則).
+fn opening(c: char) -> bool {
+    matches!(
+        c,
+        '（' | '「' | '『' | '【' | '《' | '〈' | '〔' | '［' | '｛' | '(' | '[' | '{'
+    )
 }
 
 impl CellTextEngine {
@@ -51,6 +149,9 @@ struct Attachment {
 pub struct PreparedText {
     text: AttributedText,
     glyphs: Vec<Glyph>,
+    /// Cells the first row of each paragraph starts in (`textIndent`,
+    /// rounded to whole Cells; never negative).
+    indent: usize,
 }
 
 pub(crate) struct CellLayout {
@@ -176,22 +277,42 @@ fn glyphs(text: &AttributedText, cells: CellSize, alignments: &AttachmentAlignme
         .collect()
 }
 
-fn wrap(glyphs: &[Glyph], columns: usize) -> Vec<Vec<Glyph>> {
-    let mut rows = Vec::new();
+/// Breaks `glyphs` into rows of at most `columns` Cells, the first row of
+/// each paragraph starting `indent` Cells in (its own room narrowed by as
+/// much). Each row carries the Cells it starts in: `indent` on a
+/// paragraph's first row, 0 on the rest.
+fn wrap(glyphs: &[Glyph], columns: usize, indent: usize) -> Vec<Row> {
+    let mut rows: Vec<Row> = Vec::new();
     let mut start = 0;
+    let mut first = true;
     while start < glyphs.len() {
+        let columns = if first {
+            columns.saturating_sub(indent)
+        } else {
+            columns
+        };
         let mut end = start;
         let mut width = 0;
-        let mut space = None;
+        // The last place the row may break: `(end, next)`, the row ending
+        // at `end` and the next starting at `next` (a space between them is
+        // dropped).
+        let mut space: Option<(usize, usize)> = None;
         let mut has_content = false;
         while end < glyphs.len() && !glyphs[end].text.contains('\n') {
             if width + glyphs[end].width > columns && end > start {
                 break;
             }
+            // Ideographic text (Chinese, Japanese, Korean) breaks between
+            // any two of its characters, as UAX #14 has it, but a closing
+            // mark (`，`、`。`、`）`) never starts a row, nor does an
+            // opening one (`（`、`「`) end one.
+            if has_content && end > start && breaks_between(&glyphs[end - 1], &glyphs[end]) {
+                space = Some((end, end));
+            }
             width += glyphs[end].width;
             if glyphs[end].attachment.is_none() && glyphs[end].text.as_ref() == " " {
                 if has_content {
-                    space = Some(end);
+                    space = Some((end, end + 1));
                 }
             } else {
                 has_content = true;
@@ -212,22 +333,37 @@ fn wrap(glyphs: &[Glyph], columns: usize) -> Vec<Vec<Glyph>> {
                 next += 1;
             }
         } else if end < glyphs.len()
-            && let Some(space) = space.filter(|&s| s > start)
+            && end > start
+            && breaks_between(&glyphs[end - 1], &glyphs[end])
         {
-            end = space;
-            next = space + 1;
+            // The row is full right at a break between two ideographs.
+        } else if end < glyphs.len()
+            && let Some((at, after)) = space.filter(|&(s, _)| s > start)
+        {
+            end = at;
+            next = after;
         }
-        rows.push(glyphs[start..end].to_vec());
+        rows.push(Row {
+            indent: if first { indent } else { 0 },
+            glyphs: glyphs[start..end].to_vec(),
+        });
+        // Only a row that ended at a line break is followed by a paragraph's
+        // first row; one cut at a space, or full between ideographs,
+        // continues its paragraph.
+        first = end < glyphs.len() && glyphs[end].text.contains('\n');
         start = next;
     }
     if glyphs.is_empty() || glyphs.last().is_some_and(|g| g.text.contains('\n')) {
-        rows.push(Vec::new());
+        rows.push(Row {
+            indent,
+            glyphs: Vec::new(),
+        });
     }
     rows
 }
 
 impl CellTextEngine {
-    fn rows(&self, prepared: &PreparedText, width: Option<Points>) -> Vec<Vec<Glyph>> {
+    fn rows(&self, prepared: &PreparedText, width: Option<Points>) -> Vec<Row> {
         let text = &prepared.text;
         let columns = if text.no_wrap {
             usize::MAX
@@ -237,7 +373,16 @@ impl CellTextEngine {
             })
         };
         let glyphs = &prepared.glyphs;
-        let mut rows = wrap(glyphs, columns);
+        // A short label of one word (a name, a time, a field's value) a
+        // box too narrow for it squeezes stays one row, cut with `…` where
+        // the box ends: `ja` / `so` / `n` down a column reads as three
+        // words. A longer run (a URL, a path) still breaks to show it all.
+        let columns = if one_short_word(glyphs) {
+            usize::MAX
+        } else {
+            columns
+        };
+        let mut rows = wrap(glyphs, columns, prepared.indent);
         if text.max_lines > 0 {
             let limit = text.max_lines as usize;
             let truncated = rows.len() > limit;
@@ -246,8 +391,8 @@ impl CellTextEngine {
                 && matches!(text.ellipsize, EllipsizeMode::Head | EllipsizeMode::Middle)
                 && let Some(row) = rows.last_mut()
             {
-                let start = row.first().map_or(0, |glyph| glyph.start);
-                *row = glyphs
+                let start = row.glyphs.first().map_or(0, |glyph| glyph.start);
+                row.glyphs = glyphs
                     .iter()
                     .filter(|glyph| glyph.start >= start && !glyph.text.contains('\n'))
                     .cloned()
@@ -255,7 +400,7 @@ impl CellTextEngine {
             } else if truncated
                 && text.ellipsize == EllipsizeMode::Tail
                 && let Some(row) = rows.last_mut()
-                && let Some(first) = row.first()
+                && let Some(first) = row.glyphs.first()
             {
                 // The last row a clamp shows holds the rest of its
                 // paragraph and is cut at the box, as CoreText, Pango and
@@ -263,7 +408,7 @@ impl CellTextEngine {
                 // leave the ellipsis after a word that fit and the box
                 // empty past it.
                 let from = glyphs.partition_point(|glyph| glyph.start < first.start);
-                *row = glyphs[from..]
+                row.glyphs = glyphs[from..]
                     .iter()
                     .take_while(|glyph| !glyph.text.contains('\n'))
                     .cloned()
@@ -272,14 +417,36 @@ impl CellTextEngine {
             let available = width.map_or(usize::MAX, |w| {
                 (w / self.cells.width() + 0.01).floor() as usize
             });
-            if let Some(row) = rows.last_mut()
-                && (truncated || row.iter().map(|g| g.width).sum::<usize>() > available)
-            {
-                ellipsize(row, available, text.ellipsize);
+            if let Some(row) = rows.last_mut() {
+                // An indented first row is cut where its own row ends: the
+                // indent takes its Cells from the box's width too.
+                let available = available.saturating_sub(row.indent);
+                if truncated || row.glyphs.iter().map(|g| g.width).sum::<usize>() > available {
+                    ellipsize(&mut row.glyphs, available, text.ellipsize);
+                }
             }
         }
         rows
     }
+}
+
+/// The longest word kept on one row when its box is narrower than it.
+const SHORT_WORD: usize = 12;
+
+/// Whether `glyphs` are one short word: no space, line break, ideograph
+/// or attachment to break at, and at most [`SHORT_WORD`] Cells wide.
+fn one_short_word(glyphs: &[Glyph]) -> bool {
+    let mut width = 0;
+    for (index, glyph) in glyphs.iter().enumerate() {
+        if glyph.attachment.is_some()
+            || glyph.text.chars().any(char::is_whitespace)
+            || (index > 0 && breaks_between(&glyphs[index - 1], glyph))
+        {
+            return false;
+        }
+        width += glyph.width;
+    }
+    width > 0 && width <= SHORT_WORD
 }
 
 fn row_extent(row: &[Glyph]) -> (usize, usize) {
@@ -305,14 +472,36 @@ impl TextEngine for CellTextEngine {
         PreparedText {
             text: text.clone(),
             glyphs: glyphs(text, self.cells, alignments),
+            indent: 0,
         }
+    }
+
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+    ) -> Self::Prepared {
+        let mut prepared = self.prepare_aligned(text, alignments);
+        // The grid is whole Cells: any `textIndent` starts the row the
+        // nearest Cell in (`TextOptions` has dropped a value that is not
+        // positive).
+        prepared.indent = options.indent.map_or(0, |indent| {
+            let cell = self.cells.width().0;
+            if cell > 0.0 {
+                (indent.0 / cell).round() as usize
+            } else {
+                0
+            }
+        });
+        prepared
     }
 
     fn measure(&self, text: &Self::Prepared, width: Option<Points>) -> Size<Points> {
         let rows = self.rows(text, width);
         let columns = rows
             .iter()
-            .map(|r| r.iter().map(|g| g.width).sum::<usize>())
+            .map(|r| r.indent + r.glyphs.iter().map(|g| g.width).sum::<usize>())
             .max()
             .unwrap_or(0);
         Size::new(
@@ -321,7 +510,7 @@ impl TextEngine for CellTextEngine {
                 * rows
                     .iter()
                     .map(|row| {
-                        let (ascent, descent) = row_extent(row);
+                        let (ascent, descent) = row_extent(&row.glyphs);
                         ascent + descent
                     })
                     .sum::<usize>() as f32,
@@ -332,7 +521,7 @@ impl TextEngine for CellTextEngine {
     /// ascent, with nothing below the baseline.
     fn first_baseline(&self, text: &Self::Prepared, width: Points) -> Option<Points> {
         let rows = self.rows(text, Some(width));
-        let (ascent, _) = row_extent(rows.first()?);
+        let (ascent, _) = row_extent(&rows.first()?.glyphs);
         Some(self.cells.height() * ascent as f32)
     }
 
@@ -347,12 +536,12 @@ impl TextEngine for CellTextEngine {
         let mut top = 0;
         let mut attachments = vec![None; text.attachments.len()];
         for row in rows {
-            let (ascent, descent) = row_extent(&row);
+            let (ascent, descent) = row_extent(&row.glyphs);
             let baseline = top + ascent;
             let glyph_row = baseline - 1;
-            let width = row.iter().map(|g| g.width).sum::<usize>();
-            let start = row.first().map_or(offset, |g| g.start);
-            let end = row.last().map_or(start, |g| g.end);
+            let width = row.glyphs.iter().map(|g| g.width).sum::<usize>();
+            let start = row.glyphs.first().map_or(offset, |g| g.start);
+            let end = row.glyphs.last().map_or(start, |g| g.end);
             offset = glyphs
                 .binary_search_by_key(&end, |glyph| glyph.start)
                 .ok()
@@ -360,13 +549,18 @@ impl TextEngine for CellTextEngine {
                 .filter(|glyph| glyph.text.contains('\n'))
                 .map_or(end, |glyph| glyph.end);
             let columns = (size.width / self.cells.width() + 0.01).floor() as usize;
-            let spare = columns.saturating_sub(width);
-            let indent = match text.align {
+            // An indented first row is shorter by its indent, and aligns
+            // within what is left, as CSS aligns a `text-indent` line. The
+            // indent is on the row's leading edge: the left in left-to-right
+            // text, the right in right-to-left, where the row ends before it.
+            let spare = columns.saturating_sub(row.indent + width);
+            let align = match text.align {
                 TextAlign::Center => spare / 2,
                 TextAlign::Right => spare,
                 TextAlign::Auto if text.rtl => spare,
                 _ => 0,
             };
+            let indent = if text.rtl { align } else { row.indent + align };
             metrics.push(TextLine {
                 text: String::new(),
                 start,
@@ -381,7 +575,7 @@ impl TextEngine for CellTextEngine {
                 x_height: self.cells.height(),
             });
             let mut column = indent;
-            for glyph in &row {
+            for glyph in &row.glyphs {
                 if let Some(attachment) = glyph.attachment {
                     attachments[attachment.index] = Some(Point::new(
                         self.cells.width() * column as f32,
@@ -408,7 +602,7 @@ impl TextEngine for CellTextEngine {
             }
             displayed.push(Row {
                 indent,
-                glyphs: row,
+                glyphs: row.glyphs,
             });
             top = baseline + descent;
             while displayed.len() < top {
@@ -493,4 +687,192 @@ fn ellipsize(row: &mut Vec<Glyph>, columns: usize, mode: EllipsizeMode) {
         });
     }
     row.extend_from_slice(&original[right..]);
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    fn glyphs(text: &str) -> Vec<Glyph> {
+        text.chars()
+            .enumerate()
+            .map(|(i, c)| Glyph {
+                text: Arc::from(c.to_string()),
+                start: i as u32,
+                end: i as u32 + 1,
+                width: unicode_width::UnicodeWidthChar::width(c).unwrap_or(0),
+                style: Style::default(),
+                color: None,
+                background: None,
+                decoration: None,
+                attachment: None,
+            })
+            .collect()
+    }
+
+    fn rows(text: &str, columns: usize) -> Vec<String> {
+        wrap(&glyphs(text), columns, 0)
+            .iter()
+            .map(|row| row.glyphs.iter().map(|g| g.text.as_ref()).collect())
+            .collect()
+    }
+
+    /// The rows of `text` with `indent` Cells at each paragraph's start,
+    /// each with the Cells it starts in.
+    fn indented_rows(text: &str, columns: usize, indent: usize) -> Vec<(usize, String)> {
+        wrap(&glyphs(text), columns, indent)
+            .iter()
+            .map(|row| {
+                (
+                    row.indent,
+                    row.glyphs.iter().map(|g| g.text.as_ref()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_indent_narrows_each_paragraphs_first_row() {
+        assert_eq!(
+            indented_rows("ab cd\nef gh", 4, 1),
+            [
+                (1, "ab".to_owned()),
+                (0, "cd".to_owned()),
+                (1, "ef".to_owned()),
+                (0, "gh".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_paragraph_is_indented_too() {
+        assert_eq!(
+            indented_rows("a\n\nb", 4, 2),
+            [(2, "a".to_owned()), (2, String::new()), (2, "b".to_owned()),]
+        );
+    }
+
+    #[test]
+    fn ideographs_break_between_any_two_characters() {
+        assert_eq!(
+            rows("看看 NSH TUI 实现到底怎么样", 10),
+            ["看看 NSH", "TUI 实现到", "底怎么样"]
+        );
+    }
+
+    #[test]
+    fn closing_marks_never_start_a_row_nor_opening_ones_end_one() {
+        assert_eq!(rows("一二三四，五六", 8), ["一二三", "四，五六"]);
+        assert_eq!(rows("一二三（四五）", 8), ["一二三", "（四五）"]);
+    }
+
+    #[test]
+    fn latin_words_still_break_only_at_spaces() {
+        assert_eq!(rows("hello world", 8), ["hello", "world"]);
+    }
+
+    #[test]
+    fn a_short_word_is_one_word_but_a_long_run_or_a_phrase_is_not() {
+        assert!(one_short_word(&glyphs("jason")));
+        assert!(one_short_word(&glyphs("4:35")));
+        assert!(!one_short_word(&glyphs(
+            "https://github.com/longbridge/nsh"
+        )));
+        assert!(!one_short_word(&glyphs("ja son")));
+        assert!(!one_short_word(&glyphs("中文")));
+        assert!(!one_short_word(&glyphs("")));
+    }
+}
+
+#[cfg(test)]
+mod text_indent_tests {
+    use super::*;
+    use nsh_core::ResolvedTextStyle;
+
+    /// Two paragraphs of one row each at no width limit.
+    fn two_paragraphs() -> AttributedText {
+        let mut text = AttributedText::default();
+        text.push("one four\nsix", ResolvedTextStyle::default());
+        text
+    }
+
+    /// The measured size and the lines of `text` laid out in `width`
+    /// (`None`: its measured width).
+    fn laid_out(
+        engine: &CellTextEngine,
+        text: &AttributedText,
+        width: Option<Points>,
+        indent: Option<Points>,
+    ) -> (Size<Points>, Vec<TextLine>) {
+        let options = TextOptions::default().indent(indent);
+        let prepared = engine.prepare_with(text, &Default::default(), &options);
+        let size = engine.measure(&prepared, width);
+        let box_width = width.unwrap_or(size.width);
+        let layout = engine.layout(&prepared, Size::new(box_width, size.height));
+        (size, engine.lines(&layout))
+    }
+
+    #[test]
+    fn text_indent_starts_each_paragraphs_first_line_in() {
+        let engine = CellTextEngine::default();
+        let text = two_paragraphs();
+        // "one four" is eight Cells; the indent adds two.
+        let (plain, lines) = laid_out(&engine, &text, None, None);
+        assert_eq!(plain.width, Points(64.0));
+        assert_eq!(lines[0].x, Points(0.0));
+        let (size, lines) = laid_out(&engine, &text, None, Some(Points(16.0)));
+        assert_eq!(size.width, Points(80.0));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].x, Points(16.0), "the first paragraph's first line");
+        assert_eq!(
+            lines[1].x,
+            Points(16.0),
+            "the second paragraph's first line"
+        );
+    }
+
+    #[test]
+    fn only_each_paragraphs_first_row_is_indented() {
+        let engine = CellTextEngine::default();
+        let mut text = AttributedText::default();
+        text.push("aaaa bbbb cccc", ResolvedTextStyle::default());
+        let (_, lines) = laid_out(&engine, &text, Some(Points(64.0)), Some(Points(16.0)));
+        let xs: Vec<Points> = lines.iter().map(|line| line.x).collect();
+        assert_eq!(xs, [Points(16.0), Points(0.0), Points(0.0)]);
+        let starts: Vec<u32> = lines.iter().map(|line| line.start).collect();
+        assert_eq!(starts, [0, 5, 10]);
+    }
+
+    #[test]
+    fn a_centered_first_row_centers_in_what_the_indent_leaves() {
+        let engine = CellTextEngine::default();
+        let mut text = AttributedText::default();
+        text.push("ab", ResolvedTextStyle::default());
+        text.align = TextAlign::Center;
+        // Eight Cells wide, "ab" two, the indent two: four left to
+        // center in, so the row starts four Cells in.
+        let (_, lines) = laid_out(&engine, &text, Some(Points(64.0)), Some(Points(16.0)));
+        assert_eq!(lines[0].x, Points(32.0));
+    }
+
+    #[test]
+    fn a_negative_indent_is_no_indent() {
+        let engine = CellTextEngine::default();
+        let text = two_paragraphs();
+        let (_, lines) = laid_out(&engine, &text, None, Some(Points(-16.0)));
+        assert_eq!(lines[0].x, Points(0.0));
+    }
+
+    #[test]
+    fn a_right_to_left_first_row_starts_in_from_the_right_edge() {
+        let engine = CellTextEngine::default();
+        let mut text = AttributedText::default();
+        text.push("abcd", ResolvedTextStyle::default());
+        text.rtl = true;
+        // Eight Cells wide, four of text, one of indent: the first row ends
+        // one Cell before the right edge, so it starts three Cells in.
+        let (_, lines) = laid_out(&engine, &text, Some(Points(64.0)), Some(Points(8.0)));
+        assert_eq!(lines[0].x, Points(24.0), "{:?}", lines[0]);
+        assert_eq!(lines[0].x + lines[0].width, Points(56.0));
+    }
 }

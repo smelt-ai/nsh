@@ -52,6 +52,22 @@ dist/nsh/runtime/macos/nsh-macos-host --bundle build/bundle.nshc --window-size 1
 
 `nsh test --target macos` 在 macOS 窗口中运行 TSX 应用的测试，有副显示器时窗口开在副显示器上（主屏留给你用；`--display <n>` 可以另选）：测试打开的每个应用都有自己的窗口，尺寸就是测试要求的尺寸，显示器比窗口矮时也一样；步骤用系统的输入在选择器指向的视图上点击、输入和滚动（[测试](./testing-and-trace.md#在真实平台上运行)）。应用在后台运行：窗口照常显示，键盘留在你正在输入的应用里（`--foreground` 让它们成为当前活跃的应用），点击会像在活跃窗口中一样到达应用的视图，隐藏的标题栏下也是如此。
 
+### 为开发宿主签名
+
+`nsh run` 的 macOS 宿主默认是 ad hoc 签名，即 Rust 工具链产出时的样子。macOS 把应用的钥匙串项和它的签名绑定，而 ad hoc
+签名每次构建都会变：应用的 Rust 代码重新编译后，再读取之前保存的钥匙串项时，macOS 会先要求输入钥匙串密码。把你的签名身份
+（即 [`nsh package --sign`](./packaging.md#macos) 使用的那个）传给 `nsh run`，用它给宿主签名：
+
+```sh
+security find-identity -v -p codesigning           # 这台 Mac 上的签名身份
+nsh run --sign "Apple Development: Jane Doe (ABCDE12345)"
+```
+
+宿主随后以应用的 id 和你的证书签名，这个签名在每次构建之间保持不变，应用在重新编译后仍能访问它的钥匙串项。用同一身份签名的
+安装包具有相同的签名要求。`nsh run` 签名的是应用 `.nsh/` 目录里的一份宿主副本，只在宿主重新构建或身份变化时重新签名。
+`codesign` 第一次使用该身份的私钥时，macOS 可能会询问是否允许；选择**始终允许**，之后的重新编译就不会再询问。宿主签名时不启用
+Hardened Runtime，调试器可以附加到它上面；`nsh package --sign` 会为分发加上 Hardened Runtime 和安全时间戳。
+
 ### 性能监视器
 
 `--fps`（Rust 应用在 `run_app` 中用 `AppOptions { fps: true, .. }`，嵌入时用 `AppView::set_fps_monitor(true)`，
@@ -96,6 +112,11 @@ nsh package App.tsx --target macos [--run]   # TSX 应用
 ```
 
 不传 `--sign` 时，`.app` 使用 ad hoc 签名，因此可以在构建它的 Mac 上运行。传入 `--sign <identity>`（例如 `"Developer ID Application: …"`）会开启 Hardened Runtime 和安全时间戳（`codesign --options runtime --timestamp`），由内向外签名嵌套扩展和应用，以便公证和分发；NSH 随后用 `codesign --verify --deep --strict` 校验签名。`--run` 会在打包后打开应用。见[打包：macOS](./packaging.md#macos)。
+
+TSX 应用的可执行文件只包含应用导入的 `nsh/base` 部件。在 Apple 芯片上，`nsh package` 用 nsh 发布版运行器预先编好的目标文件
+（`runtime/macos/nsh-macos-app.link/`）重新链接，去掉其余部件。这一步不需要 Rust，也不需要 Xcode：链接器是
+`macos-linker` [组件](./installation.md#组件)，第一次打包时下载；系统库按同一目录里的存根链接。链接失败时，应用使用预编译的运行器，
+包含所有部件。通用包和 Intel 包（`--arch x86_64`）始终使用预编译的运行器。
 
 应用把它的警告、错误以及 `console.log` 和 `console.info` 日志写入统一日志，以它的 id 为子系统：“控制台”应用会显示它们，
 `log stream --predicate 'subsystem == "com.example.notes"'` 也会。从终端启动时（`.nsh/out/<Name>.app/Contents/MacOS/<Name>`），
@@ -203,8 +224,8 @@ view.load(Bundle::source(code).into());
 `AppView::load` 会替换正在运行的内容；`stop` 结束应用。`asset_base` 指定 `asset:/` URI 从哪里解析（`AssetBase::Directory`
 或 `AssetBase::Http`）。字节码 bundle（`bundle.nshc`）用 `unsafe { Bundle::bytecode(bytes) }` 加载：字节码是受信任的输入，
 只能从你自己应用的文件中加载。如果应用只是一个 NSH 应用，`run_app(source, options)`（`AppSource::Rust(root)` 或 `AppSource::Bundle(bundle)`）会在窗口中打开一个 `AppView`，带有标准菜单
-（关于、隐藏、退出、编辑、最小化、缩放、进入全屏、关闭），应用可以用 `Menu.setApplicationMenu`
-（[`nsh/desktop`](../modules/nsh-desktop.md)）替换它，并运行到窗口关闭为止。
+（关于、隐藏、退出、编辑、最小化、缩放、进入全屏、关闭），应用用 `Menu.setApplicationMenu`
+（[`nsh/desktop`](../modules/nsh-desktop.md)）加入自己的菜单，这些标准菜单仍会保留在两侧，并运行到窗口关闭为止。
 
 `AppOptions::handoff` 把应用用 [`UrlScheme.setUrl`](../modules/nsh.md#handoff) 设置的地址交给系统，Handoff 可以在用户的其他设备上接着打开它。应用自己 scheme 的地址需要在 Info.plist 的 `NSUserActivityTypes` 中声明 `<bundle id>.url`。应用包声明了这个类型时（`nsh.json` 的 `"handoff": true`），`run_app` 会打开它。
 
@@ -237,6 +258,14 @@ view.load(Bundle::source(code).into());
 `AppOptions { transparent: true, ..Default::default() }` 为自定义 Rust 宿主的 `run_app` 窗口提供透明的初始默认值，让未绘制的区域显示窗口后面的内容。显式主窗口属性及后续窗口更新优先于这个默认值。标准宿主保持此选项为 `false`，但可以通过窗口配置请求透明；视图的 `behindWindow` 材质本身不会让窗口透明。
 嵌入的 `AppView` 不会改动它所在的窗口：需要同样效果时，请把自己的 `NSWindow` 设为 nonopaque，并给它透明的 `backgroundColor`。
 
+## 在 Rust 中显示系统界面
+
+需要显示系统界面（分享菜单、popover、sheet）的 Rust 代码，从发起调用的那个 surface 显示它。在主线程任务（`run_on_main_thread`）里，
+`nsh_platform_macos::presenting_view(mtm)` 是没有元素作为锚点时显示它的视图：surface 中用户所在的可见窗口的内容视图，被嵌入时是
+surface 自己的视图；surface 不在任何可见窗口里时为 `None`。`native_view(mtm, node)` 是这个 surface 中某个元素的 `NSView`（元素
+`ref` 的节点，即模块函数的 `NodeRef` 参数；`ROOT_ID` 是 surface 的根视图），无论它在 surface 的哪个窗口里：属于这个元素的菜单从它弹出。
+NSH 的视图是翻转坐标的（flipped）。两者都要在任务运行时取得。它们只用于锚定和显示系统界面：模块绝不修改、重新挂载、改变样式或移除 NSH 拥有的视图。
+
 ## 来自其他代码的通知
 
 远程通知以及其他原生代码安排的通知不会触发 `Notifications` 的 `press`，而是交给 Rust 代码用
@@ -248,13 +277,16 @@ view.load(Bundle::source(code).into());
 运行环境是桌面环境：安全区和键盘高度为 0，`idiom()` 是桌面（`platform.idiom` 为 `"desktop"`），`os_version()`（`platform.version`）为 macOS 的版本号，
 深色模式实时跟随系统外观。见[设备与环境](./device-and-environment.md)。
 
-输入是桌面输入：鼠标、触控板（带惯性的滚动、捏合和旋转）和键盘。触控板轻点产生的按下和抬起即使连续到达，也会短暂显示应用的 `active:` 反馈；按压回调仍在抬起时触发。开启减少动态效果时，视觉状态仍立即释放。可缩放的滚动视图用触控板捏合或 Control + 滚轮以指针为中心缩放，缩放后可以双向滚动。可选择的文本通过拖动、双击和三击选择，用 Cmd+C 复制。
+输入是桌面输入：鼠标、触控板（滚动、轻扫后的惯性滑行、越过边缘时的拉伸和回弹，都和 AppKit 的滚动视图一致；捏合和旋转）和键盘。触控板轻点产生的按下和抬起即使连续到达，也会短暂显示应用的 `active:` 反馈；按压回调仍在抬起时触发。开启减少动态效果时，视觉状态仍立即释放。可缩放的滚动视图用触控板捏合或 Control + 滚轮以指针为中心缩放，缩放后可以双向滚动。可选择的文本通过拖动、双击和三击选择，用 Cmd+C 复制。
 Escape、Option+Left、Cmd+[ 和鼠标的后退键会关闭最新的对话框或在栈中返回（焦点在输入框或网页中时，Escape 只会离开它；
 网页先收到这些按键，它自己用掉的不会触发返回）；`Dialog` 是覆盖整个窗口的一层，显示应用的弹出层和背景。页面在顶部显示它的 `header`。
 点击 `Input` 的任意位置（包括内边距）都会把光标放到最近的位置。
 `AlertDialog` 显示 `NSAlert`：它是用户所在窗口上的表单；该窗口不可见时（如托盘应用隐藏的主窗口、应用被隐藏、窗口最小化或不在任何屏幕上），
 它单独显示在所有窗口最前面，在得到回答之前接收应用的输入，应用本身照常运行。不超过两个操作的提示框操作排成一行（取消操作在最左边，最后一个普通操作是
 Return 的默认操作）；更多操作以及操作表的操作按顺序竖排，取消操作在最后，没有默认操作；Escape 选择取消操作。
+
+JS 响应器接管拖动后，指针下方设置了 `cursor: "grabbing"` 的视图可以在鼠标按钮仍按住时显示握手光标。
+拖动结束并移除该视图时，光标会根据指针下方的内容刷新。
 
 ### 表格无障碍
 
@@ -275,6 +307,7 @@ VoiceOver 和 UI 自动化工具将 `Table` 和 `Grid` 读取为 `AXTable`，将
 | Option+Left、Cmd+[、鼠标后退键 | 返回（输入框有焦点时不会：此时 Option+Left 移动光标） |
 | Option / Cmd + 方向键（可加 Shift）；Option+Delete、Cmd+Delete；Ctrl+A / E / K | 在输入框中按词和按行移动、选择和删除，与所有 Mac 应用一致 |
 | Cmd+Z、Shift+Cmd+Z、Cmd+X / C / V / A | 撤销、重做、剪切、复制、粘贴、全选（`masked` 输入框拒绝剪切和复制）；Cmd+A / Cmd+C 选择并复制 可选择的文本 |
+| Shift + 方向键（可加 Option 或 Cmd）；Shift+Home / End | 扩展最后按下的可选择视图的选区：按字符或按行，按词或按段落（Option），到行或视图的开头 / 结尾（Cmd、Home / End）；外围的滚动视图随之滚动 |
 | 方向键；Page Up / Down、Space、Shift+Space、Option+Up / Down；Home / End、Cmd+Up / Down | 滚动有焦点的视图所在或鼠标下方的滚动视图：一行、一页、到开头 / 结尾（输入框有焦点时不滚动） |
 | Cmd+W、Cmd+M、Ctrl+Cmd+F、Cmd+H、Option+Cmd+H、Cmd+Q | 关闭、最小化、全屏、隐藏、隐藏其他、退出（`nsh package` 和 `nsh run` 应用的菜单） |
 | Cmd+R | 重新加载最新的构建（`nsh run`） |
@@ -297,7 +330,6 @@ Return 不会提交。`onKeyPress` 报告的内容与 React Native 一致：输�
 - **输入框**：内容类型与自动填充、键盘类型、自动大写、字间距；输入辅助视图从不显示（没有软键盘），`keyboardShouldPersistTaps` 被忽略。
 - **`WebView` 的 `scrollable={false}`** 让鼠标滚轮和触控板不再滚动页面，而是像 iOS 上一样滚动它外面的应用滚动视图。
   页面仍可用键盘（空格、方向键）和它自己的脚本滚动，触控板在页面之间的轻扫（`allowsBackForwardNavigationGestures`）也会停用。
-- **无障碍**：自定义 `accessibilityActions`。
 - **状态栏**和**触感反馈**（桌面上没有对应物）。
 
 带有 `onPress` 的已启用普通视图与输入框一起参与 Tab/Shift+Tab 焦点导航，范围限制在最上层对话框中。

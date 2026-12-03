@@ -70,6 +70,7 @@ pub use crate::{
         compile_chunk_bytecode,
     },
     declarations::type_definitions,
+    env::Release,
     error::JsError,
     host::{
         ErrorHandler, Host, HostOptions, LineExtentMeasurer, SharedIds, TextMeasurer,

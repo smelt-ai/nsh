@@ -37,6 +37,8 @@ struct HarnessProps {
     annotations: Vec<DiffAnnotation>,
     /// The view's `softWrap`.
     soft_wrap: bool,
+    /// The view's `ignoreWhitespace`.
+    ignore_whitespace: bool,
     /// Use the app-provided file header.
     custom_header: bool,
     /// Draw each change's actions as `Act <index>`.
@@ -51,6 +53,7 @@ fn texts(old: &str, new: &str) -> HarnessProps {
         layout: DiffLayout::Split,
         annotations: Vec::new(),
         soft_wrap: false,
+        ignore_whitespace: false,
         custom_header: false,
         hunk_actions: false,
     }
@@ -131,6 +134,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let mut el = diff_view()
         .layout(props.layout)
         .soft_wrap(props.soft_wrap)
+        .ignore_whitespace(props.ignore_whitespace)
         .on_change(move |c: &DiffChange| {
             old.set(c.old_value.clone());
             new.set(c.new_value.clone());
@@ -451,6 +455,49 @@ fn the_ref_gives_the_hunks_and_stats() {
     app.press("id:read").unwrap();
     see(&mut app, "Stats 1 2 2");
     see(&mut app, "Hunks 2,1>2,1 14,1>14,0");
+}
+
+#[test]
+fn whitespace_only_changes_are_changes_by_default() {
+    let old = "fn main() {\n  let a = 1;\n}\n";
+    let new = "fn main()   {\n\tlet a = 1;\n}\n";
+    let mut app = start(texts(old, new));
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 2 2 1");
+}
+
+#[test]
+fn ignoring_whitespace_leaves_whitespace_only_changes_unchanged() {
+    let old = "fn main() {\n  let a = 1;\n}\n";
+    let new = "fn main()   {\n\tlet a = 1;\n}\n";
+    let mut app = start(HarnessProps {
+        ignore_whitespace: true,
+        ..texts(old, new)
+    });
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 0 0 0");
+}
+
+#[test]
+fn ignoring_whitespace_leaves_a_patch_s_whitespace_only_change_unchanged() {
+    let patch = "\
+--- a/main.rs
++++ b/main.rs
+@@ -1,2 +1,2 @@ fn main
+-fn main() {
++fn main()     {
+ }
+";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        ignore_whitespace: true,
+        ..texts("", "")
+    });
+    // The hunk keeps its header and its lines, as context.
+    see(&mut app, "fn main");
+    see(&mut app, "fn main()     {");
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 0 0 0");
 }
 
 #[test]
@@ -1166,4 +1213,43 @@ fn a_wrapped_lines_later_parts_continue_its_first_for_a_copy() {
     }
     let joined: String = parts.iter().map(|(_, t)| t.as_str()).collect();
     assert_eq!(joined.trim_end(), long.trim_end());
+}
+
+/// Typed part styles (`StyleRefinement`, as a Rust app types them) reach
+/// their parts' views: an unchanged line's number takes `lineNumber`'s
+/// color, a changed line's its tint's part, which comes after it.
+#[test]
+fn typed_part_styles_reach_line_numbers_the_later_winning() {
+    use nsh_base::{DiffViewStyles, text_view::PartStyle};
+    use nsh_core::{Color, element::StyleRefinement};
+
+    #[component]
+    fn Typed() -> impl IntoElement {
+        let mut styles = DiffViewStyles::default();
+        let color = |c: u32| PartStyle(StyleRefinement::default().text_color(rgb(c)).into());
+        styles.line_number = Some(color(0xff0000));
+        styles.line_number_deleted = Some(color(0x00ff00));
+        styles.line_number_added = Some(color(0x0000ff));
+        view().test_id("diff").w(px(700.0)).h(px(300.0)).child(
+            diff_view()
+                .old_value("same\nold\n")
+                .new_value("same\nnew\n")
+                .styles(styles)
+                .size_full(),
+        )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Typed>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "new");
+    let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
+    assert_eq!(color("id:diff >> text:1 >> nth=0"), Color(0xff00_00ff));
+    // Line 2 is deleted on the old side (first) and added on the new one.
+    assert_eq!(color("id:diff >> text:2 >> nth=0"), Color(0x00ff_00ff));
+    assert_eq!(color("id:diff >> text:2 >> nth=1"), Color(0x0000_ffff));
 }

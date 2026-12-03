@@ -79,7 +79,7 @@ fn release_notes() -> impl IntoElement {
 }
 ```
 
-在 Rust 中，`text_view()` 像 `view()` 创建视图一样创建它：每个属性一个设置方法（`.markdown(..)`、`.options(..)`、`.selectable(..)`），每个渲染函数一个闭包（`.render_image(|image| ..)`），每个事件一个监听方法（`.on_link_press(..)`），根节点使用类型化的样式方法（`.p_5()`、`.text_color(..)`），其中的文本样式会传给每个部件。
+在 Rust 中，`text_view()` 像 `view()` 创建视图一样创建它：每个属性一个设置方法（`.markdown(..)`、`.options(..)`、`.selectable(..)`），每个渲染函数一个闭包（`.render_code_block(|code| ..)`），每个事件一个监听方法（`.on_link_press(..)`），根节点使用类型化的样式方法（`.p_5()`、`.text_color(..)`），其中的文本样式会传给每个部件。
 
 <a id="built-on-text"></a>
 
@@ -98,7 +98,7 @@ fn release_notes() -> impl IntoElement {
 内容来自以下三个属性之一，按此顺序读取：
 
 - **`markdown`**：CommonMark 加上 GitHub 的扩展（表格、任务列表、删除线、自动链接、脚注、提示块）、公式（`$…$` 和 `$$…$$`）以及 Markdown 中的 HTML。中日韩文字旁的强调按 CommonMark 的 CJK 友好修订判定，`**涨幅：**5%` 会加粗到冒号为止；裸网址遇到中日韩文字或弯引号即结束：`https://example.com。下一句` 只链接 `https://example.com`。写在尖括号里（`<https://zh.wikipedia.org/wiki/中文>`）或写成链接的网址保留全部字符。标签名既不是 HTML 元素、也不是 `tag` 扩展时（`<US tech>`、`<公司名>`），按原样显示为文字。
-- **`html`**：按阅读模式的方式显示 HTML。文本、结构和行内格式都会保留，文字颜色也会保留（`<span style="color: …">` 和 `<font color="…">` 读成带该颜色的 `textStyle`）；脚本、样式、表单控件和隐藏元素不会显示。片段和完整页面都可以（完整页面显示其 body）。
+- **`html`**：按阅读模式的方式显示 HTML。文本、结构和行内格式都会保留，文字颜色也会保留（`<span style="color: …">` 和 `<font color="…">` 读成带该颜色的 `textStyle`）；脚本、样式、表单控件和隐藏元素不会显示。片段和完整页面都可以（完整页面显示其 body）。只有标明了表头的表格才有表头行（`<thead>`，或第一行全是 `<th>` 单元格）；邮件里用 `<td>` 排版的表格没有表头。加载不了的图片（邮件的 `cid:` 部件、下载失败）在原位显示 alt 文本，不再留出一块同样大小的空白。
 - **`document`**：应用构建或保存的文档块：TSX 中是普通对象，Rust 中是 `nsh_base::text_view::Document`（[文档模型](#the-document-model)）。
 
 ```tsx tabs
@@ -135,7 +135,7 @@ fn total() -> impl IntoElement {
 
 ## 部件样式
 
-`class` 和 `style` 设定根节点（各文档块组成的一列）的样式；在那里设置的文本样式（颜色、字号、字体）会传给每个部件。根节点也是部件 `root`：`styles.root` 以带类型的方式接收文本样式（`style` 的类型是视图样式），`classes.root` 接收类。`classes` 按部件接收 Tailwind 类，`styles` 按部件接收内联样式。部件的类排在它自己的默认样式之后，因此优先生效；它的 `styles` 又优先于它的类。在 Rust 中，部件接收类型化的样式：`TextViewParts` 为每个 `TextViewPart` 提供一个细化其样式的函数，作用于提供它的视图下面的每个 `TextView`（[类型化的部件样式](#typed-part-styles)），根节点则使用样式方法。默认样式的行高以点为单位：改变某个部件字号的类也要设定行高（Tailwind 的 `text-*` 类会一并设定）。
+`class` 和 `style` 设定根节点（各文档块组成的一列）的样式；在那里设置的文本样式（颜色、字号、字体）会传给每个部件。根节点也是部件 `root`：`styles.root` 以带类型的方式接收文本样式（`style` 的类型是视图样式），`classes.root` 接收类。`classes` 按部件接收 Tailwind 类，`styles` 按部件接收内联样式。部件的类排在它自己的默认样式之后，因此优先生效；它的 `styles` 又优先于它的类。在 Rust 中，部件接收类型化的样式：`TextViewParts` 为每个 `TextViewPart` 提供一个细化其样式的函数，作用于提供它的视图下面的每个 `TextView`（[类型化的部件样式](#typed-part-styles)），根节点则使用样式方法。默认样式的行高以点为单位：改变某个部件字号的类也要设定行高（Tailwind 的 `text-*` 类会一并设定）。文档块的位置变体（`first:`、`last:`、`odd:`、`even:`、`only:`）按它在周围各块中的位置生效：`heading: "mt-6 first:mt-0"` 让位于文档或引用开头的标题上方不留空。
 
 ```tsx tabs
 <TextView
@@ -249,6 +249,8 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 
 随着回复增长传入它，并设置 `options={{ streaming: true }}`（Rust 中是 `MarkdownOptions { streaming: true, .. }`）。仍在到达的文本末尾常常留着未闭合的语法（`**bold`、`**bold*`、`` `code ``、还没等到 `(` 的 `[a link]`、`[a link](htt`、刚到达表头的表格）；流式模式会把它显示成闭合后的样子，读者不会看到零散的 `**` 或 `[`。含义要看后面字符的末行在这一行结束时显示：单独的列表标记、单独的任务框（`- [x]`）、段落下的 `-` 或 `=` 行、代码围栏的开头行或打了一半的收尾围栏，因此列表项、标题和代码块一出现就是最终的样子。词内的 `*`（`a*b`）保持原样。回复结束后（关闭 `streaming`），文本按原样解析。文档块按位置保留：已完成的块只解析一次并保留它们的视图，每次更新只重新解析并生成正在写的块，因此长回复的更新依然很轻。
 
+回复向普通 Markdown 表格追加行时，默认图形界面会复用已完成行的单元格。当前行变长或被改写时，列宽会随内容调整。
+
 `streamingCaret` 跟随文档末尾：以行内方式显示在最后一段文本的末尾，无论最后一个块在哪里结束（段落、列表项、代码块、表格的最后一个单元格）；否则单独一行显示在最后一个块之后（分隔线、渲染函数的内容）。回复结束后去掉它。
 
 ```tsx tabs
@@ -338,6 +340,47 @@ text_view().markdown(doc).links(TextViewLinks::Open)
 
 在 Web 上，指向网页、站内路径、邮件地址或电话号码的链接（`https:`、`http:`、路径、`mailto:`、`tel:`）在页面中是一个 `<a href>`，与带 `href` 的 [Link](./link.md#平台说明) 相同：爬虫会跟随它，浏览器会显示它去往哪里，按住修饰键点击或用鼠标中键点击时由浏览器在新标签页或新窗口中打开，不触发 `onLinkPress`；右键点击显示浏览器的链接菜单。普通点击由应用处理，由 `onLinkPress` 报告。路径与 `Link` 的 `href` 一样，放在站点的基础地址下。文档内的锚点（`#…`）和指向应用自身路由的链接（应用自己的 scheme，如 `myapp:`）是可点击的文字，每次点击都会连同修饰键一起报告。
 
+## 右键菜单
+
+在桌面平台上，右键点击链接会打开一个菜单，用来打开链接或复制它的 URL：**Open Link** 与点击链接的效果相同（`onLinkPress`，设为 `links="open"` 时还会打开它），**Copy Link** 把 URL 放到剪贴板。`contextMenu` 按顺序列出菜单项，也接受应用自己的项：应用的项在视图内每次右键点击时都会显示，无论是否在链接上；选择任意一项都会报告它的 `id`，在链接上打开时还会报告链接的 `url`（`onContextMenuSelect`）。内置项有 `openLink`、`copyLink`（在链接上显示）和 `copy`（平台对选区的复制）；`label` 可替换它们自带的文字。
+
+```tsx tabs
+<TextView
+  markdown={reply}
+  selectable
+  contextMenu={[
+    { id: "openLink" },
+    { id: "copyLink" },
+    { id: "copy" },
+    { id: "quote", label: "Quote in Reply" },
+  ]}
+  onContextMenuSelect={({ id, url }) => {
+    if (id === "quote") quoteSelection(url);
+  }}
+/>
+```
+
+```rust tabs
+use nsh_base::{TextViewContextMenuSelectEvent, TextViewMenuItem, text_view};
+
+text_view()
+    .markdown(reply)
+    .selectable(true)
+    .context_menu(vec![
+        TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK),
+        TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
+        TextViewMenuItem::new(TextViewMenuItem::COPY),
+        TextViewMenuItem::new("quote").with_label("Quote in Reply"),
+    ])
+    .on_context_menu_select(|e: &TextViewContextMenuSelectEvent| {
+        if e.id == "quote" {
+            quote_selection(e.url.clone());
+        }
+    })
+```
+
+默认只有链接的两项，因此在链接之外右键点击仍显示平台自己的菜单（有选区时为 Copy 和 Select All）。`contextMenu={[]}` 把所有右键点击都交给平台。链接之外的文字是否监听右键（应用的项或 `copy` 会让它监听）在视图创建时读取；菜单项本身会跟随变化。菜单是系统菜单（`nsh/desktop` 的 `Menu.popup`），外观与各桌面平台的菜单一致。在 Web 上，指向网页的链接是 `<a href>`，由浏览器显示它自己的链接菜单。在 iOS 和 Android 上，长按仍保留平台自己的文字手势。
+
 <a id="render-functions"></a>
 
 ## 渲染函数
@@ -350,7 +393,7 @@ text_view().markdown(doc).links(TextViewLinks::Open)
 | `renderCodeBlockAction` | `.render_code_block_action(\|action\| ..)` | `TextViewCodeAction` | 应用自己的代码块操作（`codeBlockActions`）的图标；外面的按钮由 `TextView` 绘制。 |
 | `renderTableActions` | `.render_table_actions(\|table\| ..)` | `TextViewTable`（`Table`） | 在表格上方添加内容（复制、导出）。 |
 | `renderMath` | `.render_math(\|math\| ..)` | `TextViewMath` | 替换公式：`{ tex, display }`，`display` 表示 `$$…$$` 公式块。 |
-| `renderImage` | `.render_image(\|image\| ..)` | `TextViewImage`（`Image`） | 替换图片（`{ src, alt, title }`）：自己的加载方式、尺寸、点击查看大图。 |
+| `renderImage` | `.render_image(\|InContext(image, context)\| ..)` | `TextViewImage`（`Image`），然后是 `TextViewImageContext` | 替换图片（`{ src, alt, title }`）：自己的加载方式、尺寸、点击查看大图。第二个参数说明图片周围的内容：`context.link`（`{ url, title }`）是图片所在的链接。 |
 | `renderCustom` | `.render_custom(\|node\| ..)` | `TextViewCustomNode`（`CustomNode`） | 按 `name` 显示自定义节点（[Markdown 扩展](#markdown-extensions)）。 |
 
 代码块的右上角浮动着操作按钮，外观统一：幽灵按钮，悬停或按下时显示背景；桌面上指针悬停在代码块上时显示，触摸屏上始终显示。`copy` 是内置的：复制代码，并短暂显示一个对勾。其他操作由应用定义：`renderCodeBlockAction` 绘制它们的图标，`onCodeBlockAction` 报告按下（内置的 `copy` 复制后也会报告）。`copy` 与 `Clipboard` 一样写入剪贴板，因此需要应用的 `clipboard` 权限（`nsh.json`）。
@@ -408,14 +451,14 @@ import { Image, View } from "nsh";
 ```rust tabs
 use nsh_base::text_view;
 use nsh_base::text_view::{CodeBlock, Image};
-use nsh_base::TextViewMath;
+use nsh_base::{TextViewImageContext, TextViewMath};
 use nsh_core::prelude::*;
 
 fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
     text_view()
         .markdown(move || markdown.get())
         .render_code_block(|code: &CodeBlock| highlighted(code.language.clone(), code.code.clone()))
-        .render_image(|img: &Image| {
+        .render_image(|InContext(img, _): &InContext<Image, TextViewImageContext>| {
             image(img.src.clone())
                 .label(img.alt.clone())
                 .aspect_ratio(16.0 / 9.0)
@@ -744,6 +787,43 @@ fn chat() -> impl IntoElement {
 
 `ParseContext::source` 是整篇 Markdown 文本，节点位置是它里面的偏移；长文本分段读取时也一样。带插件的长文档同样读得快；`configure` 打开或关闭某个语法结构（construct）的插件会让文本每次按整篇一次解析。
 
+`ParseContext::conversion_id` 用来区分各次转换。同一次转换（一次 `Parser::markdown` 调用，或 `TextView` 读取的一份文本）的所有回调拿到同一个 `ConversionId`：包括用 `ParseContext::blocks` 和 `inlines` 读取的节点、长文本的各个分段、容器的内容和脚注。每次转换都拿到新的 id，即使文本相同、视图共享插件，或在回调里再调用 `Parser::markdown` 也是如此。插件从整篇源文本推导出的数据，每次转换只需算一次，按 id 保存即可；id 不表示节点被提供的次数或顺序。
+
+```rust
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use nsh_base::text_view::{ConversionId, ParseContext};
+
+/// Abbreviations and their titles.
+type Terms = Rc<HashMap<String, String>>;
+
+/// `*[HTML]: HyperText Markup Language` lines anywhere in the text, read once
+/// per conversion and consulted by the plugin's `inline`.
+#[derive(Default)]
+struct Abbreviations {
+    last: RefCell<Option<(ConversionId, Terms)>>,
+}
+
+impl Abbreviations {
+    fn of(&self, cx: &ParseContext<'_>) -> Terms {
+        let mut last = self.last.borrow_mut();
+        if let Some((id, terms)) = &*last
+            && *id == cx.conversion_id()
+        {
+            return terms.clone();
+        }
+        let terms: Terms = Rc::new(
+            cx.source()
+                .lines()
+                .filter_map(|line| line.strip_prefix("*[")?.split_once("]: "))
+                .map(|(term, title)| (term.to_owned(), title.to_owned()))
+                .collect(),
+        );
+        *last = Some((cx.conversion_id(), terms.clone()));
+        terms
+    }
+}
+```
+
 <a id="props"></a>
 
 ## 属性
@@ -760,7 +840,9 @@ fn chat() -> impl IntoElement {
 | `styles` | `.styles(..)` | `TextViewStyles` | `{}` | 按部件设定的内联样式（每个都是 `StyleProp<TextStyle>`），优先于类。 |
 | `selectable` | `.selectable(..)` | `boolean` | `false` | 整个文档作为一体可选择：选区可以跨越它的段落、标题、单元格和代码块（[文字选择](./text-selection.md)）。 |
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | 按下链接时的行为：报告它（`onLinkPress`），设为 `"open"` 时还会在应用之外打开指向其他网站或应用的链接（[链接](#链接)）。 |
+| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]`（`{ id, label? }`） | `[{ id: "openLink" }, { id: "copyLink" }]` | 桌面平台上右键点击打开的菜单项：内置的 `openLink`、`copyLink`（在链接上）和 `copy`，以及应用自己的项（[右键菜单](#右键菜单)）。 |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | 代码块显示其水平滚动指示器。 |
+| `codeBlockLanguageLabel` | `.code_block_language_label(..)` | `boolean` | `true` | 在终端里，代码块在代码上方标出它的语言。应用在视图外自己画了写有语言的表头时关掉它；代码仍按语言高亮。 |
 | `tableScrollbar` | `.table_scrollbar(..)` | `boolean` | `true` | 表格显示其水平滚动指示器。 |
 | `streamingCaret` | `.streaming_caret(..)` | `JSX.Element` | | 显示在文档末尾：在最后一段文本之后以行内方式显示，否则单独一行。 |
 | `renderCustom` | `.render_custom(\|node\| ..)` | `(node: TextViewCustomNode) => JSX.Element` | | 显示自定义节点。 |
@@ -769,7 +851,7 @@ fn chat() -> impl IntoElement {
 | `renderCodeBlockAction` | `.render_code_block_action(\|action\| ..)` | `(action: TextViewCodeAction) => JSX.Element` | | 应用自己的操作的图标。 |
 | `renderTableActions` | `.render_table_actions(\|table\| ..)` | `(table: TextViewTable) => JSX.Element` | | 每个表格上方的内容。 |
 | `renderMath` | `.render_math(\|math\| ..)` | `(math: TextViewMath) => JSX.Element` | | 显示公式。 |
-| `renderImage` | `.render_image(\|image\| ..)` | `(image: TextViewImage) => JSX.Element` | | 显示图片。 |
+| `renderImage` | `.render_image(\|InContext(image, context)\| ..)` | `(image: TextViewImage, context: TextViewImageContext) => JSX.Element` | | 显示图片；`context.link` 是图片外层的链接（如果有）。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | | 根节点，即各文档块组成的一列；其文本样式传给每个部件（带类型的文本样式：`styles.root`）。 |
 
 在 Rust 中，按部件给出的类和样式是 `TextViewClasses` 和 `TextViewStyles`；Rust 视图通常用 [`TextViewParts`](#typed-part-styles) 设定部件样式。
@@ -781,6 +863,7 @@ fn chat() -> impl IntoElement {
 | 事件 | Rust | 说明 |
 |---|---|---|
 | `onLinkPress` | `.on_link_press(\|event: &TextViewLinkPressEvent\| ..)` | 链接被点击：`{ url, modifiers }`，其 URL（标题为 `#anchor`，脚注为 `#footnote-<label>`）和按住的修饰键。 |
+| `onContextMenuSelect` | `.on_context_menu_select(\|event: &TextViewContextMenuSelectEvent\| ..)` | 右键菜单中的一项被选中（内置项先完成自己的操作）：`{ id, url? }`，在链接上打开时带链接的 URL。 |
 | `onCodeBlockAction` | `.on_code_block_action(\|event: &TextViewCodeActionEvent\| ..)` | 代码块的操作被按下（`copy` 会在复制后报告）。 |
 | `onSelectionChange` | `.on_selection_change(\|event: &TextViewSelectionEvent\| ..)` | 设置了 `selectable` 的 `TextView` 的选区变化：`{ text, start, bounds, pageBounds }`，与复制得到的内容相同的选中文字、其起始位置及其外框；不再有选中内容时为 `""`（[读取选中的文字](./text-selection.md#读取选中的文字)）。放在可选择视图里时改由外层视图报告。 |
 

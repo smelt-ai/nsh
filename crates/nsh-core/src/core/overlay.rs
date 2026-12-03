@@ -126,6 +126,9 @@ pub(super) struct OverlayState {
     /// The view it follows in the Tab order while it is shown
     /// ([`crate::ViewProps::tab_after`], [`Core::order_overlays_for_tab`]).
     pub(super) tab_after: Option<NodeId>,
+    /// Its `margin` was set: it keeps that from the edges, else the app's
+    /// overlay margin ([`Core::set_snap_to_window_margin`]).
+    pub(super) margin_set: bool,
     /// A hint: the pointer rested on its anchor, and has not left or
     /// pressed it since.
     pub(super) hinted: bool,
@@ -222,6 +225,7 @@ impl<M: TextEngine> Core<M> {
                 placed: None,
                 native_anchor: None,
                 tab_after: None,
+                margin_set: false,
                 hinted: false,
                 hovered: false,
                 waiting: None,
@@ -377,7 +381,7 @@ impl<M: TextEngine> Core<M> {
             .and_then(|r| r.overlay.as_deref())
     }
 
-    fn overlay_mut(&mut self, key: Key) -> Option<&mut OverlayState> {
+    pub(super) fn overlay_mut(&mut self, key: Key) -> Option<&mut OverlayState> {
         self.nodes[key as usize]
             .root
             .as_mut()
@@ -710,26 +714,67 @@ impl<M: TextEngine> Core<M> {
     /// `new` not in `old` start. A link of a text listens through its text
     /// block's links ([`crate::text::TextLink::events`]): the block is
     /// merged again.
+    ///
+    /// Both lists are sorted and hold each node once
+    /// ([`Self::sync_overlay_listeners`]). This runs every commit, and on a
+    /// desktop the hints' list holds an anchor for each link of a document
+    /// in the view: the lists are walked side by side, not each searched
+    /// for the other's nodes.
     fn rewatch(&mut self, old: &[(Key, NodeId)], new: &[(Key, NodeId)], bit: u8) {
-        for &(k, id) in old {
-            if !new.contains(&(k, id)) && self.nodes.get(k as usize).is_some_and(|n| n.id == id) {
-                self.nodes[k as usize].overlay_watched &= !bit;
-                self.mark(k, super::dirty::EVENTS);
-                if self.nodes[k as usize].inline {
-                    self.mark_text_block(k);
-                }
-            }
+        debug_assert!(old.is_sorted() && new.is_sorted());
+        if old == new {
+            self.watching(old.len());
+            return;
         }
-        for &(k, id) in new {
-            if !old.contains(&(k, id)) {
-                self.nodes[k as usize].overlay_watched |= bit;
-                self.mark(k, super::dirty::EVENTS);
-                if self.nodes[k as usize].inline {
-                    self.mark_text_block(k);
+        let (mut i, mut j) = (0, 0);
+        loop {
+            self.watching(1);
+            let (start, (k, id)) = match (old.get(i), new.get(j)) {
+                (Some(&a), Some(&b)) if a == b => {
+                    i += 1;
+                    j += 1;
+                    continue;
                 }
+                (Some(&a), Some(&b)) if b < a => {
+                    j += 1;
+                    (true, b)
+                }
+                (Some(&a), _) => {
+                    i += 1;
+                    (false, a)
+                }
+                (None, Some(&b)) => {
+                    j += 1;
+                    (true, b)
+                }
+                (None, None) => break,
+            };
+            if start {
+                self.nodes[k as usize].overlay_watched |= bit;
+            } else if self.nodes.get(k as usize).is_some_and(|n| n.id == id) {
+                self.nodes[k as usize].overlay_watched &= !bit;
+            } else {
+                // Released since: its key may be another node's now.
+                continue;
+            }
+            self.mark(k, super::dirty::EVENTS);
+            if self.nodes[k as usize].inline {
+                self.mark_text_block(k);
             }
         }
     }
+
+    /// `n` more watched nodes looked at to tell what starts and stops
+    /// listening ([`super::components::Components::watch_work`]).
+    #[cfg(test)]
+    fn watching(&self, n: usize) {
+        let work = &self.components.watch_work;
+        work.set(work.get() + n);
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn watching(&self, _n: usize) {}
 
     /// What hint overlay `key` is placed against and whose pointer it
     /// follows: its anchor, else its parent when that is a span of a text
@@ -1617,8 +1662,16 @@ impl<M: TextEngine> Core<M> {
     /// a modal's root view keeps to its own insets; the platform's area
     /// leaves the keyboard out already.
     fn overlay_area(&self, key: Key, host: NodeId) -> Option<Bounds<Points>> {
-        let config = self.overlay(key)?.config;
-        let m = config.margin.0;
+        let state = self.overlay(key)?;
+        // In a terminal the Cell of the frame around the box keeps it off
+        // the edge already: the app's margin would add a blank column.
+        let m = if state.margin_set {
+            state.config.margin.0
+        } else if self.layout.grid().is_some() {
+            0.0
+        } else {
+            self.snap_to_window_margin.0
+        };
         // Shown beyond the root view (the web's `overlays: "viewport"`):
         // the platform's area, its safe area already left out.
         if host == ROOT_ID
@@ -1716,9 +1769,20 @@ impl<M: TextEngine> Core<M> {
         let resolved_anchor = self.resolved_anchor(key);
         let anchor = match resolved_anchor {
             OverlayAnchor::None => None,
-            OverlayAnchor::Point(p) => Some(Bounds {
-                origin: p,
-                size: Size::default(),
+            // In a terminal the pointer is on a Cell, not a point: the
+            // whole Cell is the anchor, so an overlay below it starts on
+            // the next row instead of covering the row it points at.
+            OverlayAnchor::Point(p) => Some(match self.layout.grid() {
+                Some(grid) => rect(
+                    (p.x.0 / grid.width).floor() * grid.width,
+                    (p.y.0 / grid.height).floor() * grid.height,
+                    grid.width,
+                    grid.height,
+                ),
+                None => Bounds {
+                    origin: p,
+                    size: Size::default(),
+                },
             }),
             OverlayAnchor::Bounds(bounds) => Some(bounds),
             OverlayAnchor::Node(id) => self.measure(id).map(|m| Bounds {

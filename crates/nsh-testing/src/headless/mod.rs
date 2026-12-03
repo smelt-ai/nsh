@@ -45,6 +45,7 @@ mod menus;
 mod net;
 mod pointer;
 mod selection;
+mod touches;
 mod windows;
 
 pub use audio::AudioCall;
@@ -62,9 +63,9 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender};
 use nsh_core::{
-    ApproxTextEngine, Command, Dialog, DialogButtonStyle, EventKind, EventPayload, MountBatch,
-    MountItem, NodeId, PayloadValue, Point, Points, PressEvent, ROOT_ID, Size, SubmitBehavior,
-    TextEngine,
+    AlertDialogRequest, ApproxTextEngine, Command, DialogButtonStyle, EventKind, EventPayload,
+    MountBatch, MountItem, NodeId, PayloadValue, Point, Points, PressEvent, ROOT_ID, Size,
+    SubmitBehavior, TextEngine,
     geometry::{point, px},
     platform::{InputModality, Os},
     text_edit::{char_len, clip_chars},
@@ -245,7 +246,7 @@ where
 type Observer = Box<dyn FnMut(&str, &MountBatch) + Send>;
 
 /// Answers a dialog ([`Headless::on_dialog`]).
-type DialogHandler = Box<dyn FnMut(&Dialog) -> DialogAnswer + Send>;
+type DialogHandler = Box<dyn FnMut(&AlertDialogRequest) -> DialogAnswer + Send>;
 
 /// Takes the app's `nsh/host` calls ([`Headless::on_host_call`]): their
 /// id, the host's function and its argument.
@@ -299,7 +300,8 @@ enum Dialogs {
 
 /// What [`Headless::pump`] saw.
 enum Pumped {
-    /// A batch, applied.
+    /// A batch, applied, or a stub route's function answered: something
+    /// came, so the caller looks again.
     Batch,
     /// The app threw.
     Error,
@@ -356,6 +358,9 @@ const CLICK_INTERVAL: Duration = Duration::from_millis(500);
 /// app with fakes must not start one with others: it would wait for itself.
 pub struct Headless {
     engine: Engine,
+    /// The stub network's answers still to come, and its route functions'
+    /// answers as they come ([`Headless::watch_stub`]).
+    stub: Option<(Arc<stub::Awaited>, Receiver<()>)>,
     batches: Receiver<MountBatch>,
     errors: Receiver<AppError>,
     /// The app's errors seen while waiting, for the next check.
@@ -370,6 +375,10 @@ pub struct Headless {
     focus_before: Vec<(NodeId, Option<NodeId>)>,
     /// The finger a `dragAndHold` left down, until `drop()`.
     finger: Option<pointer::Finger>,
+    /// The fingers `touch` steps put down, in the order they went down.
+    touches: Vec<touches::HeldTouch>,
+    /// Milliseconds since the first of [`Headless::touches`] went down.
+    touch_time: f64,
     /// The selection of the selectable view the mouse last pressed in.
     selection: Option<selection::AreaSelection>,
     screen: Screen,
@@ -379,13 +388,6 @@ pub struct Headless {
     picks: Picks,
     /// The color the user picks on the screen ([`Headless::on_screen_color`]).
     screen_color: Option<nsh_core::Hsla>,
-    /// How the user answers the share sheet ([`Headless::on_share`]);
-    /// `None`: never (a sheet the platform never answers, in this crate's
-    /// tests).
-    share: Option<nsh_core::share::ShareOutcome>,
-    /// How the user ends the web sign-in sessions
-    /// ([`Headless::on_auth_session`]); `None`: never.
-    auth_session: Option<nsh_core::auth_session::AuthSessionOutcome>,
     /// The paths the user picks in the open dialog
     /// ([`Headless::on_pick_paths`]).
     picked_paths: Vec<std::path::PathBuf>,
@@ -404,6 +406,10 @@ pub struct Headless {
     audio: Option<audio::FakeAudio>,
     step: String,
     applied: u64,
+    /// How many times finished native animations were reported to the
+    /// engine: what their ends set off (a sheet that leaves once its slide
+    /// out ends) is work it has not run yet when the report goes.
+    reported: u64,
     /// The app left (`process.exit`, `Command::ExitApp`): no more batches
     /// come, and waits end.
     exited: bool,
@@ -620,6 +626,7 @@ impl Headless {
             screen.set_window_hidden(ROOT_ID, true);
         }
         Ok(Headless {
+            stub: None,
             engine,
             batches,
             errors,
@@ -627,14 +634,14 @@ impl Headless {
             held: nsh_core::keymap::Modifiers::default(),
             focus_before: Vec::new(),
             finger: None,
+            touches: Vec::new(),
+            touch_time: 0.0,
             selection: None,
             screen,
             animator: Animator::new(clock.clone()),
             dialogs: Dialogs::Default,
             picks: Picks::Default,
             screen_color: None,
-            share: Some(nsh_core::share::ShareOutcome::dismissed()),
-            auth_session: Some(nsh_core::auth_session::AuthSessionOutcome::Cancelled),
             picked_paths: Vec::new(),
             save_path: None,
             failing_images: Vec::new(),
@@ -643,6 +650,7 @@ impl Headless {
             audio,
             step: "open".to_owned(),
             applied: 0,
+            reported: 0,
             exited: false,
             environment,
             viewport,
@@ -960,7 +968,10 @@ impl Headless {
 
     /// Answers the dialogs steps show with `handler`, instead of
     /// [`default_answer`].
-    pub fn on_dialog(&mut self, handler: impl FnMut(&Dialog) -> DialogAnswer + Send + 'static) {
+    pub fn on_dialog(
+        &mut self,
+        handler: impl FnMut(&AlertDialogRequest) -> DialogAnswer + Send + 'static,
+    ) {
         self.dialogs = Dialogs::Handler(Box::new(handler));
     }
 
@@ -972,7 +983,7 @@ impl Headless {
     }
 
     /// The oldest dialog shown and not answered yet.
-    pub fn pending_dialog(&self) -> Option<&Dialog> {
+    pub fn pending_dialog(&self) -> Option<&AlertDialogRequest> {
         self.screen.pending_dialog()
     }
 
@@ -1002,50 +1013,6 @@ impl Headless {
     pub fn on_screen_color(&mut self, color: Option<nsh_core::Hsla>) -> Result<(), String> {
         self.screen_color = color;
         self.set_environment("onScreenColor", |env| env.screen_color = true)
-    }
-
-    /// The platform shows a share sheet
-    /// ([`nsh_core::platform::Environment::share`]), and the user answers
-    /// every share the app shows (`Share.show`, [`nsh_core::element::share`])
-    /// with `outcome`: shared (to a target, if it names one) or dismissed.
-    /// What the app shares is recorded ([`Screen::shares`]). Then waits
-    /// until the app is quiet.
-    pub fn on_share(&mut self, outcome: nsh_core::share::ShareOutcome) -> Result<(), String> {
-        let what = format!("onShare({})", outcome.action.as_str());
-        self.share = Some(outcome);
-        self.set_environment(&what, |env| env.share = true)
-    }
-
-    /// The platform shows web sign-in sessions in the app
-    /// ([`nsh_core::platform::Environment::auth_session`], as iOS does), and
-    /// the user ends every session the app opens
-    /// ([`nsh_core::element::open_auth_session`]) with `outcome`: a callback
-    /// URL or a cancellation. What the app opens is recorded
-    /// ([`Screen::auth_sessions`]). Then waits until the app is quiet.
-    ///
-    /// Without it, as on desktops, a session opens the page as `open_url`
-    /// does ([`Screen::opened_urls`]) and ends with a link of its callback
-    /// scheme ([`Headless::open_with_url`]); on the web, or with
-    /// [`field@nsh_core::platform::Environment::scheme_links`] `Some(false)`,
-    /// where no such link comes, it fails at once.
-    pub fn on_auth_session(
-        &mut self,
-        outcome: nsh_core::auth_session::AuthSessionOutcome,
-    ) -> Result<(), String> {
-        let what = format!("onAuthSession({outcome:?})");
-        self.auth_session = Some(outcome);
-        self.set_environment(&what, |env| env.auth_session = true)
-    }
-
-    /// The platform shows web sign-in sessions in the app, as
-    /// [`Headless::on_auth_session`] does, but the user ends none of them:
-    /// each stays open until the app closes it
-    /// ([`nsh_core::element::close_auth_session`]) or opens another
-    /// ([`Screen::auth_session_showing`]). Then waits until the app is
-    /// quiet.
-    pub fn keep_auth_sessions_open(&mut self) -> Result<(), String> {
-        self.auth_session = None;
-        self.set_environment("keepAuthSessionsOpen", |env| env.auth_session = true)
     }
 
     /// The platform has file dialogs, a file manager and a trash
@@ -1199,6 +1166,7 @@ impl Headless {
         let focused = self.screen.focused();
         let before = focused.or(self.screen.key_focus());
         self.screen.apply(batch);
+        self.selection_batch_applied();
         for (id, states) in self.screen.take_restated() {
             self.engine.control().set_states(id, states);
         }
@@ -1228,6 +1196,10 @@ impl Headless {
                     id,
                     command: Command::ClearSelection,
                 } => self.clear_selection_in(*id),
+                MountItem::Command {
+                    id,
+                    command: Command::SelectAll,
+                } => self.select_all_in(*id),
                 MountItem::Command {
                     id: ROOT_ID,
                     command: Command::SetAppUrl(url),
@@ -1347,17 +1319,6 @@ impl Headless {
                 fields.push(("color", PayloadValue::Number(f64::from(packed))));
             }
             control.dispatch_event(ROOT_ID, EventKind::ScreenColor, EventPayload::Map(fields));
-        }
-        for id in self.screen.take_share_answers() {
-            if let Some(outcome) = &self.share {
-                control.dispatch_event(ROOT_ID, EventKind::Share, outcome.payload(id));
-            }
-        }
-        for id in self.screen.take_auth_session_answers() {
-            if let Some(outcome) = &self.auth_session {
-                control.dispatch_event(ROOT_ID, EventKind::AuthSession, outcome.payload(id));
-                self.screen.auth_session_ended(id);
-            }
         }
         for (id, request) in self.screen.take_file_answers() {
             use nsh_core::file_dialog::FileRequest;
@@ -1494,6 +1455,7 @@ impl Headless {
         let finished = self.animator.take_finished();
         if !finished.is_empty() {
             self.engine.control().animations_finished(finished);
+            self.reported += 1;
         }
     }
 
@@ -1557,6 +1519,9 @@ impl Headless {
                     }
                     Err(_) => return Pumped::Timeout,
                 },
+                recv(self.stub.as_ref().map_or(&crossbeam_channel::never(), |(_, rx)| rx)) -> _ => {
+                    return Pumped::Batch;
+                }
                 default(timeout) => {}
             }
             if framed {
@@ -1634,11 +1599,18 @@ impl Headless {
                 self.drain();
                 continue;
             }
-            let applied = self.applied;
+            let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
             let idle = self.flush(end);
             self.drain();
-            if self.applied != applied || self.wants_frames() || !self.errors.is_empty() {
+            // An animation that ended in the drain was reported after the
+            // engine said it was idle: the next flush runs what its end
+            // sets off.
+            if self.applied != applied
+                || self.reported != reported
+                || self.wants_frames()
+                || !self.errors.is_empty()
+            {
                 continue;
             }
             if idle && self.host.calls_in_flight() == 0 {
@@ -1649,6 +1621,13 @@ impl Headless {
                 }
                 return true;
             }
+            // The stub network's answers all wait for the clock to move:
+            // waiting in real time brings none of them.
+            if self.host.calls_in_flight() == 0
+                && self.stub.as_ref().is_some_and(|(a, _)| a.only_on_clock())
+            {
+                return true;
+            }
             // What comes from elsewhere comes in real time.
             match self.pump((Instant::now() + QUIET).min(end)) {
                 Pumped::Batch => {}
@@ -1657,6 +1636,15 @@ impl Headless {
                 Pumped::Timeout => return Instant::now() < end,
             }
         }
+    }
+
+    /// Settles steps by `network`'s answers still to come: on a manual
+    /// clock a step does not wait in real time for answers that wait for
+    /// the clock, and a route function's answer ends a wait at once.
+    #[cfg(any(feature = "js", test))]
+    pub(crate) fn watch_stub(&mut self, network: &StubNetwork) {
+        let rx = network.awaited.subscribe();
+        self.stub = Some((network.awaited.clone(), rx));
     }
 
     /// Applies batches until the app is done with a step, or for 2 s at
@@ -1695,12 +1683,18 @@ impl Headless {
             if Instant::now() >= end {
                 return false;
             }
-            let applied = self.applied;
+            let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
             let (idle, due) = self.flush_until_due(end);
             self.drain();
             if self.applied != applied || !self.errors.is_empty() {
                 last = Instant::now();
+                continue;
+            }
+            // An animation that ended in the drain was reported after the
+            // engine said it was idle: the next flush runs what its end
+            // sets off.
+            if self.reported != reported {
                 continue;
             }
             let framing = self.frames.load(Ordering::SeqCst) > 0 || self.animator.finishing();
@@ -2194,6 +2188,8 @@ impl Headless {
         let mut routed = None;
         // Where on the page the finger lands, when the test gives a point.
         let mut page = None;
+        // Where it lands otherwise: the part of the view that is visible.
+        let mut landed = None;
         if let Some(offset) = offset {
             let named = match self.screen.resolve(&parsed)[..] {
                 [named] => named,
@@ -2242,6 +2238,7 @@ impl Headless {
                 Some(visible) => visible.center(),
                 None => point,
             };
+            landed = Some(point);
             if let Some((to, inside)) = self.screen.routed_press(id, point) {
                 (id, routed) = (to, Some(inside));
             } else if (visible.is_some() || target.is_empty())
@@ -2254,15 +2251,17 @@ impl Headless {
                 ));
             }
         }
-        let at = page.or_else(|| {
-            self.screen
-                .canvas_node(&parsed)
-                .and_then(|(canvas, center)| {
-                    self.screen
-                        .bounds_in_root(canvas)
-                        .map(|b| b.origin + center)
-                })
-        });
+        let at = page
+            .or_else(|| {
+                self.screen
+                    .canvas_node(&parsed)
+                    .and_then(|(canvas, center)| {
+                        self.screen
+                            .bounds_in_root(canvas)
+                            .map(|b| b.origin + center)
+                    })
+            })
+            .or(landed);
         self.activate_window_of(id);
         // The finger, as platforms report it to the views around it that
         // listen to touches (an overlay's `onPressOutside` among them).
@@ -2343,11 +2342,17 @@ impl Headless {
         let stop = (self.environment.idiom == nsh_core::platform::Idiom::Terminal)
             .then(|| self.screen.stop_around(view))
             .flatten();
+        let desktop = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
         if let Some(stop) = stop {
             self.move_focus(Some(stop));
-        } else if self.screen.key_focus().is_some_and(|id| id != view) {
+        } else if self.screen.key_focus().is_some_and(|id| id != view)
+            || (desktop
+                && self.screen.focused().is_some_and(|id| id != view)
+                && !self.screen.keeps_focus(view))
+        {
             // A pointer's press takes the keyboard focus off the view Tab
-            // gave it to.
+            // gave it to, and on the desktops off a field it is outside of
+            // (unless pressed in a `focusable={false}` view).
             self.move_focus(None);
         }
         let Some(bounds) = self.screen.bounds_in_root(view) else {
@@ -2445,26 +2450,22 @@ impl Headless {
     }
 
     /// The step `clear(<selector>)`: empties the input `selector` names, as
-    /// selecting all and deleting does: one `onKeyPress` of `Backspace` and
-    /// an edit to nothing.
+    /// the native drivers do: Select All, then Backspace, both through the
+    /// keyboard. A plain input's whole text goes in one `onKeyPress` of
+    /// `Backspace` and an edit to nothing; a view that keeps its own
+    /// selection (`Editor`) selects and deletes its whole document through
+    /// its bindings of those keys, not just what its keyboard sink holds.
     pub fn clear(&mut self, selector: &str) -> Result<(), String> {
         let id = self.input_step(selector, format!("clear({selector})"))?;
         self.input_with(InputModality::Keyboard);
-        self.key_press(id, "Backspace");
-        if let Some(input) = self.screen.input_mut(id)
-            && !input.text.is_empty()
-        {
-            input.text.clear();
-            input.selected_all = false;
-            input.count += 1;
-            let payload = EventPayload::Text {
-                text: String::new(),
-                count: input.count,
-            };
-            self.engine
-                .control()
-                .dispatch_event(id, EventKind::ChangeText, payload);
-            self.report_selection(id);
+        // Each key on the screen as the last left it: the focus' own
+        // bindings (an `Editor`'s) are mounted once the focus settles.
+        for key in ["mod+a", "backspace"] {
+            self.settle();
+            if self.screen.focused() != Some(id) {
+                break;
+            }
+            self.send_key(key)?;
         }
         self.done()
     }
@@ -2557,10 +2558,7 @@ impl Headless {
             text: input.text.clone(),
             count: input.count,
         };
-        self.engine
-            .control()
-            .dispatch_event(id, EventKind::ChangeText, payload);
-        self.report_selection(id);
+        self.report_edit(id, payload);
     }
 
     /// The step `submit(<selector>)`: the return key in the input
@@ -2668,6 +2666,9 @@ impl Headless {
                 pressure: nsh_core::TouchPoint::default_pressure(phase, true),
                 tilt_x: 0.0,
                 tilt_y: 0.0,
+                coalesced: Vec::new(),
+                eraser: false,
+                barrel: false,
             }],
             modifiers: self.held,
             activated: None,
@@ -2723,12 +2724,7 @@ impl Headless {
             text: input.text.clone(),
             count: input.count,
         };
-        // Always reported: the engine keeps the text for layout and for
-        // dropping stale values, whether JS listens or not.
-        self.engine
-            .control()
-            .dispatch_event(id, EventKind::ChangeText, payload);
-        self.report_selection(id);
+        self.report_edit(id, payload);
     }
 
     /// Input `id` took the focus: with `selectTextOnFocus` its whole text
@@ -2740,6 +2736,15 @@ impl Headless {
         if !input.config.select_text_on_focus {
             return;
         }
+        self.select_all(id);
+    }
+
+    /// Input `id`'s whole text is selected (Select All, or `selectTextOnFocus`),
+    /// reported as the platforms report a selection.
+    pub(crate) fn select_all(&mut self, id: NodeId) {
+        let Some(input) = self.screen.input_mut(id) else {
+            return;
+        };
         input.selected_all = true;
         let end = input.text.encode_utf16().count() as f64;
         self.send(
@@ -2750,6 +2755,28 @@ impl Headless {
                 ("end", PayloadValue::Number(end)),
             ]),
         );
+    }
+
+    /// The user's edit of input `id`: `onChangeText` with `payload` and
+    /// the caret it leaves ([`Self::report_selection`]), in the order the
+    /// platform reports them. AppKit tells of the selection
+    /// (`textViewDidChangeSelection:`) before the text (`textDidChange:`),
+    /// so an app reads the caret against the text it set last, not against
+    /// the value it sets for this edit; GTK and Win32 report the text
+    /// first.
+    pub(crate) fn report_edit(&self, id: NodeId, payload: EventPayload) {
+        let selection_first = self.environment.os == Os::MacOs;
+        if selection_first {
+            self.report_selection(id);
+        }
+        // Always reported: the engine keeps the text for layout and for
+        // dropping stale values, whether JS listens or not.
+        self.engine
+            .control()
+            .dispatch_event(id, EventKind::ChangeText, payload);
+        if !selection_first {
+            self.report_selection(id);
+        }
     }
 
     /// `onSelectionChange` and `onCaretMove` of input `id` after an edit,
@@ -2995,7 +3022,7 @@ fn no_windows() -> String {
 /// out does: its cancel button, else closed when it can be; a dialog that
 /// can only be answered by one of its other buttons needs the test's
 /// answer ([`Headless::on_dialog`]).
-pub fn default_answer(dialog: &Dialog) -> Result<DialogAnswer, String> {
+pub fn default_answer(dialog: &AlertDialogRequest) -> Result<DialogAnswer, String> {
     if let Some(cancel) = dialog
         .buttons
         .iter()
@@ -3013,7 +3040,7 @@ pub fn default_answer(dialog: &Dialog) -> Result<DialogAnswer, String> {
 }
 
 /// A dialog, as errors name it: its title, else its message.
-fn describe(dialog: &Dialog) -> String {
+fn describe(dialog: &AlertDialogRequest) -> String {
     format!(
         "{:?}",
         dialog
@@ -3549,6 +3576,88 @@ mod tests {
         assert!(took < QUIET * STEPS, "{took:?}");
     }
 
+    /// A press that fetches `https://api.test/x`, showing the answer.
+    #[component]
+    fn Fetcher() -> impl IntoElement {
+        let status = signal(String::from("idle"));
+        view()
+            .child(text(move || format!("Status: {}", status.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        spawn(async move {
+                            let answer = nsh_core::element::fetch("https://api.test/x").await;
+                            status.set(answer.map_or_else(|e| e, |r| r.text()));
+                        });
+                    })
+                    .child(text("Go")),
+            )
+            .child(view().on_press(|| {}).child(text("Noop")))
+    }
+
+    /// `Fetcher` on a manual clock, its requests answered by `route`.
+    fn fetcher_on_stub(route: StubRoute) -> Headless {
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let network = Arc::new(
+            StubNetwork::new([("GET https://api.test/x".to_owned(), route)])
+                .with_clock(clock.clone()),
+        );
+        let mut config = EngineConfig::new(crate::windowed_root::<Fetcher>());
+        config.clock = clock;
+        config.network = Some(network.clone());
+        let mut app = Headless::start(config).unwrap();
+        app.watch_stub(&network);
+        app.first_render().unwrap();
+        app
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_does_not_wait_for_a_response_due_on_the_clock() {
+        const STEPS: u32 = 20;
+        let mut app = fetcher_on_stub(StubRoute::Response(StubResponse {
+            body: b"done".to_vec(),
+            delay: Duration::from_secs(10),
+            ..StubResponse::default()
+        }));
+        let started = Instant::now();
+        app.press("Go").unwrap();
+        for _ in 0..STEPS {
+            app.press("Noop").unwrap();
+        }
+        // Waiting in real time brings no response the clock holds back:
+        // no step waits for a quiet window.
+        let took = started.elapsed();
+        assert!(took < QUIET * STEPS / 2, "{took:?}");
+        assert!(app.shows("Status: idle"), "{:?}", app.screen().texts());
+        app.wait(Duration::from_secs(10)).unwrap();
+        assert!(app.shows("Status: done"), "{:?}", app.screen().texts());
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_route_function_answer_ends_the_step() {
+        const STEPS: u32 = 20;
+        let handler: StubHandler = Arc::new(|_request, reply: StubReply| {
+            // Answered from elsewhere, a little later.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                reply.send(StubResponse {
+                    body: b"done".to_vec(),
+                    ..StubResponse::default()
+                });
+            });
+        });
+        let mut app = fetcher_on_stub(StubRoute::Handler(handler));
+        let started = Instant::now();
+        for _ in 0..STEPS {
+            app.press("Go").unwrap();
+            assert!(app.shows("Status: done"), "{:?}", app.screen().texts());
+        }
+        // Each step ended once the answer came, not a quiet window later
+        // (the answers after the first change nothing on screen).
+        let took = started.elapsed();
+        assert!(took < QUIET * STEPS / 2, "{took:?}");
+    }
+
     /// An avatar that falls back to initials when its picture fails, and a
     /// logo whose `src` a press changes.
     #[component]
@@ -3639,244 +3748,6 @@ mod tests {
                 "mailto:help@example.com"
             ]
         );
-    }
-
-    /// Shares a link and shows how the share ended.
-    #[component]
-    fn Sharing() -> impl IntoElement {
-        let result = signal(String::from("nothing"));
-        let share_link = move |_: &()| {
-            let shared = share(
-                nsh_core::share::ShareRequest::new()
-                    .title("Docs")
-                    .url("https://example.com/docs"),
-            );
-            spawn(async move {
-                result.set(match shared.await {
-                    Ok(outcome) => match outcome.target {
-                        Some(target) => format!("{} {target}", outcome.action.as_str()),
-                        None => outcome.action.as_str().to_owned(),
-                    },
-                    Err(error) => error.code.unwrap_or_default(),
-                })
-            });
-        };
-        view()
-            .child(text(move || result.get()))
-            .child(text("Share").on_press(share_link))
-    }
-
-    #[test]
-    fn a_test_answers_the_share_sheet() {
-        let mut app =
-            Headless::start(EngineConfig::new(crate::windowed_root::<Sharing>())).unwrap();
-        app.first_render().unwrap();
-        // No share sheet until the test gives the platform one.
-        app.press("Share").unwrap();
-        app.wait_for("text:ERR_FEATURE_UNAVAILABLE_ON_PLATFORM")
-            .unwrap();
-        assert!(app.screen().shares().is_empty());
-
-        app.on_share(nsh_core::share::ShareOutcome::shared(Some("mail".into())))
-            .unwrap();
-        app.press("Share").unwrap();
-        app.wait_for("text:shared mail").unwrap();
-        app.on_share(nsh_core::share::ShareOutcome::dismissed())
-            .unwrap();
-        app.press("Share").unwrap();
-        app.wait_for("text:dismissed").unwrap();
-        let shares = app.screen().shares();
-        assert_eq!(shares.len(), 2);
-        assert_eq!(shares[0].url.as_deref(), Some("https://example.com/docs"));
-        assert_eq!(shares[0].title.as_deref(), Some("Docs"));
-        assert_eq!(shares[0].anchor, None);
-    }
-
-    #[test]
-    fn a_share_never_answered_does_not_hold_the_next_back() {
-        let mut app =
-            Headless::start(EngineConfig::new(crate::windowed_root::<Sharing>())).unwrap();
-        app.first_render().unwrap();
-        app.on_share(nsh_core::share::ShareOutcome::shared(None))
-            .unwrap();
-        // The platform loses the first sheet's answer.
-        app.share = None;
-        app.press("Share").unwrap();
-        app.wait_for("text:nothing").unwrap();
-        assert_eq!(app.screen().shares().len(), 1);
-        // The next share still reaches the platform, and the first ends as
-        // dismissed.
-        app.press("Share").unwrap();
-        app.wait_for("text:dismissed").unwrap();
-        assert_eq!(app.screen().shares().len(), 2);
-        app.share = Some(nsh_core::share::ShareOutcome::shared(Some("mail".into())));
-        app.press("Share").unwrap();
-        app.wait_for("text:shared mail").unwrap();
-        assert_eq!(app.screen().shares().len(), 3);
-    }
-
-    /// Opens a sign-in session ending with a `demo:` callback (closes it)
-    /// and shows how it ended; the links the app hears otherwise show
-    /// after it.
-    #[component]
-    fn SigningIn() -> impl IntoElement {
-        let result = signal(String::from("nothing"));
-        spawn(async move {
-            loop {
-                let link = next_url_scheme_open().await;
-                result.set(format!("link {link}"));
-            }
-        });
-        let sign_in = move |_: &()| {
-            let session = open_auth_session(
-                nsh_core::auth_session::AuthSessionRequest::new(
-                    "https://example.com/authorize",
-                    "demo",
-                )
-                .ephemeral(true),
-            );
-            spawn(async move {
-                use nsh_core::auth_session::AuthSessionOutcome;
-                result.set(match session.await {
-                    Ok(AuthSessionOutcome::Completed(url)) => format!("signed in {url}"),
-                    Ok(_) => "cancelled".into(),
-                    Err(error) => error.code.unwrap_or(error.message),
-                })
-            });
-        };
-        view()
-            .child(text(move || result.get()))
-            .child(text("Sign in").on_press(sign_in))
-            .child(text("Close").on_press(|_: &()| close_auth_session()))
-    }
-
-    #[test]
-    fn a_test_ends_the_in_app_sign_in_session() {
-        use nsh_core::auth_session::AuthSessionOutcome;
-        let mut app = Headless::start(EngineConfig::new(Root::of::<SigningIn>())).unwrap();
-        app.first_render().unwrap();
-        app.on_auth_session(AuthSessionOutcome::Completed("demo://done?code=7".into()))
-            .unwrap();
-        app.press("Sign in").unwrap();
-        app.wait_for("text:signed in demo://done?code=7").unwrap();
-        app.on_auth_session(AuthSessionOutcome::Cancelled).unwrap();
-        app.press("Sign in").unwrap();
-        app.wait_for("text:cancelled").unwrap();
-        let sessions = app.screen().auth_sessions();
-        assert_eq!(sessions.len(), 2);
-        assert_eq!(sessions[0].url, "https://example.com/authorize");
-        assert_eq!(sessions[0].callback_scheme, "demo");
-        assert!(sessions[0].ephemeral);
-        // The page opened in the app, not in the browser.
-        assert!(app.screen().opened_urls().is_empty());
-    }
-
-    #[test]
-    fn without_an_in_app_session_the_callback_link_ends_it() {
-        let root = || Root::of::<SigningIn>().url_schemes(["demo"]);
-        let mut app = Headless::start(EngineConfig::new(root())).unwrap();
-        app.first_render().unwrap();
-        app.press("Sign in").unwrap();
-        assert_eq!(
-            app.screen().opened_urls(),
-            ["https://example.com/authorize"]
-        );
-        app.wait_for("text:nothing").unwrap();
-        // The callback is the session's answer, not a link the app hears.
-        app.open_with_url("demo://done?code=8").unwrap();
-        app.wait_for("text:signed in demo://done?code=8").unwrap();
-        app.open_with_url("demo://later").unwrap();
-        app.wait_for("text:link demo://later").unwrap();
-        // A second session replaces one never answered.
-        app.press("Sign in").unwrap();
-        app.press("Sign in").unwrap();
-        app.wait_for("text:cancelled").unwrap();
-        // A browser that does not open fails it.
-        app.fail_open_urls("https://example.com/authorize").unwrap();
-        app.press("Sign in").unwrap();
-        app.wait_for("text:openAuthSession: the browser did not open the sign-in page")
-            .unwrap();
-
-        // Nothing brings a callback of a scheme the app does not claim back.
-        let mut app = Headless::start(EngineConfig::new(Root::of::<SigningIn>())).unwrap();
-        app.first_render().unwrap();
-        app.press("Sign in").unwrap();
-        app.wait_for("text:ERR_FEATURE_UNAVAILABLE_ON_PLATFORM")
-            .unwrap();
-        assert!(app.screen().opened_urls().is_empty());
-    }
-
-    #[test]
-    fn where_no_link_of_the_apps_schemes_comes_the_session_fails_at_once() {
-        let start = |os: Os, scheme_links: Option<bool>| {
-            let mut config = EngineConfig::new(Root::of::<SigningIn>().url_schemes(["demo"]));
-            config.environment.os = os;
-            config.environment.scheme_links = scheme_links;
-            let mut app = Headless::start(config).unwrap();
-            app.first_render().unwrap();
-            app
-        };
-        // The app claims `demo`: only the missing links can refuse it.
-        let refused = "text:ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
-        // The web hears only its page's address: the claimed scheme's link
-        // never comes, so the session fails instead of waiting forever.
-        let mut app = start(Os::Web, None);
-        app.press("Sign in").unwrap();
-        app.wait_for(refused).unwrap();
-        assert!(app.screen().opened_urls().is_empty());
-        // The same where the platform says it hears none, whatever the OS
-        // (the GPUI and terminal backends).
-        let mut app = start(Os::Ios, Some(false));
-        app.press("Sign in").unwrap();
-        app.wait_for(refused).unwrap();
-        assert!(app.screen().opened_urls().is_empty());
-        // A platform that says it hears them waits for the callback.
-        let mut app = start(Os::Web, Some(true));
-        app.press("Sign in").unwrap();
-        assert_eq!(
-            app.screen().opened_urls(),
-            ["https://example.com/authorize"]
-        );
-        app.open_with_url("demo://done?code=9").unwrap();
-        app.wait_for("text:signed in demo://done?code=9").unwrap();
-        // A session the platform shows itself needs no link.
-        let mut app = start(Os::Web, None);
-        app.on_auth_session(nsh_core::auth_session::AuthSessionOutcome::Completed(
-            "demo://done?code=10".into(),
-        ))
-        .unwrap();
-        app.press("Sign in").unwrap();
-        app.wait_for("text:signed in demo://done?code=10").unwrap();
-    }
-
-    #[test]
-    fn the_app_closes_its_sign_in_session() {
-        let mut app = Headless::start(EngineConfig::new(Root::of::<SigningIn>())).unwrap();
-        app.first_render().unwrap();
-        // With no session waiting, closing does nothing.
-        app.press("Close").unwrap();
-        app.wait_for("text:nothing").unwrap();
-        app.keep_auth_sessions_open().unwrap();
-        app.press("Sign in").unwrap();
-        assert_eq!(app.screen().auth_sessions().len(), 1);
-        assert!(app.screen().auth_session_showing());
-        app.wait_for("text:nothing").unwrap();
-        // Closed: answered as cancelled, and off the screen.
-        app.press("Close").unwrap();
-        app.wait_for("text:cancelled").unwrap();
-        assert!(!app.screen().auth_session_showing());
-
-        // In the system browser, the session ends as cancelled too; the
-        // callback link that comes later is an ordinary link.
-        let root = || Root::of::<SigningIn>().url_schemes(["demo"]);
-        let mut app = Headless::start(EngineConfig::new(root())).unwrap();
-        app.first_render().unwrap();
-        app.press("Sign in").unwrap();
-        app.press("Close").unwrap();
-        app.wait_for("text:cancelled").unwrap();
-        app.open_with_url("demo://done?code=9").unwrap();
-        app.wait_for("text:link demo://done?code=9").unwrap();
-        assert!(app.screen().auth_sessions().is_empty());
     }
 
     #[test]
@@ -4610,8 +4481,8 @@ mod tests {
             _ => panic!("{s} is shown"),
         };
         let (confirm, close) = (id(&app, "id:confirm"), id(&app, "id:close"));
-        // Into the dialog, around inside it, never to the page under it.
-        app.press_key("tab").unwrap();
+        // Opened with its first control focused, Tab goes around inside
+        // it, never to the page under it.
         assert_eq!(app.screen().key_focus(), Some(confirm));
         app.press_key("tab").unwrap();
         assert_eq!(app.screen().key_focus(), Some(close));
@@ -4676,11 +4547,9 @@ mod tests {
                 assert_eq!(app.screen().key_focus(), Some(opener), "{os:?}");
                 app.press_key("return").unwrap();
                 app.wait_for("id:close").unwrap();
-                // The focus leaves the page under the dialog: Return
-                // presses nothing there.
-                assert_eq!(app.screen().key_focus(), None, "{os:?}");
+                // The focus leaves the page under the dialog for the
+                // dialog's first control.
                 let (confirm, closer) = (id(&app, "id:confirm"), id(&app, "id:close"));
-                app.press_key("tab").unwrap();
                 assert_eq!(app.screen().key_focus(), Some(confirm), "{os:?}");
                 app.press_key("tab").unwrap();
                 assert_eq!(app.screen().key_focus(), Some(closer), "{os:?}");
@@ -4700,6 +4569,100 @@ mod tests {
                 assert_eq!(app.screen().key_focus(), Some(opener), "{os:?} {close}");
             }
         }
+    }
+
+    /// A page whose button opens a dialog with a tooltip on its first
+    /// control, its close button. The dialog closes on Escape itself
+    /// (`by_app` false) or by the app's Escape binding (`by_app`).
+    fn dialog_with_tooltip_button(by_app: bool) -> impl IntoElement {
+        let open = signal(false);
+        if by_app {
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    ..Default::default()
+                },
+                move |_| open.set(false),
+            );
+        }
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .test_id("open")
+                    .on_press(move || open.set(true))
+                    .child(text("Open")),
+            )
+            .child(dynamic(move || {
+                open.get().then(|| {
+                    nsh_base::dialog()
+                        .close_on_escape(!by_app)
+                        .on_close(move || open.set(false))
+                        .child(
+                            view()
+                                .test_id("close")
+                                .on_press(move || open.set(false))
+                                .tooltip(nsh_base::tooltip().child(text("Close tip")))
+                                .child(text("Close")),
+                        )
+                })
+            }))
+    }
+
+    #[component]
+    fn DialogClosingOnEscape() -> impl IntoElement {
+        dialog_with_tooltip_button(false)
+    }
+
+    #[component]
+    fn DialogClosedByAppEscape() -> impl IntoElement {
+        dialog_with_tooltip_button(true)
+    }
+
+    /// Opens the dialog from the keyboard, then one Escape closes it.
+    fn escape_closes_dialog_with_tooltip(config: impl Fn() -> EngineConfig) {
+        for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+            let mut config = config();
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            // Opened from the keyboard: the dialog's close button takes
+            // the focus as it opens, and its tooltip stays hidden.
+            app.press_key("tab").unwrap();
+            app.press_key("return").unwrap();
+            app.wait_for("id:close").unwrap();
+            let crate::screen::Pick::One(close) =
+                app.screen().view(&Selector::parse("id:close").unwrap())
+            else {
+                panic!("one close button");
+            };
+            assert_eq!(app.screen().key_focus(), Some(close), "{os:?}");
+            assert!(
+                app.wait_for_within("Close tip", Duration::from_millis(300))
+                    .is_err(),
+                "{os:?}: the tooltip shows for the focus the dialog gave"
+            );
+            // The first Escape closes the dialog: no tooltip takes it.
+            app.press_key("escape").unwrap();
+            app.wait_for_gone("id:close", Duration::from_secs(2))
+                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn escape_closes_a_dialog_whose_first_control_has_a_tooltip() {
+        escape_closes_dialog_with_tooltip(|| {
+            EngineConfig::new(crate::windowed_root::<DialogClosingOnEscape>())
+        });
+    }
+
+    #[test]
+    fn the_apps_escape_binding_closes_a_dialog_whose_first_control_has_a_tooltip() {
+        escape_closes_dialog_with_tooltip(|| {
+            EngineConfig::new(crate::windowed_root::<DialogClosedByAppEscape>())
+        });
     }
 
     /// A stack whose first page has a button with a tooltip that pushes
@@ -4761,10 +4724,13 @@ mod tests {
             config.environment.idiom = nsh_core::platform::Idiom::Desktop;
             let mut app = Headless::start(config).unwrap();
             app.first_render().unwrap();
-            // Tab to the button: its tooltip shows for the keyboard's focus.
+            // Tab to the button: its tooltip shows for the keyboard's focus
+            // (not on macOS, whose tooltips follow only the pointer).
             app.press_key("tab").unwrap();
-            app.wait_for("Opens the next page")
-                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+            if os != Os::MacOs {
+                app.wait_for("Opens the next page")
+                    .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+            }
             app.press_key("return").unwrap();
             app.wait_for("Second page").unwrap();
             // The covered page's button lost the focus, as the platforms
@@ -5339,6 +5305,50 @@ mod tests {
             app.wait(Duration::from_millis(500)).unwrap();
             at_top(&app, 10.0, &format!("{name}, grown"));
         }
+    }
+
+    /// 100 rows of 46 points estimated at 50; "Insert" adds one right
+    /// after item 20.
+    #[component]
+    fn InsertedRows() -> impl IntoElement {
+        let rows = signal((0..100u32).collect::<Vec<_>>());
+        let list = virtual_list(
+            move || rows.with(Vec::len),
+            move |at| {
+                view().h(px(46.0)).child(text(move || {
+                    let id = rows.with(|r| r.get(at.index()).copied().unwrap_or_default());
+                    format!("Item {id}")
+                }))
+            },
+        )
+        .keys(move || rows.get())
+        .estimated_item_size(px(50.0));
+        view()
+            .flex_1()
+            .child(text("Insert").on_press(move |_: &()| rows.update(|r| r.insert(21, 1000))))
+            .child(list.test_id("viewport").flex_1())
+    }
+
+    /// A row inserted right after a row the viewport's start cuts through
+    /// moves that row up, out of view, instead of the rows being read; it
+    /// is cut in turn, at its estimate, and once it is measured at another
+    /// height the rows being read still stay in place.
+    #[test]
+    fn a_row_inserted_after_a_cut_top_row_keeps_the_rows_below_once_measured() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<InsertedRows>())).unwrap();
+        app.first_render().unwrap();
+        // Item 20 at the top, showing its last 22 points.
+        app.scroll("id:viewport", px(20.0 * 46.0 + 24.0)).unwrap();
+        app.wait(Duration::from_millis(300)).unwrap();
+        let before = from_top(&app, "Item 21").unwrap();
+        assert!((1.0..46.0).contains(&before), "item 21 at {before}");
+        app.press("Insert").unwrap();
+        app.wait(Duration::from_millis(300)).unwrap();
+        let after = from_top(&app, "Item 21");
+        assert!(
+            after.is_some_and(|y| (y - before).abs() < 0.5),
+            "item 21 from {before} to {after:?}"
+        );
     }
 
     /// A bottom-aligned list rests at its end while the cards above the
@@ -6904,5 +6914,71 @@ mod tests {
         app.press_key("escape").unwrap();
         app.wait_for("cancel while held true").unwrap();
         app.wait_for("held false").unwrap();
+    }
+
+    /// A Rust component's own list of rows in a selectable view, saying
+    /// which rows its selection's ends are in.
+    #[component]
+    fn SelectedRows() -> impl IntoElement {
+        let ends = signal(String::from("none"));
+        let end = |e: &Option<nsh_core::element::TextSelectionEndpoint>| {
+            e.as_ref()
+                .map_or_else(|| String::from("-"), |e| format!("{}@{}", e.key, e.offset))
+        };
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .selectable(true)
+                    .h(px(300.0))
+                    .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                        ends.set(if e.text.is_empty() {
+                            String::from("none")
+                        } else {
+                            format!("{} {}", end(&e.anchor), end(&e.focus))
+                        });
+                    })
+                    .child(
+                        virtual_list(50, |at| {
+                            view()
+                                .h(px(40.0))
+                                .items_start()
+                                .child(text(move || format!("Row number {}", at.index())))
+                        })
+                        .estimated_item_size(px(40.0))
+                        .flex_1(),
+                    ),
+            )
+            .child(text(move || format!("Ends {}", ends.get())))
+    }
+
+    /// A Rust listener hears the rows of a Rust list by their index, as a
+    /// TSX list without keys names its items.
+    #[test]
+    fn a_rust_lists_rows_are_named_by_their_index_in_a_selection() {
+        // A desktop's mouse drags select (a phone's finger scrolls).
+        let mut config = EngineConfig::new(crate::windowed_root::<SelectedRows>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        // "Row number 3" is 12 characters of the test engine (7.7 points
+        // each): the drag starts at its middle (offset 6) and goes back
+        // 20 points (offset 3).
+        app.drag(
+            "Row number 3",
+            point(px(-20.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("Ends 3@6 3@3").unwrap();
+        // Down across rows: the focus is in the row below.
+        app.drag(
+            "Row number 3",
+            point(px(0.0), px(40.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for("Ends 3@6 4@6").unwrap();
     }
 }

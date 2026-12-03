@@ -5,12 +5,15 @@
 //! (an input method that types a pair of brackets and puts its caret
 //! between them).
 
+use unicode_segmentation::UnicodeSegmentation;
+
 /// What a change of the sink's text does at the editor's caret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SinkEdit {
-    /// Characters deleted before the caret.
+    /// Graphemes deleted before the caret: the editors' Backspace deletes
+    /// one.
     pub backspaces: usize,
-    /// Characters deleted after it.
+    /// Graphemes deleted after it.
     pub deletes: usize,
     /// The text typed in their place.
     pub inserted: String,
@@ -35,11 +38,49 @@ pub(crate) fn sink_edit(old: &str, caret: usize, new: &str) -> SinkEdit {
     );
     let before = caret - prefix;
     SinkEdit {
-        backspaces: deleted[..before].chars().count(),
-        deletes: deleted[before..].chars().count(),
+        backspaces: deleted[..before].graphemes(true).count(),
+        deletes: deleted[before..].graphemes(true).count(),
         inserted: inserted.to_owned(),
         caret: prefix + inserted.len(),
     }
+}
+
+/// A deletion the platform said it makes in `old` (`range`, UTF-16), with
+/// the editor's caret at byte `caret` of `old`, if `new` is `old` without
+/// that range: as many Backspaces at the caret as it took graphemes, which
+/// is where the user saw the caret and pressed Delete. Whether the range
+/// ended at the caret too comes with it: if not, the platform's caret and
+/// the editor's had parted, and the sink no longer holds what is before
+/// the caret.
+///
+/// No guess, as [`sink_edit`] has to make from the texts alone: "hello"
+/// to "helo" reads the same whichever "l" went, and read from the start
+/// it is the one after the caret.
+#[cfg(any(feature = "rich-editor", test))]
+pub(crate) fn exact_deletion(
+    old: &str,
+    caret: usize,
+    range: (usize, usize),
+    new: &str,
+) -> Option<(SinkEdit, bool)> {
+    let start = utf16_to_byte(old, range.0)?;
+    let end = utf16_to_byte(old, range.1)?;
+    if start >= end
+        || old.len() - (end - start) != new.len()
+        || !new.starts_with(&old[..start])
+        || !new.ends_with(&old[end..])
+    {
+        return None;
+    }
+    let caret = floor_char(old, caret.min(old.len()));
+    let aligned = end == caret;
+    let edit = SinkEdit {
+        backspaces: old[start..end].graphemes(true).count(),
+        deletes: 0,
+        inserted: String::new(),
+        caret: if aligned { start } else { new.len() },
+    };
+    Some((edit, aligned))
 }
 
 /// The byte offset of UTF-16 offset `units` in `text`, or `None` past its
@@ -124,6 +165,64 @@ mod tests {
         // The sink's caret moved left before its text lost the end.
         assert_eq!(sink_edit("abc", 2, "ab"), edit(0, 1, "", 2));
         assert_eq!(sink_edit("abc", 1, "axc"), edit(0, 1, "x", 2));
+    }
+
+    #[test]
+    fn deleting_counts_graphemes() {
+        // A thumbs up with a skin tone modifier, a decomposed accented
+        // letter and a family (joined by ZWJ) are one grapheme each.
+        assert_eq!(sink_edit("a👍🏽", 9, "a"), edit(1, 0, "", 1));
+        assert_eq!(sink_edit("ae\u{301}", 4, "a"), edit(1, 0, "", 1));
+        assert_eq!(
+            sink_edit("a👨\u{200d}👩\u{200d}👧", 19, "a"),
+            edit(1, 0, "", 1)
+        );
+        assert_eq!(sink_edit("a👍🏽b", 9, "ab"), edit(1, 0, "", 1));
+        assert_eq!(sink_edit("a👍🏽b", 1, "ab"), edit(0, 1, "", 1));
+    }
+
+    #[test]
+    fn a_deletion_the_platform_placed_is_taken_where_it_was() {
+        // "hel|lo": the "l" before the caret, not the one after it, which
+        // the texts alone would say.
+        assert_eq!(
+            exact_deletion("hello", 3, (2, 3), "helo"),
+            Some((edit(1, 0, "", 2), true))
+        );
+        assert_eq!(sink_edit("hello", 3, "helo"), edit(0, 1, "", 3));
+        // A word at a time (a held Delete), and whole graphemes.
+        assert_eq!(
+            exact_deletion("hi you", 6, (3, 6), "hi "),
+            Some((edit(3, 0, "", 3), true))
+        );
+        assert_eq!(
+            exact_deletion("a👍🏽", 9, (1, 5), "a"),
+            Some((edit(1, 0, "", 1), true))
+        );
+        // In "你好": UTF-16 offsets, bytes in the result.
+        assert_eq!(
+            exact_deletion("你好", 6, (1, 2), "你"),
+            Some((edit(1, 0, "", 3), true))
+        );
+    }
+
+    #[test]
+    fn a_deletion_away_from_the_caret_is_made_at_it() {
+        // The platform's caret was at 2 while the editor's was at the end:
+        // one Backspace at the editor's, and the two parted.
+        assert_eq!(
+            exact_deletion("hello", 5, (1, 2), "hllo"),
+            Some((edit(1, 0, "", 4), false))
+        );
+    }
+
+    #[test]
+    fn a_range_the_text_does_not_bear_out_is_not_taken() {
+        assert_eq!(exact_deletion("hello", 5, (1, 2), "hello"), None);
+        assert_eq!(exact_deletion("hello", 5, (4, 5), "help"), None);
+        assert_eq!(exact_deletion("hello", 5, (4, 9), "hell"), None);
+        // Inside a surrogate pair.
+        assert_eq!(exact_deletion("a😀", 5, (2, 3), "a"), None);
     }
 
     #[test]

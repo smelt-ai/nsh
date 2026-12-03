@@ -276,6 +276,7 @@ impl Testing {
             width: options.width,
             height: options.height,
             safe_area: options.safe_area,
+            reserved_regions: options.reserved_regions,
             clipboard: options.clipboard,
             color_scheme: options.color_scheme,
             locale: options.locale,
@@ -404,6 +405,11 @@ pub struct OpenOptions {
     pub height: Option<Points>,
     /// The safe area insets in points (none).
     pub safe_area: Option<SafeArea>,
+    /// The regions the device reserves (`reservedRegions()`), each a
+    /// `kind` and its `bounds` in points: a fold to lay out around
+    /// (none). Headless only: on a device the system reports its own, so
+    /// with `--target` giving it rejects with `ERR_NSH_TEST_UNSUPPORTED`.
+    pub reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
     /// The text on the clipboard at the start (none).
     pub clipboard: Option<String>,
     /// The system's appearance (`"light"`).
@@ -1046,51 +1052,6 @@ impl From<&nsh_core::picker::Pick> for PickRequest {
     }
 }
 
-/// How the user answers the share sheet (`app.onShare`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
-pub enum ShareAnswerAction {
-    /// The user shares.
-    Shared,
-    /// The user closes the sheet without sharing.
-    #[default]
-    Dismissed,
-}
-
-/// How the user answers every share sheet (`app.onShare`).
-#[derive(Debug, Clone, Default, PartialEq, JsObject)]
-#[prop(exact)]
-pub struct ShareAnswer {
-    /// `"shared"` or `"dismissed"`.
-    pub action: ShareAnswerAction,
-    /// The target chosen when shared (`"com.apple.UIKit.activity.Mail"`);
-    /// none: the platform names none.
-    pub target: Option<String>,
-}
-
-/// What the app shared (`Share.show`), as a test reads it.
-#[derive(Debug, Clone, PartialEq, JsObject)]
-pub struct SharedContent {
-    /// The title; `null` when none was given.
-    pub title: Option<String>,
-    /// The text; `null` when none was given.
-    pub text: Option<String>,
-    /// The link; `null` when none was given.
-    pub url: Option<String>,
-    /// The files' real paths.
-    pub files: Vec<String>,
-}
-
-impl From<&nsh_core::share::ShareSheet> for SharedContent {
-    fn from(sheet: &nsh_core::share::ShareSheet) -> Self {
-        SharedContent {
-            title: sheet.title.clone(),
-            text: sheet.text.clone(),
-            url: sheet.url.clone(),
-            files: sheet.files.clone(),
-        }
-    }
-}
-
 /// What the app asked of the speaker (`Sound`, `AudioPlayer`), as a test
 /// reads it.
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -1249,6 +1210,108 @@ impl DragOptions {
     fn resolve(options: Option<Self>) -> Result<crate::DragOptions, JsError> {
         crate::DragOptions::from_ms(options.and_then(|options| options.hold))
             .map_err(JsError::Range)
+    }
+}
+
+/// A finger of [`App::touch`] and its actions, one per tick: W3C
+/// WebDriver's touch pointer input source.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(exact)]
+pub struct TouchPointer {
+    /// The touch's `identifier` while the finger is down; later `touch`
+    /// steps name the finger by it.
+    pub id: u32,
+    /// What it does, the first in the first tick. A finger with fewer
+    /// actions rests in the ticks after its last.
+    pub actions: Vec<TouchAction>,
+}
+
+/// What a finger does in a tick ([`TouchPointer::actions`]).
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(exact)]
+pub struct TouchAction {
+    /// `"down"` on `target`, `"move"` to `position`, `"up"`, `"cancel"`
+    /// (the system cancels the touch) or `"pause"`.
+    #[prop(rename = "type")]
+    pub kind: TouchActionType,
+    /// What a `"down"` lands on (a selector).
+    pub target: Option<String>,
+    /// Where a `"down"` lands in `target` (its middle when omitted), or
+    /// where a `"move"` goes in the view the finger went down on: points
+    /// from the view's top left corner.
+    pub position: Option<Point<Points>>,
+    /// How long a `"pause"` makes its tick last, in milliseconds (a display
+    /// frame at least).
+    pub duration: Option<f64>,
+}
+
+/// A [`TouchAction`]'s `type`: W3C WebDriver's `pointerDown`,
+/// `pointerMove`, `pointerUp`, `pointerCancel` and `pause`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum TouchActionType {
+    /// The finger goes down.
+    #[default]
+    Down,
+    /// The finger moves.
+    Move,
+    /// The finger lifts.
+    Up,
+    /// The system cancels the finger's touch.
+    Cancel,
+    /// The finger does nothing this tick.
+    Pause,
+}
+
+impl TouchPointer {
+    /// The pointer `self` describes; an action with a field its type does
+    /// not take, or without one it needs, is a `TypeError`.
+    fn resolve(self) -> Result<crate::TouchPointer, JsError> {
+        let id = self.id;
+        let actions = self
+            .actions
+            .into_iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let wrong = |what: &str| {
+                    JsError::Type(format!(
+                        "touch pointer {id}, action {}: a `{}` {what}",
+                        i + 1,
+                        a.kind.js_name()
+                    ))
+                };
+                let action = match a.kind {
+                    TouchActionType::Down => crate::TouchAction::Down {
+                        target: a.target.clone().ok_or_else(|| wrong("needs a `target`"))?,
+                        position: a.position,
+                    },
+                    TouchActionType::Move => crate::TouchAction::Move {
+                        position: a.position.ok_or_else(|| wrong("needs a `position`"))?,
+                    },
+                    TouchActionType::Up => crate::TouchAction::Up,
+                    TouchActionType::Cancel => crate::TouchAction::Cancel,
+                    TouchActionType::Pause => crate::TouchAction::Pause {
+                        duration: a
+                            .duration
+                            .map(duration)
+                            .transpose()
+                            .map_err(JsError::Range)?,
+                    },
+                };
+                if a.target.is_some() && a.kind != TouchActionType::Down {
+                    return Err(wrong("takes no `target`"));
+                }
+                if a.position.is_some()
+                    && !matches!(a.kind, TouchActionType::Down | TouchActionType::Move)
+                {
+                    return Err(wrong("takes no `position`"));
+                }
+                if a.duration.is_some() && a.kind != TouchActionType::Pause {
+                    return Err(wrong("takes no `duration`"));
+                }
+                Ok(action)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(crate::TouchPointer::new(id, actions))
     }
 }
 
@@ -1460,8 +1523,8 @@ impl WaitOptions {
     }
 }
 
-impl From<&nsh_core::Dialog> for Dialog {
-    fn from(dialog: &nsh_core::Dialog) -> Self {
+impl From<&nsh_core::AlertDialogRequest> for Dialog {
+    fn from(dialog: &nsh_core::AlertDialogRequest) -> Self {
         Dialog {
             title: dialog.title.clone(),
             message: dialog.message.clone(),
@@ -1660,6 +1723,8 @@ pub(crate) struct Launch {
     /// What the test gives of the environment: a real platform's host pins
     /// it, defaults included, and keeps its own for what it leaves out.
     pub(crate) safe_area: Option<SafeArea>,
+    /// The regions the device reserves (a headless run's only).
+    pub(crate) reserved_regions: Option<Vec<nsh_core::platform::ReservedRegion>>,
     pub(crate) clipboard: Option<String>,
     pub(crate) color_scheme: Option<ColorScheme>,
     pub(crate) locale: Option<String>,
@@ -2160,8 +2225,8 @@ impl App {
     /// `options.position` in it when given: points from its top left
     /// corner, so a press can land on a part another view does not cover
     /// (a sheet's backdrop around its panel). On iOS, a header button of
-    /// `ios.headerRightItems` is pressed too, by `id:<key>` or its label:
-    /// it presses it, or opens its menu.
+    /// `ios.headerLeftItems` / `ios.headerRightItems` is pressed too, by
+    /// `id:<key>` or its label: it presses it, or opens its menu.
     pub async fn press(
         this: Instance<Self>,
         selector: String,
@@ -2249,6 +2314,23 @@ impl App {
     /// Lifts the finger `dragAndHold` left down, where it is.
     pub async fn drop(this: Instance<Self>) -> Result<(), JsError> {
         step(&this, move |app| app.drop_held()).await
+    }
+
+    /// Several fingers at once, as W3C WebDriver's Actions drive touch
+    /// pointers: each pointer is a finger with an action per tick, and a
+    /// tick runs the n-th action of every finger, then a display frame (or
+    /// its longest `pause`) passes. The views listening to touches hear
+    /// them (`onTouch*`, the responder's `onResponder*`, `PanResponder`),
+    /// `pointerType` `"touch"`, with each finger's `id` as its
+    /// `identifier`. Fingers stay down across steps until they lift or are
+    /// cancelled. Native presses, pans and scroll views do not take these
+    /// touches (`press` and `drag` drive those). Headless only for now.
+    pub async fn touch(this: Instance<Self>, pointers: Vec<TouchPointer>) -> Result<(), JsError> {
+        let pointers = pointers
+            .into_iter()
+            .map(TouchPointer::resolve)
+            .collect::<Result<Vec<_>, _>>()?;
+        step(&this, move |app| app.touch(&pointers)).await
     }
 
     /// The mouse's secondary button over the middle of what `selector`
@@ -2759,26 +2841,6 @@ impl App {
     /// quiet. Headless only.
     pub async fn fail_open_urls(this: Instance<Self>, url: String) -> Result<(), JsError> {
         step(&this, move |app| app.fail_open_urls(&url)).await
-    }
-
-    /// The platform shows a share sheet from now on (`Share.available()`
-    /// resolves `true`), and the user answers every one the app shows
-    /// (`Share.show`) as `answer` says: shared, to its `target` if it names
-    /// one, or dismissed. What the app shares is listed by `shares`. Then
-    /// waits until the app is quiet. Headless only: a real platform shows
-    /// its own sheet.
-    pub async fn on_share(this: Instance<Self>, answer: ShareAnswer) -> Result<(), JsError> {
-        let outcome = match answer.action {
-            ShareAnswerAction::Shared => nsh_core::share::ShareOutcome::shared(answer.target),
-            ShareAnswerAction::Dismissed => nsh_core::share::ShareOutcome::dismissed(),
-        };
-        step(&this, move |app| app.on_share(outcome)).await
-    }
-
-    /// What the app shared (`Share.show`), in order: recorded, never
-    /// shared, and answered as `onShare` says. Headless only.
-    pub fn shares(&self) -> Result<Vec<SharedContent>, JsError> {
-        self.with(|app| Ok(app.shares()?.iter().map(SharedContent::from).collect()))
     }
 
     /// Moves the app to `state`, as the system does when the user leaves it

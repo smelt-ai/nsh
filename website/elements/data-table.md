@@ -1,6 +1,6 @@
 ---
 title: DataTable
-description: "The DataTable component: a table of rows and columns that scrolls both ways over any number of either, with fixed, resizable, movable and sortable columns, row, column and cell selection, rows the app serves a page at a time, group labels, keyboard navigation and cells the app draws."
+description: "The DataTable component: a table of rows and columns that scrolls both ways over any number of either, with columns that hide, fix, resize, move and sort, row, column and cell selection, rows the app serves a page at a time, group labels, keyboard navigation and cells the app draws."
 group: base
 demo: el-data-table
 ---
@@ -87,6 +87,7 @@ booleans and strings show as text. Rust gives the rows a field at a time, each o
 | `fixed` | Where it stays while the other columns scroll under it: `true` or `"left"` at the left, leading the others; `"right"` at the right, after them (right after the scrolling columns while they fit, at the table's right edge once they overflow it). Fixed columns keep their order. |
 | `resizable`, `movable` | Whether a drag of its edge resizes it and a drag of its title moves it. Default the table's `resizableColumns` and `movableColumns`. |
 | `selectable` | Whether it takes part in selection. A column of buttons or checkboxes sets `false`. Default `true`. |
+| `hidden` | Leaves the column out: no title, cells or width, and no part in selection. Its width and place stay, so showing it again restores them (`columnWidths()` still reports its width); group spans count the columns shown. Default `false`. |
 | `cellClass` | Classes of the column's cells, after the `cell` part's: paddings or alignment of one column. |
 | `headerClass` | Classes of the column's title, after the `headerCell` part's. |
 | `positiveClass` | Classes of the column's cells that hold a rise: a number above zero, or a text starting with `+`. |
@@ -99,7 +100,8 @@ height). `rowHeader` adds a column of row numbers at the left, which selects row
 ### Group labels
 
 `groups` puts labels above the columns, the lowest level first. Each level is a list of `{ label, span }` whose spans
-add up to the number of columns, or of the level below.
+add up to the number of columns, or of the level below. A hidden column takes no span: the spans count the columns
+shown.
 
 ```tsx
 <DataTable
@@ -200,8 +202,23 @@ cell under the pointer (its `row` and `column`), a row's number (`row` only) or 
 press, the cell a menu was asked for has the `cellActive` part, or its row the `rowActive` part where cells do not
 select.
 
-Screen readers get a grid (named by `accessibilityLabel`) of column headers and cells, the selected ones said to be
-selected.
+Screen readers get a grid (named by `accessibilityLabel`) whose header and body rows hold their group labels,
+column headers and cells, the selected ones said to be selected.
+
+### Dragging a range of cells
+
+Enable both `cellSelectable` and `cellRangeSelectable` to drag a rectangle with the mouse. Hold Shift to extend
+from the previous anchor. The table scrolls when the pointer reaches an edge during a drag.
+`selectOnModifierPress={false}` still leaves modified presses to the app.
+
+`onSelectionChange` and the ref's `selection()` report `{ row, column, range: { start, end, active? } }`.
+The range includes both endpoints, each a zero-based data row and column definition index. The columns between
+them follow their order on screen. `active` defaults to `start`, and the outer `row` and `column` name that
+active cell. Set a range through `selection` or `select()`. Arrow keys move from the active cell, and the copy
+shortcut copies that cell.
+
+Style the range with `selectionFill` and `selectionOutline`. The table uses `rowHeaderHighlighted` and
+`headerCellSelected` on the row and column headers within the range.
 
 ## Keyboard
 
@@ -383,7 +400,7 @@ parts provide the table's structure and alignment; their classes supply the appe
 | `headerContent` | The label and sort button's layout row; set their gap here |
 | `headerCellDragging` | The dragged title, after `headerCell` |
 | `headerCellSorted` | The title of the column the table is sorted by, after `headerCell` |
-| `headerCellSelected` | The title of the selected column, after `headerCell` |
+| `headerCellSelected` | The title of the selected column or one within the selected range, after `headerCell` |
 | `sortIndicator` | The sort button of a sortable column |
 | `sortAscending`, `sortDescending` | Its two chevrons; `selected:` applies to the sorted direction |
 | `resizeHandle` | The line at a column's trailing edge that a drag resizes |
@@ -399,6 +416,9 @@ parts provide the table's structure and alignment; their classes supply the appe
 | `cellColumnSelected` | The cells of the selected column, after `cell` |
 | `rowHeader` | The row header cells, the row numbers |
 | `rowHeaderCorner` | The corner above the row headers |
+| `rowHeaderHighlighted` | A row number within the selected range, after `rowHeader` |
+| `selectionFill` | The fill of the selected range, excluding the active cell |
+| `selectionOutline` | The outline of the selected range |
 | `fixedEdge` | The line between the fixed columns and the columns that scroll under them: at the trailing edge of those at the left, the leading edge of those at the right |
 | `empty` | The box of the `empty` slot |
 
@@ -419,6 +439,7 @@ parts provide the table's structure and alignment; their classes supply the appe
 | `rowSelectable` | `.row_selectable(..)` | `boolean` | `true` | Presses and keys select rows. |
 | `columnSelectable` | `.column_selectable(..)` | `boolean` | `true` | A title's press selects its column, and the horizontal keys move between columns. |
 | `cellSelectable` | `.cell_selectable(..)` | `boolean` | `false` | Presses and keys select cells. |
+| `cellRangeSelectable` | `.cell_range_selectable(..)` | `boolean` | `false` | With `cellSelectable`, enables mouse range drags and Shift extension. |
 | `selectOnModifierPress` | `.select_on_modifier_press(..)` | `boolean` | `true` | A press with Shift or the command key held selects the row, cell or title. |
 | `selection` | `.selection(..)` | `DataTableSelection` | | What is selected, when the app sets it. |
 | `loopSelection` | `.loop_selection(..)` | `boolean` | `true` | The arrow keys go around the ends. |
@@ -447,7 +468,7 @@ parts provide the table's structure and alignment; their classes supply the appe
 
 | Event | Rust | Description |
 |---|---|---|
-| `onSelectionChange` | `.on_selection_change(\|selection: &Option<DataTableSelection>\| ..)` | The user changed the selection: `{ selection }`, a `{ row?, column? }` or `null`. |
+| `onSelectionChange` | `.on_selection_change(\|selection: &Option<DataTableSelection>\| ..)` | The user changed the selection: `{ selection }`, a `{ row?, column?, range? }` or `null`. |
 | `onRowPress` | `.on_row_press(\|event: &DataTablePress\| ..)` | A row or cell was pressed: `{ row, column?, clicks, shift, control, alt, platform }`. |
 | `onColumnPress` | `.on_column_press(\|event: &DataTableColumnPress\| ..)` | A title was pressed: `{ column, clicks, shift, control, alt, platform }`. |
 | `onDoublePress` | `.on_double_press(\|target: &DataTableTarget\| ..)` | A row, cell or title was pressed twice: `{ target }`, a `{ row?, column? }`. |

@@ -62,6 +62,37 @@ fn a_mention_shows_its_text_and_is_one_position() {
 }
 
 #[test]
+fn an_arrow_stops_on_a_selectable_inline_node_and_selects_it() {
+    let mut app = start(json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [
+            {"type": "text", "text": "a"},
+            {"type": "tag"},
+            {"type": "text", "text": "b"},
+        ]},
+    ]}));
+    see(&mut app, "Tag Some(2) false");
+    focus_start(&mut app);
+    // `a` is 1..2, the tag 2..3: the arrow that reaches it selects it, and
+    // its view hears so.
+    keys(&mut app, &["right", "right"]);
+    see(&mut app, "Sel 2-3");
+    see(&mut app, "Tag Some(2) true");
+    // The next one goes on past it; back again selects it from that side.
+    keys(&mut app, &["right"]);
+    see(&mut app, "Sel 3-3");
+    see(&mut app, "Tag Some(2) false");
+    keys(&mut app, &["left"]);
+    see(&mut app, "Sel 2-3");
+    see(&mut app, "Tag Some(2) true");
+    keys(&mut app, &["left"]);
+    see(&mut app, "Sel 2-2");
+    // Shift extends over it as over a character.
+    keys(&mut app, &["shift+right"]);
+    see(&mut app, "Sel 2-3");
+    see(&mut app, "Tag Some(2) false");
+}
+
+#[test]
 fn typing_at_a_gap_cursor_opens_a_paragraph() {
     let mut app = start(two_atoms());
     focus_start(&mut app);
@@ -120,6 +151,8 @@ fn feature_schema() -> Schema {
 struct FeaturesProps {
     session: Option<EditorSession>,
     editable: bool,
+    /// Classes for the `taskCheckmark` part.
+    checkmark: Option<String>,
 }
 
 /// An editor with placeholders, showing the document's JSON and its count
@@ -173,6 +206,7 @@ fn Features(props: FeaturesProps) -> impl IntoElement {
                         let mut classes = nsh_base::rich_editor::view::RichEditorClasses::default();
                         classes.content = Some("pl-8".into());
                         classes.task_checkbox = Some("w-4 h-4".into());
+                        classes.task_checkmark = props.checkmark.clone().map(Into::into);
                         // A code block with a background and padding of its
                         // own.
                         classes.nodes = Some(std::collections::BTreeMap::from([(
@@ -196,6 +230,10 @@ fn Features(props: FeaturesProps) -> impl IntoElement {
 }
 
 fn start_features(doc: Value, editable: bool) -> Headless {
+    start_features_with(doc, editable, None)
+}
+
+fn start_features_with(doc: Value, editable: bool, checkmark: Option<String>) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(800.0), px(900.0)),
         // Made in the engine, so its keymaps follow the test environment's OS,
@@ -211,6 +249,7 @@ fn start_features(doc: Value, editable: bool) -> Headless {
             FeaturesProps {
                 session: Some(session),
                 editable,
+                checkmark: checkmark.clone(),
             }
         }))
     };
@@ -283,14 +322,31 @@ fn placeholders_hide_while_read_only() {
 
 #[test]
 fn a_task_checkbox_toggles_checked() {
-    let mut app = start_features(
-        json!({"type": "doc", "content": [{"type": "todo", "content": [
-            {"type": "paragraph", "content": [{"type": "text", "text": "buy"}]}
-        ]}]}),
-        true,
+    let doc = json!({"type": "doc", "content": [{"type": "todo", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "buy"}]}
+    ]}]});
+    let mut app = start_features(doc.clone(), true);
+    app.press("role:checkbox").unwrap();
+    see_json(&mut app, "\"checked\":true");
+    // Without a `taskCheckmark` part the box stays the app's alone.
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    assert!(!app.shows("\u{2713}"));
+
+    // With one, a done item's box holds the mark, and an open one's none.
+    let mut app = start_features_with(doc, true, Some("text-primary".into()));
+    assert!(
+        !app.shows("\u{2713}"),
+        "no mark while the item is open"
     );
     app.press("role:checkbox").unwrap();
     see_json(&mut app, "\"checked\":true");
+    app.wait_for("text:\u{2713}").unwrap();
+    app.press("role:checkbox").unwrap();
+    see_json(&mut app, "\"checked\":false");
+    app.wait_until("the mark goes", std::time::Duration::from_secs(5), |s| {
+        s.layout("text:\u{2713}").unwrap().is_none()
+    })
+    .unwrap();
 }
 
 fn see_json(app: &mut Headless, fragment: &str) {
@@ -620,6 +676,25 @@ fn the_caret_steps_over_an_inline_image_moved_by_an_edit_above() {
     app.press("text:Type").unwrap();
     app.press("text:Measure").unwrap();
     see(&mut app, "Image 8 gap 80 Some(1) rect Some((0.0, 80.0))");
+}
+
+/// A built-in inline image, which draws no selected state, is stepped
+/// over as one position: an arrow stops only on an atom a node view
+/// draws, whose `selected` shows it is selected.
+#[test]
+fn an_arrow_steps_over_a_built_in_inline_image() {
+    // `a` is 1..2, the image 2..3, `b` 3..4.
+    let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+        {"type": "text", "text": "a"},
+        image_80(),
+        {"type": "text", "text": "b"},
+    ]}]});
+    let mut app = start(doc);
+    focus_start(&mut app);
+    keys(&mut app, &["right", "right"]);
+    see(&mut app, "Sel 3-3");
+    keys(&mut app, &["left"]);
+    see(&mut app, "Sel 2-2");
 }
 
 /// An 80-point widget decoration at the start of the line, before `abcd`

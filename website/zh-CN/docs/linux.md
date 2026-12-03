@@ -21,7 +21,8 @@ NSH 应用也能在 Linux 上运行。Linux 后端用 GTK 4 控件渲染应用�
 - Web 视图及下载决策需要 **WebKitGTK 6.0**（2.42 及以上）：构建运行时需要 Debian 与 Ubuntu 上的 `libwebkitgtk-6.0-dev`、Arch 上的
   `webkitgtk-6.0`、Fedora 上的 `webkitgtk6.0-devel`。开发宿主和发布运行器默认使用它，因此打包后的应用运行的机器上需要装有
   WebKitGTK 6.0（Debian 与 Ubuntu 上为 `libwebkitgtk-6.0-4`；GNOME 桌面自带）。在没有它的开发包的机器上，`cargo xtask dist`
-  构建的运行时中 Web 视图为占位视图，其应用只需要 GTK。
+  构建的运行时中 Web 视图为占位视图，其应用只需要 GTK。自带 Rust crate 的应用只在会创建 `WebView` 时才带 WebKitGTK
+  构建开发宿主和运行器，所以不用 Web 视图的应用 `nsh run` 时不编译它。
 - **GStreamer** 1.14 及以上：GTK 通过它播放视频，NSH 用它播放声音。构建时不需要它：应用第一次播放声音时 NSH
   才加载 GStreamer。应用运行的机器上需要 GStreamer 及其 base 插件（桌面系统自带），以及应用要播放的视频和音频格式对应的插件。
   没有 GStreamer 时应用照常启动，加载声音会失败，错误信息会写明缺少哪个库。应用没有导入 `Sound` 时，`nsh package` 构建的
@@ -78,6 +79,10 @@ nsh package App.tsx --target linux [--run]   # TSX 应用
 可执行文件会在自身旁边找到 `nsh/`（指向它的符号链接也可以，例如放在 `~/.local/bin` 中）。运行应用的机器上必须装有 GTK 4、
 Pango 和 WebKitGTK 6.0。要让应用出现在桌面的启动器中，把可执行文件（或其链接）放到 `PATH` 中，把 `.desktop` 文件放到
 `~/.local/share/applications`，把图标放到图标主题目录中。`--run` 会在打包后启动应用。
+
+TSX 应用的可执行文件只包含应用导入的 `nsh/base` 部件。在 x86_64 上，`nsh package` 用 nsh 发布版运行器预先编好的目标文件
+（`runtime/linux/nsh-linux-app.link/`）重新链接，去掉其余部件。这一步不需要 Rust、C 编译器或 `-dev` 包：链接器是
+`linux-linker` [组件](./installation.md#组件)，第一次打包时下载（没有它时使用系统的 `ld.lld`）。链接失败时，应用使用预编译的运行器，包含所有部件。
 
 ## 嵌入 GTK 应用
 
@@ -176,6 +181,14 @@ TSX 应用用 [`<Window>` 和 `Window.open`](../modules/nsh-desktop.md#windows) 
 原生组件通过 `AppView::register_component` 注册，见[原生组件](./native-components.md#在-linux-上注册rust)。
 `set_ui_sets(sets)` 设置每个引擎提供的 UI 集合：NSH 的（`nsh_base::registry()`）和你的 crate 的（`my_app::registry()`，
 由 `#[native_module]` 生成），这样视图加载的 TSX 也能导入你的 Rust 组件和模块。
+
+## 在 Rust 中显示系统界面
+
+需要显示系统界面（popover、对话框、文件选择器）的 Rust 代码，从发起调用的那个 surface 显示它。在主线程任务（`run_on_main_thread`）里，
+`nsh_platform_linux::presenting_window()` 是对话框应当相对其成为临时窗口（transient）的窗口：surface 中用户所在的可见窗口；surface
+不在任何可见窗口里时为 `None`。`native_view(node)` 是这个 surface 中某个元素的 GTK 控件（元素 `ref` 的节点，即模块函数的 `NodeRef`
+参数；`ROOT_ID` 是 surface 的根控件），无论它在 surface 的哪个窗口里：属于这个元素的 popover 以它为父控件（popover 关闭后取消挂载，
+与 NSH 自己的菜单一样）。两者都要在任务运行时取得。它们只用于锚定和显示系统界面：模块绝不修改、重新挂载、改变样式或移除 NSH 拥有的控件。
 
 ## Linux 上的差异
 

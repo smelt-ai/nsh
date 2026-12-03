@@ -10,7 +10,7 @@ use std::{
 
 use nsh_core::{
     EventKind, EventPayload, NodeId, Op, PayloadValue, TouchPhase, js::Limits,
-    platform::Environment, time::Instant,
+    platform::Environment, selection::ListItemKey, time::Instant,
 };
 use rquickjs::{
     AsyncRuntime, CatchResultExt, Ctx, Function, Module, Persistent, Promise, Value, function::Opt,
@@ -62,12 +62,19 @@ pub(crate) struct Shared {
     /// The core's address (`UrlScheme.url()`).
     pub(crate) system_app_url: RefCell<nsh_core::url_scheme::AppUrlCell>,
     pub(crate) system_data_dir: RefCell<Option<std::path::PathBuf>>,
+    /// Where the app's bundled (`asset:/…`) files are on disk: a packaged
+    /// desktop app's own. `process.run` of an `asset:/…` program resolves
+    /// it through this.
+    pub(crate) system_asset_base: RefCell<Option<nsh_core::image::AssetBase>>,
     pub(crate) system_paths: RefCell<nsh_core::access::TrustedPaths>,
     /// The VM's counts of limited resources for Rust modules (`net`'s
     /// sockets), handed to their calls' `System`.
     pub(crate) system_quotas: nsh_core::element::Quotas,
     /// The VM's scheduler, for native transports that start its I/O runtime.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(
+        not(all(not(target_arch = "wasm32"), feature = "websocket")),
+        allow(dead_code)
+    )]
     pub(crate) scheduler: std::rc::Weak<Scheduler>,
     /// The VM's state of the runtime's Rust modules (`process`'s
     /// children), closed when the VM goes.
@@ -720,6 +727,13 @@ impl Host {
                         | EventKind::PressUp,
                         EventPayload::None,
                     ) => payload_object(&cx, &EventPayload::Press(nsh_core::PressEvent::default())),
+                    // A selectable view's `onSelectionChange`: the ends of
+                    // the selection in the list items, each `{ key, offset }`.
+                    (EventKind::SelectionChange, EventPayload::Map(fields))
+                        if fields.iter().any(|(k, _)| *k == "text") =>
+                    {
+                        text_selection(&cx, fields)
+                    }
                     // A video's `onLoad`: `{ duration, size }` of the
                     // platforms' `duration`, `width` and `height`.
                     (EventKind::Load, EventPayload::Map(fields))
@@ -783,6 +797,27 @@ impl Host {
         });
     }
 
+    /// What row `index` of virtual list `list` is called: the key of a
+    /// `List`'s item (`keyExtractor`, else the item's `key` or `id`, else
+    /// its index), where a selection across the list starts and ends
+    /// (`onSelectionChange`'s `anchor` and `focus`).
+    /// [`ListItemKey::NotMine`] for a list that is not the runtime's;
+    /// [`ListItemKey::Failed`] when the list has no key for the row: a
+    /// `keyExtractor` that throws (reported as an uncaught exception) or
+    /// gives neither a string nor a number, a row past the items, or a VM
+    /// that stopped.
+    pub fn list_item_key(&self, list: NodeId, index: u32) -> ListItemKey {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                crate::list::row_key(cx.as_raw().as_ptr(), list, index).unwrap_or_else(|()| {
+                    self.report::<()>(&cx, Err(rquickjs::Error::Exception));
+                    ListItemKey::Failed
+                })
+            })
+        })
+        .unwrap_or(ListItemKey::Failed)
+    }
+
     /// Resolves the promises of finished (or interrupted) native animations.
     pub fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
         self.guarded(Phase::Call, || {
@@ -831,6 +866,13 @@ impl Host {
     ) {
         *self.shared.system_access.borrow_mut() = access;
         *self.shared.system_data_dir.borrow_mut() = data_dir;
+    }
+
+    /// Sets where the app's bundled (`asset:/…`) files are on disk: a
+    /// packaged desktop app's own, beside the running runner (`process.run`
+    /// of an `asset:/…` program resolves it through this).
+    pub fn set_system_asset_base(&self, base: Option<nsh_core::image::AssetBase>) {
+        *self.shared.system_asset_base.borrow_mut() = base;
     }
 
     /// Sets trusted application and home directory anchors for manifest grants.
@@ -1243,6 +1285,27 @@ impl Host {
         });
     }
 
+    /// Sets what `appInfo()` reports for a bundle that came from a verified
+    /// package: the app as its signed header names it. Its known fields
+    /// (`id`, `name`, `version`, `build`) win over what the build wrote into
+    /// the bundle, which a bundle signed again under a new build number
+    /// still carries; `development` stays the build's. Call before
+    /// evaluating the bundle, and only for a verified package.
+    pub fn set_package_app_info(&self, info: nsh_core::platform::AppInfo) {
+        self.cx.with(|cx| {
+            crate::env::set_package_app_info(cx.as_raw().as_ptr(), info);
+        });
+    }
+
+    /// The release of NSH the evaluated bundle was built for (`target`
+    /// of `nsh:rt`); [`Release::FIRST_COMPATIBLE`] for one that names none.
+    /// A behavior change applies to bundles built for its release or later.
+    ///
+    /// [`Release::FIRST_COMPATIBLE`]: crate::Release::FIRST_COMPATIBLE
+    pub fn target(&self) -> crate::Release {
+        self.cx.with(|cx| crate::env::target(cx.as_raw().as_ptr()))
+    }
+
     /// True if JS asked for a display frame (`requestAnimationFrame`).
     pub fn wants_frame(&self) -> bool {
         !self.shared.frames.borrow().is_empty()
@@ -1407,6 +1470,32 @@ fn grant_user_files(raw: *mut qjs::JSContext, event: EventKind, payload: &EventP
         _ => return,
     };
     nsh_core::runtime::grant_user_files(&crate::dom::shared(raw).system_locals, uris);
+}
+
+/// A selectable view's `onSelectionChange` event: the payload's fields,
+/// the ends' keys and offsets ([`nsh_core::selection::ITEM_FIELDS`]) as
+/// `anchor` and `focus` objects (`{ key, offset }`).
+fn text_selection<'js>(
+    cx: &Ctx<'js>,
+    fields: &[(&'static str, nsh_core::PayloadValue)],
+) -> rquickjs::Result<Value<'js>> {
+    let ends = nsh_core::selection::ITEM_FIELDS;
+    let obj = rquickjs::Object::new(cx.clone())?;
+    for (key, value) in fields {
+        if !ends.iter().any(|(k, o)| key == k || key == o) {
+            obj.set(*key, payload_value(cx, value)?)?;
+        }
+    }
+    let field = |name: &str| fields.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
+    for ((key, offset), name) in ends.into_iter().zip(["anchor", "focus"]) {
+        if let (Some(key), Some(offset)) = (field(key), field(offset)) {
+            let end = rquickjs::Object::new(cx.clone())?;
+            end.set("key", payload_value(cx, key)?)?;
+            end.set("offset", payload_value(cx, offset)?)?;
+            obj.set(name, end)?;
+        }
+    }
+    Ok(obj.into_value())
 }
 
 /// The JS object handed to event handlers.
@@ -1695,6 +1784,22 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
                 o.set("pressure", p.pressure)?;
                 o.set("tiltX", p.tilt_x)?;
                 o.set("tiltY", p.tilt_y)?;
+                o.set("eraser", p.eraser)?;
+                o.set("barrel", p.barrel)?;
+                let coalesced = rquickjs::Array::new(cx.clone())?;
+                for (j, c) in p.coalesced.iter().enumerate() {
+                    let s = rquickjs::Object::new(cx.clone())?;
+                    s.set("pageX", c.page.x.0)?;
+                    s.set("pageY", c.page.y.0)?;
+                    s.set("locationX", c.location.x.0)?;
+                    s.set("locationY", c.location.y.0)?;
+                    s.set("pressure", c.pressure)?;
+                    s.set("tiltX", c.tilt_x)?;
+                    s.set("tiltY", c.tilt_y)?;
+                    s.set("timestamp", c.timestamp)?;
+                    coalesced.set(j, s)?;
+                }
+                o.set("coalesced", coalesced)?;
                 o.set("timestamp", touch.timestamp)?;
                 points.set(i, o)?;
             }
@@ -1966,6 +2071,30 @@ mod tests {
 
     use super::*;
 
+    /// A bundle names the release it is built for; one that names none, or
+    /// one the runtime cannot read, is the first compatible release's.
+    #[test]
+    fn the_bundle_names_the_release_it_is_built_for() {
+        use crate::Release;
+        assert_eq!(Release::parse("0.10.2"), Some(Release(0, 10, 2)));
+        assert_eq!(Release::parse("1.0.0-beta.1"), Some(Release(1, 0, 0)));
+        for text in ["", "1.0", "1.0.0.0", "x.1.2"] {
+            assert_eq!(Release::parse(text), None, "{text}");
+        }
+        assert!(Release(0, 10, 0) > Release::FIRST_COMPATIBLE);
+
+        let host = Host::new().unwrap();
+        assert_eq!(host.target(), Release::FIRST_COMPATIBLE);
+        host.eval_source(r#"import { target } from "nsh:rt"; target("not a release");"#)
+            .unwrap();
+        assert_eq!(host.target(), Release::FIRST_COMPATIBLE);
+        host.eval_source(r#"import { target } from "nsh:rt"; target("0.11.3");"#)
+            .unwrap();
+        assert_eq!(host.target(), Release(0, 11, 3));
+        // Per VM: another host keeps its own.
+        assert_eq!(Host::new().unwrap().target(), Release::FIRST_COMPATIBLE);
+    }
+
     #[test]
     fn strings_outside_a_text_are_reported_once_per_element() {
         let host = Host::new().unwrap();
@@ -2145,7 +2274,7 @@ const report = (v) => text(String(v));
             .collect()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn native_future_wakes_engine_and_resumes_without_idle_polling() {
         let host = Host::new().unwrap();
@@ -2180,7 +2309,7 @@ const report = (v) => text(String(v));
         assert!(!host.has_system_tasks());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn dropping_host_cancels_pending_native_future_and_wake_callback() {
         struct Dropped(Arc<AtomicBool>);
@@ -2218,7 +2347,7 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn stopping_host_cancels_native_work_without_dropping_snapshot() {
         struct Dropped(Arc<AtomicBool>);
@@ -2275,7 +2404,7 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn top_level_await_resumes_and_reports_rejection_on_native_wake() {
         let mut host = Host::new().unwrap();
@@ -2311,7 +2440,7 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn oom_retires_pending_native_future_without_dropping_host() {
         struct Dropped(Arc<AtomicBool>);
@@ -2845,6 +2974,292 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// `Intl.ListFormat` joins a list by its count with the language's
+    /// conjunction, disjunction or unit pattern, and reports the type and
+    /// style it resolved.
+    #[test]
+    fn formats_lists() {
+        let host = Host::new().unwrap();
+        let mut languages = serde_json::Map::new();
+        for lang in ["de", "ja", "tr"] {
+            let data = nsh_i18n::language_data(lang).unwrap();
+            languages.insert(lang.into(), serde_json::from_str(data).unwrap());
+        }
+        host.cx
+            .with(|cx| crate::web::add_languages(cx.as_raw().as_ptr(), languages));
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const en = (options) => new Intl.ListFormat("en", options);
+            report(JSON.stringify(en().format([])));
+            report(en().format(["apples"]));
+            report(en().format(["apples", "oranges"]));
+            report(en().format(["apples", "oranges", "pears"]));
+            report([
+              en({{ type: "conjunction", style: "long" }}),
+              en({{ type: "conjunction", style: "short" }}),
+              en({{ type: "conjunction", style: "narrow" }}),
+              en({{ type: "disjunction", style: "long" }}),
+              en({{ type: "disjunction", style: "short" }}),
+              en({{ type: "disjunction", style: "narrow" }}),
+              en({{ type: "unit", style: "long" }}),
+              en({{ type: "unit", style: "short" }}),
+              en({{ type: "unit", style: "narrow" }}),
+            ].map((f, i) => f.format(i < 6 ? ["apples", "oranges", "pears"] : ["10", "m", "s"])).join(" | "));
+            report(new Intl.ListFormat("tr").format(["Ali", "Ayşe", "Mehmet"]));
+            report(new Intl.ListFormat("de").format(["Ali", "Ayşe", "Mehmet"]));
+            report(new Intl.ListFormat("ja").format(["Ali", "Ayşe", "Mehmet"]));
+            report(JSON.stringify(new Intl.ListFormat("en", {{ type: "disjunction" }}).formatToParts(["tea", "coffee"])));
+            report(JSON.stringify(new Intl.ListFormat("en", {{ type: "unit", style: "narrow" }}).formatToParts(["10", "m", "s"])));
+            try {{ en().format(["a", 1]); }} catch (e) {{ report(e.name); }}
+            try {{ en({{ type: "and" }}); }} catch (e) {{ report(e.name); }}
+            try {{ en({{ style: "wide" }}); }} catch (e) {{ report(e.name); }}
+            report(JSON.stringify(new Intl.ListFormat("tr", {{ type: "disjunction", style: "short" }}).resolvedOptions()));
+            report(new Intl.ListFormat("xx").resolvedOptions().locale);
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                r#""""#,
+                "apples",
+                "apples and oranges",
+                "apples, oranges, and pears",
+                "apples, oranges, and pears | apples, oranges, & pears | apples, oranges, pears | apples, oranges, or pears | apples, oranges, or pears | apples, oranges, or pears | 10, m, s | 10, m, s | 10 m s",
+                "Ali, Ayşe ve Mehmet",
+                "Ali, Ayşe und Mehmet",
+                "Ali、Ayşe、Mehmet",
+                r#"[{"type":"element","value":"tea"},{"type":"literal","value":" or "},{"type":"element","value":"coffee"}]"#,
+                r#"[{"type":"element","value":"10"},{"type":"literal","value":" "},{"type":"element","value":"m"},{"type":"literal","value":" "},{"type":"element","value":"s"}]"#,
+                "TypeError",
+                "RangeError",
+                "RangeError",
+                r#"{"locale":"tr","type":"disjunction","style":"short"}"#,
+                "en-US",
+            ]
+        );
+    }
+
+    /// A host with the language data of `languages`, registered as the
+    /// bundle's `i18n` registers it (`nsh-i18n`).
+    fn host_with_languages(languages: &[&str]) -> Host {
+        let host = Host::new().unwrap();
+        let mut data = serde_json::Map::new();
+        for lang in languages {
+            let value = nsh_i18n::language_data(lang).unwrap();
+            data.insert((*lang).into(), serde_json::from_str(value).unwrap());
+        }
+        host.cx
+            .with(|cx| crate::web::add_languages(cx.as_raw().as_ptr(), data));
+        host
+    }
+
+    /// `Intl.RelativeTimeFormat` writes past and future counts for every
+    /// unit, with the unit's plural.
+    #[test]
+    fn relative_times_format_past_and_future_for_every_unit() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const f = new Intl.RelativeTimeFormat("en");
+            const cases = [
+              ["second", -3, 2], ["minute", -3, 2], ["hour", -3, 2],
+              ["day", -3, 2], ["week", -3, 2], ["month", -3, 2],
+              ["quarter", -3, 2], ["year", -3, 2],
+            ];
+            for (const [unit, past, future] of cases) {{
+              report(f.format(past, unit) + " / " + f.format(future, unit));
+            }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "3 seconds ago / in 2 seconds",
+                "3 minutes ago / in 2 minutes",
+                "3 hours ago / in 2 hours",
+                "3 days ago / in 2 days",
+                "3 weeks ago / in 2 weeks",
+                "3 months ago / in 2 months",
+                "3 quarters ago / in 2 quarters",
+                "3 years ago / in 2 years",
+            ]
+        );
+    }
+
+    /// `numeric: "auto"` writes the named times a language has, and the
+    /// count where it has none.
+    #[test]
+    fn relative_times_auto_uses_the_named_times() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const f = new Intl.RelativeTimeFormat("en", {{ numeric: "auto" }});
+            report(f.format(-1, "day"));
+            report(f.format(1, "day"));
+            report(f.format(0, "day"));
+            report(f.format(-0, "day"));
+            report(f.format(0, "second"));
+            report(f.format(0, "minute"));
+            report(f.format(-1, "minute"));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "yesterday",
+                "tomorrow",
+                "today",
+                "today",
+                "now",
+                "this minute",
+                "1 minute ago",
+            ]
+        );
+    }
+
+    /// Each `style` writes its own pattern.
+    #[test]
+    fn relative_times_write_every_style() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            for (const style of ["long", "short", "narrow"]) {{
+              const f = new Intl.RelativeTimeFormat("en", {{ style }});
+              report(style + ": " + f.format(-3, "second") + " / " + f.format(2, "day"));
+            }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "long: 3 seconds ago / in 2 days",
+                "short: 3 sec. ago / in 2 days",
+                "narrow: 3s ago / in 2d",
+            ]
+        );
+    }
+
+    /// The shipped languages write their own patterns and plural forms.
+    #[test]
+    fn relative_times_use_other_languages() {
+        let host = host_with_languages(&["de", "ja", "pl", "ru", "tr"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const f = (locale, options) => new Intl.RelativeTimeFormat(locale, options);
+            report(f("tr").format(-5, "minute"));
+            report(f("de").format(-3, "day"));
+            report(f("de", {{ numeric: "auto" }}).format(2, "day"));
+            report(f("ru").format(-1, "minute"));
+            report(f("ru").format(-2, "minute"));
+            report(f("ru").format(-5, "minute"));
+            report(f("pl").format(-5, "minute"));
+            report(f("ja").format(-2, "week"));
+            report(f("ja", {{ numeric: "auto" }}).format(0, "day"));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "5 dakika önce",
+                "vor 3 Tagen",
+                "übermorgen",
+                "1 минуту назад",
+                "2 минуты назад",
+                "5 минут назад",
+                "5 minut temu",
+                "2 週間前",
+                "今日",
+            ]
+        );
+    }
+
+    /// `formatToParts` gives the number and literal parts in order, the
+    /// number parts naming their unit; `resolvedOptions` reports the
+    /// style, numeric and numbering system.
+    #[test]
+    fn relative_times_report_their_parts_and_options() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const en = new Intl.RelativeTimeFormat("en");
+            report(JSON.stringify(en.formatToParts(-1000, "day")));
+            report(JSON.stringify(en.formatToParts(-1, "day")));
+            const auto = new Intl.RelativeTimeFormat("en", {{ numeric: "auto" }});
+            report(JSON.stringify(auto.formatToParts(-1, "day")));
+            const options = new Intl.RelativeTimeFormat("en", {{ style: "short", numeric: "auto" }}).resolvedOptions();
+            report([options.locale, options.style, options.numeric, options.numberingSystem].join());
+            report(en.format(-0, "day") + " / " + en.format(0, "day") + " / " + en.format(1.5, "day"));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                r#"[{"type":"integer","value":"1","unit":"day"},{"type":"group","value":",","unit":"day"},{"type":"integer","value":"000","unit":"day"},{"type":"literal","value":" days ago"}]"#,
+                r#"[{"type":"integer","value":"1","unit":"day"},{"type":"literal","value":" day ago"}]"#,
+                r#"[{"type":"literal","value":"yesterday"}]"#,
+                "en,short,auto,latn",
+                "0 days ago / in 0 days / in 1.5 days",
+            ]
+        );
+    }
+
+    /// An invalid value, unit, style or numeric option throws, and
+    /// `format` needs a `RelativeTimeFormat`.
+    #[test]
+    fn relative_times_reject_invalid_arguments() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const en = new Intl.RelativeTimeFormat("en");
+            try {{ en.format(NaN, "day"); }} catch (e) {{ report(e.name); }}
+            try {{ en.format(Infinity, "day"); }} catch (e) {{ report(e.name); }}
+            try {{ en.format(undefined, "day"); }} catch (e) {{ report(e.name); }}
+            try {{ en.format(-1, "fortnight"); }} catch (e) {{ report(e.name); }}
+            try {{ en.format(-1, "DAY"); }} catch (e) {{ report(e.name); }}
+            try {{ en.format(1n, "day"); }} catch (e) {{ report(e.name); }}
+            try {{ new Intl.RelativeTimeFormat("en", {{ style: "wide" }}); }} catch (e) {{ report(e.name); }}
+            try {{ new Intl.RelativeTimeFormat("en", {{ numeric: "sometimes" }}); }} catch (e) {{ report(e.name); }}
+            try {{ Intl.RelativeTimeFormat("en"); }} catch (e) {{ report(e.name); }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "RangeError",
+                "RangeError",
+                "RangeError",
+                "RangeError",
+                "RangeError",
+                "TypeError",
+                "RangeError",
+                "RangeError",
+                "TypeError",
+            ]
+        );
+    }
+
+    /// A locale without data resolves to English, as the other formats do.
+    #[test]
+    fn relative_times_fall_back_to_english() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const f = new Intl.RelativeTimeFormat("xx");
+            report(f.resolvedOptions().locale);
+            report(f.format(2, "day"));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["en-US", "in 2 days"]);
+    }
+
     /// A named zone the app ships (nsh.json `timeZones`, packed into the
     /// bundle's `i18n` by `nsh-i18n`) formats at its offset at each
     /// instant: across daylight saving time in New York, at half an hour
@@ -2887,7 +3302,11 @@ const report = (v) => text(String(v));
             report(new Date(Date.UTC(2026, 6, 4, 16, 0)).toLocaleTimeString("en-US", {{ timeZone: "America/New_York" }}));
             report(new Intl.DateTimeFormat("en-US", {{ timeZone: "America/New_York", timeStyle: "long" }}).format(Date.UTC(2026, 6, 4, 16, 0)));
             report(new Intl.DateTimeFormat("de", {{ timeZone: "America/New_York", timeStyle: "long" }}).format(Date.UTC(2026, 0, 1)));
-            try {{ new Intl.DateTimeFormat("en", {{ timeZone: "Europe/Berlin" }}); }} catch (e) {{ report(e.name); }}
+            // A zone the app doesn't ship is a RangeError, unless it is the
+            // machine's own: local time is always there to name.
+            const local = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+            const unshipped = ["Pacific/Chatham", "America/Sao_Paulo"].find((zone) => zone !== local);
+            try {{ new Intl.DateTimeFormat("en", {{ timeZone: unshipped }}); }} catch (e) {{ report(e.name); }}
             "#
         ))
         .unwrap();
@@ -2907,6 +3326,124 @@ const report = (v) => text(String(v));
                 "12:00:00 PM",
                 "12:00:00 PM EDT",
                 "19:00:00 GMT-5",
+                "RangeError",
+            ]
+        );
+    }
+
+    /// A host with `zones` shipped and `time(zone, name)` formatting an
+    /// hour and minute in `en`.
+    fn host_with_zones(zones: &[&str]) -> Host {
+        let host = Host::new().unwrap();
+        let zones = zones
+            .iter()
+            .map(|zone| (*zone).to_owned())
+            .collect::<Vec<_>>();
+        let bundle =
+            nsh_i18n::bundle_json(&Default::default(), None, &zones, |w| panic!("{w}")).unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ i18n }} from "nsh:rt";
+            i18n({bundle:?});
+            globalThis.time = (timeZone, timeZoneName) => new Intl.DateTimeFormat("en", {{
+              timeZone, timeZoneName, hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+            }});
+            "#
+        ))
+        .unwrap();
+        host
+    }
+
+    /// `timeZoneName: "long"` writes the English long name for a North
+    /// American zone by the instant's daylight saving time.
+    #[test]
+    fn long_zone_names_follow_daylight_saving_time() {
+        let host = host_with_zones(&["America/New_York"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(time("America/New_York", "long").format(Date.UTC(2026, 0, 15, 17, 0)));
+            report(time("America/New_York", "long").format(Date.UTC(2026, 6, 15, 16, 0)));
+            report(time("America/New_York", "long").resolvedOptions().timeZoneName);
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "12:00 Eastern Standard Time",
+                "12:00 Eastern Daylight Time",
+                "long",
+            ]
+        );
+    }
+
+    /// A zone without a bundled long name writes its long offset, and the
+    /// offset forms ignore the abbreviation.
+    #[test]
+    fn long_zone_names_fall_back_to_the_long_offset() {
+        let host = host_with_zones(&["Asia/Kolkata"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(time("Asia/Kolkata", "long").format(Date.UTC(2026, 0, 15, 0, 0)));
+            report(time("Asia/Kolkata", "longOffset").format(Date.UTC(2026, 0, 15, 0, 0)));
+            report(time("Asia/Kolkata", "shortOffset").format(Date.UTC(2026, 0, 15, 0, 0)));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["05:30 GMT+05:30", "05:30 GMT+05:30", "05:30 GMT+5:30",]
+        );
+    }
+
+    /// `timeZoneName: "short"` writes what it did before long names.
+    #[test]
+    fn short_zone_names_are_unchanged() {
+        let host = host_with_zones(&["America/New_York", "Asia/Kolkata"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(time("America/New_York", "short").format(Date.UTC(2026, 0, 15, 17, 0)));
+            report(time("America/New_York", "short").format(Date.UTC(2026, 6, 15, 16, 0)));
+            report(time("Asia/Kolkata", "short").format(Date.UTC(2026, 0, 15, 0, 0)));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["12:00 EST", "12:00 EDT", "05:30 GMT+5:30"]
+        );
+    }
+
+    /// `Intl.supportedValuesOf("timeZone")` lists the shipped zones,
+    /// sorted, as a new array.
+    #[test]
+    fn supported_values_of_lists_the_shipped_zones_sorted() {
+        let host = host_with_zones(&[
+            "America/New_York",
+            "Asia/Kolkata",
+            "Australia/Lord_Howe",
+            "Europe/Istanbul",
+        ]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const list = Intl.supportedValuesOf("timeZone");
+            report(list.join(","));
+            report([list.includes("America/New_York"), list.includes("Europe/Istanbul")].join());
+            report([...list].sort().join(",") === list.join(","));
+            report(list.length);
+            report(Intl.supportedValuesOf("timeZone") !== list);
+            try {{ Intl.supportedValuesOf("calendar"); }} catch (e) {{ report(e.name); }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "America/New_York,Asia/Kolkata,Australia/Lord_Howe,Europe/Istanbul",
+                "true,true",
+                "true",
+                "4",
+                "true",
                 "RangeError",
             ]
         );
@@ -3258,13 +3795,24 @@ const report = (v) => text(String(v));
                 if (({}).constructor !== Object || [].toString() !== "") throw new Error();
             });
             attempt(() => { "use strict"; Object.prototype.toString = null; });
+            // Functions take an own `constructor` (libraries such as axios copy
+            // a prototype's members onto a function), while the shared one
+            // stays blocked.
+            attempt(() => {
+                "use strict";
+                const f = function () {};
+                f.constructor = Object;
+                if (f.constructor !== Object || (function () {}).constructor === Object) throw new Error();
+            });
+            attempt(() => { "use strict"; Function.prototype.constructor = Object; });
+            attempt(() => Object.getPrototypeOf(function () {}).constructor("return 1")());
             report(results.join(","));
             "#))
         .unwrap();
         assert_eq!(
             reported(host),
             [
-                "ReferenceError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,ran,ran,ran,TypeError"
+                "ReferenceError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,ran,ran,ran,TypeError,ran,TypeError,TypeError"
             ]
         );
     }

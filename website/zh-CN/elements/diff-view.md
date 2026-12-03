@@ -48,7 +48,7 @@ fn review() -> impl IntoElement {
 }
 ```
 
-视图填满应用给它的盒子（`flex-1`、一个高度），在其中滚动：纵向滚动所有行，横向滚动到最长的一行，并排视图的两侧一起滚动。设置 `softWrap` 时长行在这一侧的宽度处换行，并排的一行和较高的一侧一样高，两侧始终对齐。
+视图填满应用给它的盒子（`flex-1`、一个高度），在其中滚动：纵向滚动所有行，横向滚动到最长的一行，并排视图的两侧一起滚动。设置 `softWrap` 时长行在这一侧的宽度处换行，并排的一行和较高的一侧一样高，两侧始终对齐。断行位置与 [`Editor`](./editor.md) 相同：代码和拉丁文字在空格处换行；中日韩文字按 Unicode 的断行规则换行，可以在字与字之间换行，`，` 等收尾标点不会出现在行首，`「` 等开头标点不会留在行尾。
 
 <a id="two-texts-or-a-patch"></a>
 
@@ -139,6 +139,16 @@ const files = signal<DiffFile[]>([]);
 
 ```tsx
 <DiffView oldValue={before()} newValue={after()} language="md" layout="unified" inline="word" indicators="classic" class="flex-1" />
+```
+
+<a id="ignoring-whitespace"></a>
+
+## 忽略空白
+
+`ignoreWhitespace` 在比较行时去掉行内的空白，所以只在空格、制表符或缩进上有变化的行不算改动，与 `git diff -w` 和代码评审工具的 “Hide whitespace” 相同。这些行仍按原样显示，只有空白变化的行读起来像未改动的上下文。换行符不算空白：末尾缺少换行符仍然是一处改动。补丁中的每个 hunk 也按同样方式比较；只有空白变化的 hunk 保留它的标题和行，但不计入改动。
+
+```tsx
+<DiffView oldValue={before()} newValue={after()} ignoreWhitespace class="flex-1" />
 ```
 
 <a id="collapsed-lines"></a>
@@ -500,6 +510,7 @@ const drafting = signal<DiffLineRange | null>(null);
 | `patch` | `.patch(..)` | `string` | | 一个或多个文件的统一 diff，在未设置 `oldValue` 和 `newValue` 时显示。 |
 | `patchUrl` | `.patch_url(..)` | `string` | | blob 里的统一 diff，用它的 `blob:` 地址传入：显示方式与 `patch` 相同，从 blob 的字节读取。`patch` 也未设置时使用。 |
 | `language` | `.language(..)` | `string` | 纯文本（补丁：每个文件的语言） | 语言的名称、别名、扩展名或文件名。 |
+| `ignoreWhitespace` | `.ignore_whitespace(..)` | `boolean` | `false` | 只有空白不同的行不算改动。 |
 | `layout` | `.layout(..)` | `"split" \| "unified"` | `"split"` | 并排或一列。 |
 | `inline` | `.inline(..)` | `"wordAlt" \| "word" \| "char" \| "none"` | `"wordAlt"` | 改动行内高亮的内容。 |
 | `indicators` | `.indicators(..)` | `"bars" \| "classic" \| "none"` | `"bars"` | 在行号旁如何标记改动的行。 |

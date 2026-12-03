@@ -44,7 +44,7 @@ pub(crate) enum Channel {
 
 impl Channel {
     /// The channel this build was published on.
-    fn current() -> Channel {
+    pub(crate) fn current() -> Channel {
         if env!("NSH_CHANNEL") == "nightly" {
             Channel::Nightly
         } else {
@@ -377,7 +377,7 @@ pub(crate) fn download(
         });
     }
     file.sync_all()?;
-    let actual = format!("{:x}", hasher.finalize());
+    let actual = crate::hex(&hasher.finalize());
     if actual != expected {
         bail!("the download of {url} does not match its SHA-256");
     }

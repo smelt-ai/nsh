@@ -879,6 +879,9 @@ pub(crate) fn load_plugin<M: TextEngine + 'static>(
             updater: None,
             app_url: env.app_url.clone(),
             data_dir: env.data_dir.clone(),
+            // A plugin's bundle is no directory on disk: no `asset:/`
+            // program of its runs.
+            asset_base: None,
             paths: crate::bundle_system_paths(&plugin.bundle),
             wake: Arc::new(move || {
                 let _ = system_tx.send(Message::Wake);
@@ -1651,6 +1654,7 @@ mountSlot("fill", () => (
                 updater: None,
                 app_url: Default::default(),
                 data_dir: None,
+                asset_base: None,
                 paths: crate::bundle_system_paths(&bundle),
                 wake: Arc::new(|| {}),
                 host: std::rc::Rc::new(host.bridge_tenant(tenant, tx.clone())),

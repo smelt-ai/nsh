@@ -3247,6 +3247,13 @@ pub trait Styled: Sized {
         transition(self, TransitionProps::CLIP_PATH)
     }
 
+    /// Changes of the mask animate (CSS's `transition-property:
+    /// mask-image`): gradients of the same shape and stop count move stop
+    /// by stop; any other change applies at once.
+    fn transition_mask(self) -> Self {
+        transition(self, TransitionProps::MASK)
+    }
+
     /// Changes jump.
     fn transition_none(mut self) -> Self {
         self.style().push(Declaration::TransitionNone);
@@ -3742,9 +3749,9 @@ pub trait Styled: Sized {
     }
 
     /// The color a system control shows its state in (`accentColor`, CSS's
-    /// `accent-color`, Tailwind's `accent-*`): the track of
-    /// a system switch when on. Set on the control itself; it is
-    /// not inherited.
+    /// `accent-color`, Tailwind's `accent-*`), which a native component gets
+    /// as its `accentColor` prop, such as the track of a system switch when
+    /// on. Set on the control itself; it is not inherited.
     fn accent_color(mut self, color: impl IntoReactive<AdaptiveColor>) -> Self {
         self.style().bind_value(color, |s, color: AdaptiveColor| {
             s.color(&[StyleKey::AccentColor], color);
@@ -4270,6 +4277,20 @@ pub trait Styled: Sized {
             StyleKey::TextAlign,
             PropertyValue::TextAlign(Some(crate::TextAlign::Right), true),
         );
+        self
+    }
+
+    /// The first line of every paragraph indented by `indent` from the
+    /// leading edge (CSS's `text-indent`); a negative value is 0, the first
+    /// line not hanging into the margin.
+    fn text_indent(mut self, indent: impl IntoReactive<AbsoluteLength>) -> Self {
+        self.style()
+            .bind_value(indent, |s, indent: AbsoluteLength| {
+                s.value(
+                    StyleKey::TextIndent,
+                    PropertyValue::TextIndent(Some(crate::geometry::px(points(indent))), None),
+                );
+            });
         self
     }
 
@@ -5280,5 +5301,42 @@ mod tests {
         let mut nested = s();
         nested.extend_as(Variant::ACTIVE, s().dark(|s| s.opacity(0.5)));
         same(nested, "dark:active:opacity-50");
+    }
+
+    /// Styles that differ only in a value, as the widths of a list's rows
+    /// do, hash apart: the core caches their lowered rules by them, and
+    /// styles hashing alike leave its table one long probe.
+    #[test]
+    fn styles_that_differ_in_a_value_hash_apart() {
+        use std::hash::BuildHasher;
+        let hash = |s: &StyleRefinement| rustc_hash::FxBuildHasher.hash_one(s);
+        let styles: [fn(f32) -> StyleRefinement; 9] = [
+            |v| s().w(px(v)),
+            |v| s().h(relative(v / 100.0)),
+            |v| s().p(px(v)),
+            |v| s().ml(px(v)),
+            |v| s().top(px(v)),
+            |v| s().basis(px(v)),
+            |v| s().gap(px(v)),
+            |v| s().text_size(px(v)),
+            |v| s().line_height(LineHeight::Multiple(v / 10.0)),
+        ];
+        for style in styles {
+            let hashes = (1..=64)
+                .map(|v| hash(&style(v as f32)))
+                .collect::<rustc_hash::FxHashSet<_>>();
+            assert_eq!(hashes.len(), 64, "{:?}", style(1.0));
+            assert_eq!(hash(&style(8.0)), hash(&style(8.0)));
+        }
+        // Keywords as well.
+        let pairs = [
+            (s().flex_row(), s().flex_col()),
+            (s().items_start(), s().items_center()),
+            (s().relative(), s().absolute()),
+            (s().cursor(Cursor::Pointer), s().cursor(Cursor::Text)),
+        ];
+        for (a, b) in pairs {
+            assert_ne!(hash(&a), hash(&b), "{a:?}");
+        }
     }
 }

@@ -290,7 +290,8 @@ final class ScrollBox extends FrameLayout implements Node {
             View v = mounter.view(stickyCells[i]);
             if (v == null) continue;
             float extra = mounter.stickyOffset(stickyCells[i]);
-            float t = Math.max(0, Math.min(offset + extra - stickyStart[i], stickyEnd[i] - stickyStart[i]));
+            float travel = stickyEnd[i] - stickyStart[i];
+            float t = Math.max(Math.min(travel, 0), Math.min(Math.max(travel, 0), offset + extra - stickyStart[i]));
             if (horizontal) v.setTranslationX(t); else v.setTranslationY(t);
         }
     }
@@ -531,17 +532,17 @@ final class ScrollBox extends FrameLayout implements Node {
         public void fling(int velocity) {
             if (ScrollBox.this.fling(velocity) || getChildCount() == 0) return;
             int height = getHeight() - getPaddingBottom() - getPaddingTop();
-            glide.start(getScrollY(), velocity, getChildAt(0).getHeight() - height, height / 2);
+            glide.start(getScrollY(), velocity, getChildAt(0).getHeight() - height, height / 2, bounces);
             postInvalidateOnAnimation();
         }
 
         @Override
         public void computeScroll() {
             super.computeScroll();
-            int y = glide.step();
+            int y = glide.step(getScrollY());
             if (y != Integer.MIN_VALUE) {
                 scrollTo(getScrollX(), y);
-                postInvalidateOnAnimation();
+                if (glide.consumed(y, getScrollY())) postInvalidateOnAnimation();
             }
         }
 
@@ -618,17 +619,17 @@ final class ScrollBox extends FrameLayout implements Node {
         public void fling(int velocity) {
             if (ScrollBox.this.fling(velocity) || getChildCount() == 0) return;
             int width = getWidth() - getPaddingRight() - getPaddingLeft();
-            glide.start(getScrollX(), velocity, getChildAt(0).getWidth() - width, width / 2);
+            glide.start(getScrollX(), velocity, getChildAt(0).getWidth() - width, width / 2, bounces);
             postInvalidateOnAnimation();
         }
 
         @Override
         public void computeScroll() {
             super.computeScroll();
-            int x = glide.step();
+            int x = glide.step(getScrollX());
             if (x != Integer.MIN_VALUE) {
                 scrollTo(x, getScrollY());
-                postInvalidateOnAnimation();
+                if (glide.consumed(x, getScrollX())) postInvalidateOnAnimation();
             }
         }
 
@@ -719,6 +720,24 @@ final class ScrollBox extends FrameLayout implements Node {
                 // An inner scroll view claimed this touch on its down: it decides, and ending the touch
                 // here would cancel it under the finger (a horizontal pager in a vertical list).
                 if (childClaimed) break;
+                // A pan of a view the touch went to takes a drag this view has no content to move for (a card
+                // stack in a vertical list): it starts on this move, so ending the touch here would cancel it
+                // before it could. It goes before the scroll views around, as one that takes no user input still
+                // reports it can scroll (a host's paging container with swiping turned off), but not before this
+                // view's pull to refresh or a pan around it (a sheet), which keep the drag as they do without it.
+                Box inner = null;
+                if (!scrolls(dx, dy) && scroller instanceof ViewGroup) {
+                    inner = innerPan((ViewGroup) scroller, e.getDownTime(), dx, dy);
+                }
+                if (inner != null && !aroundPans(dx, dy)) {
+                    // The platform scroll view would intercept this very move when it is also past the slop along
+                    // its axis (a quick diagonal drag), before the pan sees it; the flag resets on the next down.
+                    // A pan whose `panActivation` may still fail leaves it able to scroll the rest of the drag.
+                    if (!inner.panGated()) {
+                        ((ViewGroup) scroller).requestDisallowInterceptTouchEvent(true);
+                    }
+                    break;
+                }
                 if (!scrolls(dx, dy) && aroundTakes(dx, dy)) {
                     parent.requestDisallowInterceptTouchEvent(false);
                     yielded = true;
@@ -746,14 +765,68 @@ final class ScrollBox extends FrameLayout implements Node {
      * its edge (the stretch from Android 12, the glow before) as a scroll view at its end does.
      */
     private boolean aroundTakes(float dx, float dy) {
-        if (dy > 0 && Math.abs(dy) > Math.abs(dx) && canPull()) return true;
+        if (aroundPans(dx, dy)) return true;
         boolean across = Math.abs(dx) > Math.abs(dy);
         for (ViewParent p = getParent(); p instanceof View; p = p.getParent()) {
             View v = (View) p;
-            if (v instanceof Box && ((Box) v).takesPan(dx, dy)) return true;
             if (across ? v.canScrollHorizontally(dx < 0 ? 1 : -1) : v.canScrollVertically(dy < 0 ? 1 : -1)) return true;
         }
         return false;
+    }
+
+    /**
+     * Whether this view's pull to refresh or a pan of a view around it takes a drag by ({@code dx}, {@code dy}) px
+     * that this view has no content to move for.
+     *
+     * @param dx the drag along x, px
+     * @param dy the drag along y, px
+     * @return whether the pull or a pan around takes the drag
+     */
+    private boolean aroundPans(float dx, float dy) {
+        if (dy > 0 && Math.abs(dy) > Math.abs(dx) && canPull()) {
+            return true;
+        }
+        for (ViewParent p = getParent(); p instanceof View; p = p.getParent()) {
+            if (p instanceof Box && ((Box) p).takesPan(dx, dy)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The view inside {@code group} on the path of the touch that went down at {@code downTime} whose pan takes a
+     * drag by ({@code dx}, {@code dy}) px. Only the views that took the touch's DOWN count, so `pointerEvents`, hit
+     * slop, overflow, clip paths and views drawn over the pan decide as they did for the DOWN.
+     *
+     * @param group the view to search inside
+     * @param downTime the down time of the touch
+     * @param dx the drag along x, px
+     * @param dy the drag along y, px
+     * @return that view, or null
+     */
+    private static Box innerPan(ViewGroup group, long downTime, float dx, float dy) {
+        for (int i = group.getChildCount() - 1; i >= 0; i--) {
+            View c = group.getChildAt(i);
+            if (c instanceof Box) {
+                Box b = (Box) c;
+                if (!b.took(downTime)) {
+                    continue;
+                }
+                if (b.takesPanInside(dx, dy)) {
+                    return b;
+                }
+            } else if (c instanceof ScrollBox && !((ScrollBox) c).took(downTime)) {
+                continue;
+            }
+            if (c instanceof ViewGroup) {
+                Box b = innerPan((ViewGroup) c, downTime, dx, dy);
+                if (b != null) {
+                    return b;
+                }
+            }
+        }
+        return null;
     }
 
     /** Before the scroll view sees {@code e}: whether it ends the touch. */
@@ -903,19 +976,28 @@ final class ScrollBox extends FrameLayout implements Node {
     private static final class Glide {
         private final OverScroller curve;
         private int shift;
+        private int last;
+        private boolean bounded;
 
         Glide(Context context) {
             curve = new OverScroller(context);
         }
 
-        /** ScrollView.fling's own arguments, along the axis (px, px/s). */
-        void start(int pos, int velocity, int max, int over) {
+        void start(int pos, int velocity, int max, int over, boolean bounces) {
+            bounded = bounces;
             shift = 0;
-            curve.fling(pos, 0, velocity, 0, 0, Math.max(0, max), 0, 0, over, 0);
+            last = 0;
+            if (bounded) {
+                curve.fling(pos, 0, velocity, 0, 0, Math.max(0, max), 0, 0, over, 0);
+            } else {
+                // Keep the release curve but consume deltas against the live view.
+                // A layout or anchor adjustment must not restart the curve.
+                curve.fling(0, 0, velocity, 0, Integer.MIN_VALUE, Integer.MAX_VALUE, 0, 0, 0, 0);
+            }
         }
 
         void shift(int d) {
-            if (!curve.isFinished()) shift += d;
+            if (bounded && !curve.isFinished()) shift += d;
         }
 
         void stop() {
@@ -927,8 +1009,21 @@ final class ScrollBox extends FrameLayout implements Node {
         }
 
         /** The position for this frame, or {@code Integer.MIN_VALUE} when not gliding. */
-        int step() {
-            return curve.computeScrollOffset() ? curve.getCurrX() + shift : Integer.MIN_VALUE;
+        int step(int current) {
+            if (!curve.computeScrollOffset()) return Integer.MIN_VALUE;
+            int pos = curve.getCurrX();
+            if (bounded) return pos + shift;
+            int target = current + (pos - last);
+            last = pos;
+            return target;
+        }
+
+        boolean consumed(int target, int actual) {
+            // Like NestedScrollView: at a real edge, discard unconsumed
+            // momentum. A later layout must not resurrect a settled fling.
+            if (bounded || target == actual) return true;
+            stop();
+            return false;
         }
     }
 
@@ -1516,6 +1611,8 @@ final class ScrollBox extends FrameLayout implements Node {
         int action = e.getActionMasked();
         // Where its clip path cuts it away, the touch goes to the views below.
         if (action == MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) return false;
+        // Under a sibling that takes touches there, the touch is that one's (Box.covered).
+        if (action == MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         touching = action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL;
         if (action == MotionEvent.ACTION_DOWN) {
             // The user scrolls now: what was owed no longer applies.
@@ -1545,7 +1642,7 @@ final class ScrollBox extends FrameLayout implements Node {
         // above took never comes here, and leaves the time of an older one.
         if (action == MotionEvent.ACTION_DOWN) downTime = handled ? e.getDownTime() : -1;
         if (action == MotionEvent.ACTION_UP && tapMode == 2 && !dragging && !tapMoved
-                && !handlesTap(this, e.getX(), e.getY())) {
+                && !handlesTap(this, e.getDownTime(), e.getX(), e.getY())) {
             hideKeyboard();
         }
         if (!touching) {
@@ -1608,23 +1705,31 @@ final class ScrollBox extends FrameLayout implements Node {
         return false;
     }
 
-    /** Whether something under ({@code x}, {@code y}) of {@code group} handles taps. */
-    private static boolean handlesTap(ViewGroup group, float x, float y) {
-        View v = childAt(group, x, y);
-        if (v == null) return false;
-        if (v.isClickable() || v.isLongClickable() || v instanceof InputBox || v instanceof android.widget.SeekBar) return true;
-        return v instanceof ViewGroup && handlesTap((ViewGroup) v, localX(group, v, x), localY(group, v, y));
-    }
-
-    /** The topmost visible child of {@code group} under ({@code x}, {@code y}). */
-    private static View childAt(ViewGroup group, float x, float y) {
+    /**
+     * Whether the touch that went down at {@code downTime} went to something inside {@code group} that handles
+     * taps. NSH's views count only on the path of the touch's DOWN, so `pointerEvents`, hit slop, overflow, clip
+     * paths and views drawn over a control decide as they did for the DOWN (an icon drawn over its button with
+     * `pointerEvents` none lets the touch through to the button). Other views count where they are under
+     * ({@code x}, {@code y}) of {@code group}.
+     */
+    private static boolean handlesTap(ViewGroup group, long downTime, float x, float y) {
         for (int i = group.getChildCount() - 1; i >= 0; i--) {
             View c = group.getChildAt(i);
             if (c.getVisibility() != VISIBLE) continue;
             float lx = localX(group, c, x), ly = localY(group, c, y);
-            if (lx >= 0 && ly >= 0 && lx < c.getWidth() && ly < c.getHeight()) return c;
+            if (c instanceof Box) {
+                if (!((Box) c).took(downTime)) continue;
+            } else if (c instanceof ScrollBox) {
+                if (!((ScrollBox) c).took(downTime)) continue;
+            } else if (lx < 0 || ly < 0 || lx >= c.getWidth() || ly >= c.getHeight()) {
+                continue;
+            }
+            if (c.isClickable() || c.isLongClickable() || c instanceof InputBox || c instanceof android.widget.SeekBar) {
+                return true;
+            }
+            return c instanceof ViewGroup && handlesTap((ViewGroup) c, downTime, lx, ly);
         }
-        return null;
+        return false;
     }
 
     private static float localX(ViewGroup group, View child, float x) {

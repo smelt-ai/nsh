@@ -23,7 +23,8 @@ from `nsh_core::element::desktop` in Rust ([Desktop title bars](./rust.md#deskto
   Arch, `webkitgtk6.0-devel` on Fedora to build the runtime. The development host and the release runner use it by
   default, so packaged apps need WebKitGTK 6.0 where they run (`libwebkitgtk-6.0-4` on Debian and Ubuntu; GNOME
   desktops have it). `cargo xtask dist` on a machine without its development files builds a runtime whose web views
-  are placeholders, and whose apps need only GTK.
+  are placeholders, and whose apps need only GTK. An app with its own Rust crates builds its development host and
+  runner with WebKitGTK only when it makes a `WebView`, so `nsh run` of an app without one compiles none of it.
 - **GStreamer** 1.14 or later, which GTK plays video through and NSH plays sound with. Nothing of it is needed to
   build: NSH loads GStreamer when an app first plays a sound. Where apps run, GStreamer and its base plug-ins
   (desktops have them), and the plug-ins for the video and audio formats your app plays. Without GStreamer an app
@@ -87,6 +88,12 @@ The executable finds `nsh/` next to itself (a symbolic link to it, in `~/.local/
 WebKitGTK 6.0 must be installed where the app runs. To show the app in a desktop's launcher, put the executable (or a link) on the
 `PATH`, the `.desktop` file in `~/.local/share/applications` and the icon in an icon theme directory. `--run` launches
 the app after packaging it.
+
+A TSX app's executable has only the parts of `nsh/base` the app imports. On x86_64, `nsh package` links nsh's release
+runner again from its prebuilt objects (`runtime/linux/nsh-linux-app.link/`) and leaves out the other parts. This
+needs no Rust, C compiler or `-dev` packages: the linker is the `linux-linker` [component](./installation.md#components),
+which the first package downloads (a system `ld.lld` is used without it). If the link fails, the app gets the prebuilt
+runner, with every part.
 
 AppImage and Flatpak packages are in [Packaging](./packaging.md#appimage-and-flatpak); releases on Flathub in [Publishing](./publish.md#publish-to-flathub).
 
@@ -197,6 +204,17 @@ Native components are registered with `AppView::register_component`; see [Native
 `set_ui_sets(sets)` sets the UI sets every engine serves: NSH's (`nsh_base::registry()`) and your crates'
 (`my_app::registry()`, which `#[native_module]` makes), so the TSX a view loads imports your Rust components and
 modules too.
+
+## Presenting from Rust
+
+Rust code that shows system UI (a popover, a dialog, a file chooser) shows it from the surface whose code asked. In a
+main-thread task (`run_on_main_thread`), `nsh_platform_linux::presenting_window()` is the window to make a dialog
+transient for: the surface's visible window the user is in; `None` when the surface shows in no visible window.
+`native_view(node)` is the GTK widget of an element of that surface (the node of its `ref`, a `NodeRef` argument of a
+module function; `ROOT_ID` for the surface's root widget), in whatever window of the surface it is: the parent of a
+popover that belongs to the element (unparent the popover once it closes, as NSH's own menus do). Take both while the
+task runs. They are for anchoring and presenting system UI only: a module never changes, re-parents, restyles or
+removes a widget NSH owns.
 
 ## What differs on Linux
 

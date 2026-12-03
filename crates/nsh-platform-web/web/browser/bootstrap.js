@@ -2377,7 +2377,7 @@
 			if ("empty" in props) {
 				let empty;
 				reactive.renderEffect(() => {
-					if (!props.each?.length) {
+					if (!state.items()?.length) {
 						if (!empty) {
 							empty = extra("empty");
 							state.extras.push(empty);
@@ -2396,7 +2396,7 @@
 					const [first, last] = state.latest, [before, after] = state.reported;
 					if (first === before && last === after) return;
 					state.reported = state.latest;
-					const each = props.each ?? [], viewableItems = [], changed = [];
+					const each = state.items() ?? [], viewableItems = [], changed = [];
 					const token = (index, isViewable) => {
 						const item = each[index];
 						return {
@@ -2473,7 +2473,7 @@
 										let separator, made = false;
 										const owner = reactive.getOwner();
 										rt.insert(cell, () => {
-											if (index() >= (state.props.each?.length ?? 0) - 1) return content;
+											if (index() >= (state.items()?.length ?? 0) - 1) return content;
 											if (!made) {
 												separator = reactive.runWithOwner(owner, () => slot(state.props.separator));
 												made = true;
@@ -2543,6 +2543,7 @@
 				generation: 0
 			}));
 			this.freeSlots = [];
+			this.resting = [];
 			this.closed = false;
 			this.error = null;
 			this.hasError = false;
@@ -2679,6 +2680,10 @@
 				this.mirrors = mirrors;
 				this.edges = null;
 			} finally {
+				if (this.resting.length) {
+					this.freeSlots.push(...this.resting);
+					this.resting.length = 0;
+				}
 				this.depth--;
 				this.lastCollectCost = pageNow() - this.lastCollect;
 			}
@@ -2695,6 +2700,7 @@
 			return id;
 		}
 		release(id) {
+			id >>>= 0;
 			if (this.closed || id < 4) return;
 			const slot = this.slot(id);
 			if (--slot.refs !== 0) return;
@@ -2705,6 +2711,9 @@
 			if (slot.generation < MAX_GENERATION) {
 				slot.generation++;
 				this.freeSlots.push(id & INDEX_MASK);
+			} else {
+				slot.generation = 0;
+				this.resting.push(id & INDEX_MASK);
 			}
 		}
 		with(values, body) {
@@ -2736,6 +2745,7 @@
 			this.collectTimer = 0;
 			this.slots.length = 0;
 			this.freeSlots.length = 0;
+			this.resting.length = 0;
 			this.nodes.clear();
 			this.classPeers.clear();
 			this.accessors.clear();
@@ -3376,6 +3386,7 @@
 			"focus",
 			"blur",
 			"clearSelection",
+			"selectAll",
 			"scrollTo",
 			"zoomTo",
 			"scrollToIndex",
@@ -3850,7 +3861,7 @@
 			children(id, wanted) {
 				state(id)?.lazy.set(wanted);
 			},
-			render(id, prop, key, value, func) {
+			render(id, prop, key, value, spread, func) {
 				const current = state(id);
 				if (!current) return;
 				const held = typeof func === "function" ? current.renders.get(prop)?.get(key) : void 0;
@@ -3864,7 +3875,7 @@
 						const holder = dom.rt.element("view");
 						dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
 						try {
-							dom.rt.insert(holder, reactive.untracked(() => render(signal ? propsOf(signal) : value)));
+							dom.rt.insert(holder, reactive.untracked(() => signal ? render(propsOf(signal)) : spread ? render(...value) : render(value)));
 							dom.rt.append(current.node, holder);
 						} catch (error) {
 							dispose();
@@ -3987,7 +3998,7 @@
 			}
 		};
 		const point = (p) => {
-			const { identifier, target, pageX, pageY, locationX, locationY, timestamp, pointerType, pressure, tiltX, tiltY } = p;
+			const { identifier, target, pageX, pageY, locationX, locationY, timestamp, pointerType, pressure, tiltX, tiltY, eraser, barrel, coalesced } = p;
 			return {
 				identifier,
 				target,
@@ -3999,7 +4010,10 @@
 				pointerType,
 				pressure,
 				tiltX,
-				tiltY
+				tiltY,
+				eraser,
+				barrel,
+				coalesced
 			};
 		};
 		const dispatch = (touch) => reactive.batch(() => reactive.untracked(() => {
@@ -5165,10 +5179,12 @@
 					popped.set(page, () => entries.set(untracked(entries).filter((value) => value !== entry)));
 					return page;
 				};
-				return typeof rendered === "function" ? computed(() => {
-					const value = rendered();
+				if (typeof rendered !== "function") return screenFor(rendered);
+				return computed(() => {
+					let value = rendered();
+					while (typeof value === "function") value = value();
 					return untracked(() => screenFor(value));
-				}) : screenFor(rendered);
+				});
 			});
 			rt.insert(node, rows);
 			return node;
@@ -5281,7 +5297,8 @@
 			e.when,
 			e.repeat,
 			e.passThrough,
-			e.forFocus
+			e.forFocus,
+			e.overFocused
 		]), !!platform.appleKeyboard]);
 		dom.rootProp("onKeyCommand", (id) => {
 			const entry = entries.find((entry) => entry.id === id);
@@ -5301,8 +5318,9 @@
 					pairs = [[String(first), handler]];
 				}
 				if (options != null && typeof options !== "object") throw new TypeError("keymap.bind: options must be an object");
-				const when = options?.when, repeat = !!options?.repeat, passThrough = !!options?.passThrough, forFocus = !!options?.forFocus;
+				const when = options?.when, repeat = !!options?.repeat, passThrough = !!options?.passThrough, forFocus = !!options?.forFocus, overFocused = options?.overFocused === "pointer" ? "pointer" : !!options?.overFocused;
 				if (when !== void 0 && when !== "always" && when !== "notEditing") throw new TypeError("keymap.bind: when must be always or notEditing");
+				if (typeof options?.overFocused === "string" && overFocused !== "pointer") throw new TypeError("keymap.bind: overFocused must be a boolean or pointer");
 				const added = pairs.map(([text, handler]) => {
 					if (typeof handler !== "function") throw new TypeError(`keymap.bind: the handler of ${JSON.stringify(text)} is not a function`);
 					if (next >= 4294967295) throw new RangeError("shortcut IDs exhausted");
@@ -5313,7 +5331,8 @@
 						when,
 						repeat,
 						passThrough,
-						forFocus
+						forFocus,
+						overFocused
 					};
 				});
 				const updated = [...entries, ...added];
@@ -5373,6 +5392,7 @@
 				bottom: 0,
 				left: 0
 			},
+			reservedRegions: [],
 			titleBar: {
 				height: 0,
 				left: 0,
@@ -5448,6 +5468,7 @@
 			windowSize: () => fields.window(),
 			colorScheme: () => fields.colorScheme(),
 			setColorScheme,
+			reservedRegions: () => fields.reservedRegions(),
 			fontScale: () => fields.fontScale(),
 			pixelRatio: () => fields.pixelRatio(),
 			locale: () => fields.locale(),
@@ -5500,7 +5521,7 @@
 				reactive.batch(() => {
 					for (const [name, signal] of Object.entries(fields)) {
 						const value = name === "colorScheme" && appearance !== "system" ? appearance : next[name];
-						if (!same(value, reactive.untracked(signal), 2)) signal.set(value);
+						if (!same(value, reactive.untracked(signal), 4)) signal.set(value);
 					}
 				});
 				dom.rootProp("layoutDirectionRtl", next.rtl);

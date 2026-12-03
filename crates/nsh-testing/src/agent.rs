@@ -15,6 +15,11 @@
 //! app's own waiting to show for 100 ms, 2 s at most. [`Native`]'s calls
 //! come from that thread; implementations do their work on the main thread
 //! and return when it is done.
+//!
+//! `nsh test --attach` takes the same steps on the app of a development
+//! session that runs already (`nsh run`, `nsh dev`): a host that takes them
+//! keeps its model in every such session ([`Tester::with_attach`]), so the
+//! steps find the views the app shows however long it ran.
 
 use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
@@ -153,9 +158,14 @@ struct State {
     batches: u64,
     /// When the last one was.
     last: Option<Instant>,
-    /// What the app threw since the last step looked.
+    /// What the app threw since the last step looked: the latest
+    /// [`KEPT_ERRORS`], as a development session's app may run long
+    /// without a step looking.
     errors: Vec<String>,
 }
+
+/// How many of the app's errors a [`Model`] keeps for the next step.
+const KEPT_ERRORS: usize = 64;
 
 impl Model {
     /// Takes in a batch the host applied (on its main thread, after
@@ -183,7 +193,12 @@ impl Model {
     /// The app threw `message` (an exception that escaped a callback, a
     /// bundle that did not load): the step taken meanwhile fails with it.
     pub fn error(&self, message: impl Into<String>) {
-        self.lock().errors.push(message.into());
+        let mut state = self.lock();
+        if state.errors.len() == KEPT_ERRORS {
+            state.errors.remove(0);
+        }
+        state.errors.push(message.into());
+        drop(state);
         self.changed.notify_all();
     }
 
@@ -333,10 +348,19 @@ impl Model {
     /// The engine [`Model::set_up_engine`] set up started: the test moves
     /// its clock through it.
     pub fn engine_started(&self, engine: nsh_engine::EngineControl) {
-        // Steps reach every view of a page, below its fold too, as the
-        // headless driver's do.
-        engine.set_content_culling(false);
+        // The views of the app it replaced are gone: an app reloaded in a
+        // development session starts on a fresh screen, in the same window.
+        {
+            let mut state = self.lock();
+            if state.batches > 0 {
+                state.screen = state.screen.restarted();
+            }
+        }
         if let Some(setup) = &mut *self.setup.lock().unwrap_or_else(|e| e.into_inner()) {
+            // A test's steps reach every view of a page, below its fold
+            // too, as the headless driver's do; an attached session leaves
+            // the app as it runs.
+            engine.set_content_culling(false);
             setup.engine = Some(engine);
         }
     }
@@ -496,9 +520,9 @@ pub trait Scene: Send + Sync {
     /// The input `selector` names.
     fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String>;
     /// The dialogs the app showed.
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String>;
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String>;
     /// The oldest dialog not answered yet.
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String>;
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String>;
     /// The oldest dialog was answered.
     fn answered(&self) -> Result<(), String>;
     /// The context menu the app shows (`Menu.popup`), if one is open.
@@ -715,10 +739,10 @@ impl Scene for Model {
     fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String> {
         self.lock().screen.input_id(selector)
     }
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
         Ok(self.lock().screen.dialogs().to_vec())
     }
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
         Ok(self.lock().screen.pending_dialog().cloned())
     }
     fn answered(&self) -> Result<(), String> {
@@ -1077,10 +1101,10 @@ impl Scene for RemoteScene {
             selector: selector.into(),
         })
     }
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
         self.get(TestStep::Dialogs)
     }
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
         self.get(TestStep::PendingDialog)
     }
     fn answered(&self) -> Result<(), String> {
@@ -1295,7 +1319,7 @@ pub trait Native: Send + Sync {
         let _ = content;
         Err(
             "pasting in tests is not supported on this platform yet: run the test headless, \
-             or on macOS, iOS or the web"
+             on a desktop platform, iOS or the web"
                 .into(),
         )
     }
@@ -1327,8 +1351,9 @@ pub trait Native: Send + Sync {
     }
     /// Where a control the system draws for the app is on screen, one the
     /// app's views do not press (on iOS: a header button of
-    /// `ios.headerRightItems`, by its `key` or its label; a `MenuButton`'s
-    /// `UIButton`, by the `testID` of the view it covers or its label; on
+    /// `ios.headerLeftItems` / `ios.headerRightItems`, by its `key` or its
+    /// label; a `MenuButton`'s `UIButton`, by the `testID` of the view it
+    /// covers or its label; on
     /// Android: a `MenuButton`'s button, named the same ways), in
     /// the window's content as [`Native::bounds`]: a press there reaches it
     /// as the user's does. `None` when the platform shows none so named.
@@ -1354,18 +1379,18 @@ pub trait Native: Send + Sync {
         options: DragOptions,
     ) -> Result<(), String> {
         let _ = (from, to, options);
-        Err("`dragAndHold` runs headless, on Linux and on iOS for now".into())
+        Err("`dragAndHold` runs headless, on Linux, Windows and iOS for now".into())
     }
     /// Drops local files (`file:` URLs) at `at`, as a file manager's drag
     /// does.
     fn drop_files(&self, at: Point<Points>, uris: Vec<String>) -> Result<(), String> {
         let _ = (at, uris);
-        Err("`dropFiles` runs headless, on Linux and on macOS for now".into())
+        Err("`dropFiles` runs headless, on Linux, macOS and Windows for now".into())
     }
     /// Lets go of the button [`Native::drag_and_hold`] holds, at `at`.
     fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
-        Err("`drop` runs headless, on Linux and on iOS for now".into())
+        Err("`drop` runs headless, on Linux, Windows and iOS for now".into())
     }
     /// Holds modifier keys down (`down`) or lets go of them: the presses,
     /// drags and hovers until then carry them. One that cannot refuses it.
@@ -1373,7 +1398,7 @@ pub trait Native: Send + Sync {
         let _ = keys;
         Err(crate::failure::unsupported_here(
             if down { "keyboard.down" } else { "keyboard.up" },
-            "holding keys runs headless and on Linux for now",
+            "holding keys runs headless, on Linux and Windows for now",
         ))
     }
     /// Types `text` into the focused input, key by key.
@@ -1489,6 +1514,11 @@ impl Worker {
     }
 }
 
+/// What attaches a [`Model`] to the host's surface and makes the platform's
+/// [`Native`] ([`Tester`]).
+#[cfg(not(target_arch = "wasm32"))]
+type KeepModel = dyn Fn(std::sync::Arc<Model>) -> Box<dyn Native> + Send + Sync;
+
 #[cfg(not(target_arch = "wasm32"))]
 /// A dev host's test session: when the server says it runs one
 /// ([`nsh_dev::DevEvent::Testing`]), it makes the app's [`Model`] and the
@@ -1496,8 +1526,13 @@ impl Worker {
 /// before the first bundle comes) and takes the steps that follow on a
 /// [`Worker`], answering each through the dev client.
 pub struct Tester {
-    start: Box<dyn Fn(std::sync::Arc<Model>) -> Box<dyn Native> + Send + Sync>,
-    client: std::sync::OnceLock<std::sync::Weak<nsh_dev::DevClient>>,
+    start: Box<KeepModel>,
+    /// What attaches the model to the surface in a development session
+    /// `nsh test --attach` may drive ([`Tester::with_attach`]).
+    attach: Option<Box<KeepModel>>,
+    /// Shared with the closures that answer: the dev client's thread makes
+    /// them, maybe before the thread that started it sets the client.
+    client: Arc<std::sync::OnceLock<std::sync::Weak<nsh_dev::DevClient>>>,
     worker: Mutex<Option<Worker>>,
     /// The model of the session's app, once it started.
     model: Mutex<Option<std::sync::Arc<Model>>>,
@@ -1511,13 +1546,36 @@ impl Tester {
     ) -> std::sync::Arc<Tester> {
         std::sync::Arc::new(Tester {
             start: Box::new(start),
-            client: std::sync::OnceLock::new(),
+            attach: None,
+            client: Arc::default(),
             worker: Mutex::new(None),
             model: Mutex::new(None),
         })
     }
 
-    /// The client that answers the steps (once it exists).
+    /// A host's tester that takes the steps of `nsh test --attach` in a
+    /// development session too ([`nsh_dev::DevEvent::Attachable`]): there
+    /// `attach` (on the dev client's thread) attaches the model to the
+    /// surface before the first bundle comes, as `start` does in a test
+    /// session, but leaves the app as it runs: no test drives it, so the
+    /// user's own input and the platform's settings stay as they are. The
+    /// host says it takes them ([`nsh_dev::HostInfo::attach`]).
+    pub fn with_attach(
+        start: impl Fn(std::sync::Arc<Model>) -> Box<dyn Native> + Send + Sync + 'static,
+        attach: impl Fn(std::sync::Arc<Model>) -> Box<dyn Native> + Send + Sync + 'static,
+    ) -> std::sync::Arc<Tester> {
+        std::sync::Arc::new(Tester {
+            start: Box::new(start),
+            attach: Some(Box::new(attach)),
+            client: Arc::default(),
+            worker: Mutex::new(None),
+            model: Mutex::new(None),
+        })
+    }
+
+    /// The client that answers the steps. Set it as soon as it started: what
+    /// the test is to hear until then (the outcomes of steps, the app's
+    /// requests, a traced app's batches) waits for it.
     pub fn set_client(&self, client: &std::sync::Arc<nsh_dev::DevClient>) {
         let _ = self.client.set(std::sync::Arc::downgrade(client));
     }
@@ -1526,7 +1584,11 @@ impl Tester {
     /// back the others.
     pub fn event(&self, event: nsh_dev::DevEvent) -> Option<nsh_dev::DevEvent> {
         match event {
-            nsh_dev::DevEvent::Testing => self.start(),
+            nsh_dev::DevEvent::Testing => self.start(&*self.start),
+            nsh_dev::DevEvent::Attachable => match &self.attach {
+                Some(attach) => self.start(&**attach),
+                None => log::warn!("the dev server offers attached steps this host does not take"),
+            },
             nsh_dev::DevEvent::Step { id, step } => self.take(id, step),
             nsh_dev::DevEvent::TestSetup {
                 storage,
@@ -1540,8 +1602,7 @@ impl Tester {
                         trace,
                         environment,
                         Arc::new(move |message| {
-                            let Some(client) = client.get().and_then(std::sync::Weak::upgrade)
-                            else {
+                            let Some(client) = client.wait().upgrade() else {
                                 return;
                             };
                             match message {
@@ -1567,17 +1628,19 @@ impl Tester {
         self.model.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn start(&self) {
+    /// Makes the app's model and the worker taking its steps, once:
+    /// `start` attaches the model to the surface.
+    fn start(&self, start: &KeepModel) {
         let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         if worker.is_some() {
             return;
         }
         let model = std::sync::Arc::new(Model::default());
         *self.model.lock().unwrap_or_else(|e| e.into_inner()) = Some(model.clone());
-        let native = (self.start)(model.clone());
+        let native = start(model.clone());
         let client = self.client.clone();
         let started = Worker::spawn(Agent::new(model, native), move |id, outcome| {
-            if let Some(client) = client.get().and_then(std::sync::Weak::upgrade) {
+            if let Some(client) = client.wait().upgrade() {
                 client.step_done(id, outcome);
             }
         });
@@ -1594,7 +1657,7 @@ impl Tester {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|w| w.take(id, step));
-        if !taken && let Some(client) = self.client.get().and_then(std::sync::Weak::upgrade) {
+        if !taken && let Some(client) = self.client.wait().upgrade() {
             client.step_done(
                 id,
                 StepOutcome::Failed {
@@ -1878,7 +1941,7 @@ impl Agent {
                 serde_json::to_value(self.scene.view_style(&selector)?).map_err(|e| e.to_string())
             }
             TestStep::Layout { selector } => {
-                serde_json::to_value(self.scene.layout(&selector)?).map_err(|e| e.to_string())
+                serde_json::to_value(self.layout(&selector)?).map_err(|e| e.to_string())
             }
             TestStep::Accessibility { selector } => {
                 serde_json::to_value(self.scene.accessibility(selector.as_deref())?)
@@ -1902,6 +1965,10 @@ impl Agent {
             TestStep::AnswerDialog { button } => done(self.answer_dialog(button.as_deref())),
             TestStep::Screenshot => {
                 use base64::Engine as _;
+                // What shows once the app is quiet and its finite
+                // animations ended (a color transition that started as the
+                // screen appeared), as an action step leaves it.
+                self.settled_unless_still()?;
                 let png = self.native.screenshot()?;
                 Ok(Value::from(
                     base64::engine::general_purpose::STANDARD.encode(png),
@@ -1946,6 +2013,7 @@ impl Agent {
                     .scene
                     .window_root(&id)?
                     .ok_or_else(|| format!("no window {id:?} is open"))?;
+                self.settled_unless_still()?;
                 let png = self
                     .native
                     .window_screenshot(root)
@@ -2099,6 +2167,41 @@ impl Agent {
         target: PickTarget,
     ) -> Result<(NodeId, Point<Points>), String> {
         self.find_at(selector, what, target, None)
+    }
+
+    /// Where the view `selector` names is ([`Scene::layout`]), placed
+    /// where the platform shows it when it is inside a scroll view. The
+    /// scene knows only the scrolls the core asked for; one the native
+    /// scroll view made itself (a wheel, a finger, [`Native::scroll`], the
+    /// content kept in place as rows above it go) moves the view on screen
+    /// alone, so its place and whether its scroll views cut it come from
+    /// the platform's views.
+    fn layout(&self, selector: &str) -> Result<Option<ViewLayout>, String> {
+        let Some(mut layout) = self.scene.layout(selector)? else {
+            return Ok(None);
+        };
+        let Pick::One(id) = self.scene.pick(selector, PickTarget::View)? else {
+            return Ok(Some(layout));
+        };
+        let scrollers = self.scene.scroll_ancestors(id)?;
+        if scrollers.is_empty() {
+            return Ok(Some(layout));
+        }
+        let Some(bounds) = self.native.bounds(id) else {
+            return Ok(Some(layout));
+        };
+        let bounds = Bounds::new(
+            bounds.origin,
+            Size::new(Points(layout.width), Points(layout.height)),
+        );
+        layout.x = bounds.origin.x.0;
+        layout.y = bounds.origin.y.0;
+        layout.clipped = scrollers.iter().any(|&(scroller, _)| {
+            self.native
+                .bounds(scroller)
+                .is_some_and(|b| b.intersect(&bounds) != bounds)
+        });
+        Ok(Some(layout))
     }
 
     /// [`Agent::find`] for a press at `position` in the view `selector`
@@ -2911,6 +3014,10 @@ mod tests {
         geometry::{Size, point},
         prelude::*,
     };
+    use nsh_dev::{
+        ClientEvent, DevClient, DevEvent, DevServer, HostInfo,
+        protocol::{HostPlatform, WS_PATH},
+    };
     use nsh_engine::{EngineConfig, EngineControl};
 
     use super::{Key, *};
@@ -3307,6 +3414,43 @@ mod tests {
             !landed.is_empty() && landed.iter().all(|y| (103.0..=526.0).contains(y)),
             "{landed:?}"
         );
+    }
+
+    #[test]
+    fn layout_places_a_view_where_its_natively_scrolled_scroll_view_shows_it() {
+        use nsh_core::{MountItem, ViewProps};
+        // The scroll view was scrolled down 200 points natively (a wheel, a
+        // finger): the scene still has it at its top.
+        let layout = |target: f32| {
+            let model = page_model();
+            let props = ViewProps {
+                test_id: Some("row".into()),
+                ..ViewProps::default()
+            };
+            let frame = Bounds::new(point(px(0.0), px(target)), size(px(320.0), px(40.0)));
+            model.apply(&MountBatch {
+                items: vec![
+                    MountItem::ViewProps {
+                        id: 4,
+                        props: Box::new(props),
+                    },
+                    MountItem::Frame { id: 4, frame },
+                ],
+            });
+            let page = Page {
+                offset: Mutex::new(200.0),
+                target,
+                ..Page::default()
+            };
+            let agent = Agent::new(model, Box::new(page));
+            let layout = agent.layout("id:row").unwrap().unwrap();
+            (layout.y, layout.clipped)
+        };
+        // 600 points down its content, it shows 400 points down the window,
+        // inside the scroll view.
+        assert_eq!(layout(600.0), (400.0, false));
+        // Scrolled past, it is cut.
+        assert_eq!(layout(100.0), (-100.0, true));
     }
 
     #[test]
@@ -4000,10 +4144,10 @@ mod tests {
         fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String> {
             self.inner.input_id(selector)
         }
-        fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+        fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
             self.inner.dialogs()
         }
-        fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+        fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
             self.inner.pending_dialog()
         }
         fn answered(&self) -> Result<(), String> {
@@ -4345,6 +4489,105 @@ mod tests {
         drop(engine);
     }
 
+    /// [`Fake`] running a native animation that ends by itself until
+    /// `ends_at`, as a color transition does that starts as a screen
+    /// appears; `mid` records a picture taken before it ended.
+    struct Animated {
+        fake: Fake,
+        ends_at: Arc<Mutex<Instant>>,
+        mid: Arc<AtomicBool>,
+    }
+
+    impl Native for Animated {
+        fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+            self.fake.bounds(id)
+        }
+        fn viewport(&self) -> Size<Points> {
+            self.fake.viewport()
+        }
+        fn press(&self, at: Point<Points>) {
+            self.fake.press(at);
+        }
+        fn long_press(&self, _: Point<Points>, _: Duration) {}
+        fn scroll(&self, _: Point<Points>, _: Point<Points>) {}
+        fn drag(&self, _: Point<Points>, _: Point<Points>, _: DragOptions) -> Result<(), String> {
+            Ok(())
+        }
+        fn type_text(&self, _: &str) {}
+        fn key(&self, _: Key) {}
+        fn input_text(&self, _: NodeId) -> Option<String> {
+            None
+        }
+        fn back(&self) -> Result<(), String> {
+            Err("no back here".into())
+        }
+        fn answer_dialog(&self, _: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+        fn animating(&self) -> bool {
+            Instant::now() < *self.ends_at.lock().unwrap()
+        }
+        fn screenshot(&self) -> Result<Vec<u8>, String> {
+            if self.animating() {
+                self.mid.store(true, Ordering::Relaxed);
+            }
+            Ok(Vec::new())
+        }
+        fn resize(&self, _: Points, _: Points) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_dark(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn quit(&self) {}
+    }
+
+    #[test]
+    fn a_screenshot_waits_for_a_finite_animation_to_end() {
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let feeding = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                feeding.apply(&batch);
+            }
+        });
+        let ends_at = Arc::new(Mutex::new(Instant::now()));
+        let mid = Arc::new(AtomicBool::new(false));
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(Animated {
+                fake: Fake(engine.control(), Arc::default(), Some(model.clone())),
+                ends_at: ends_at.clone(),
+                mid: mid.clone(),
+            }),
+        );
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        assert_eq!(
+            agent.take(TestStep::WaitFor {
+                selector: "Add".into(),
+                timeout_ms: 5000,
+                gone: false,
+            }),
+            ok
+        );
+
+        // A transition starts after the app was left quiet, without a
+        // batch: the picture shows its end, not its first frames.
+        *ends_at.lock().unwrap() = Instant::now() + QUIET * 3;
+        assert!(matches!(
+            agent.take(TestStep::Screenshot),
+            StepOutcome::Done { .. }
+        ));
+        assert!(!mid.load(Ordering::Relaxed));
+        assert!(Instant::now() >= *ends_at.lock().unwrap());
+        drop(engine);
+    }
+
     /// [`Fake`] whose window's thread stays busy past the agent's wait
     /// while `busy` is set: its views' bounds come back empty, and `back`
     /// fails as a platform's error built from that wait does.
@@ -4484,6 +4727,74 @@ mod tests {
             }),
             StepOutcome::Done { value } if value.is_array()
         ));
+        drop(engine);
+    }
+
+    /// The server's hello and its test's setup may come on the dev client's
+    /// thread before the thread that started the client sets it.
+    #[test]
+    fn a_session_that_starts_before_its_client_is_set_answers_the_test() {
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let control = engine.control();
+        let tester =
+            Tester::new(move |model| Box::new(Fake(control.clone(), Arc::default(), Some(model))));
+        let traced = Arc::new(Mutex::new(Vec::new()));
+        let heard = traced.clone();
+        let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc", None, move |event| {
+            if let ClientEvent::Trace { items } = event {
+                heard.lock().unwrap().extend(items);
+            }
+        })
+        .unwrap();
+        server.test_session();
+        server.set_test_trace(true);
+        let (tests, (set_up, is_set_up)) = (tester.clone(), std::sync::mpsc::channel());
+        let client = DevClient::start(
+            format!("ws://{}{WS_PATH}", server.local_addr()),
+            {
+                let mut host = HostInfo::new(HostPlatform::MacOs);
+                host.device = "tester".into();
+                host.bytecode_version = "bc".into();
+                host.tests = true;
+                host
+            },
+            move |event| {
+                let setup = matches!(event, DevEvent::TestSetup { .. });
+                tests.event(event);
+                if setup {
+                    let _ = set_up.send(());
+                }
+            },
+        )
+        .unwrap();
+        // The session started and no client is set.
+        is_set_up.recv_timeout(Duration::from_secs(10)).unwrap();
+        let model = tester.model().expect("the session's model");
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                model.apply(&batch);
+            }
+        });
+        let client = Arc::new(client);
+        let (late, setting) = (tester.clone(), client.clone());
+        let setting = std::thread::spawn(move || {
+            // Past the app's first batch and the step's arrival.
+            std::thread::sleep(Duration::from_millis(100));
+            late.set_client(&setting);
+        });
+        assert_eq!(
+            server.step(
+                TestStep::Ready { timeout_ms: 5000 },
+                Duration::from_secs(10)
+            ),
+            Ok(serde_json::Value::Null)
+        );
+        assert!(
+            !traced.lock().unwrap().is_empty(),
+            "the first batch's trace"
+        );
+        setting.join().unwrap();
         drop(engine);
     }
 }

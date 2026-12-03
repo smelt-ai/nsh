@@ -60,7 +60,10 @@ fn review() -> impl IntoElement {
 
 The view fills the box the app gives it (`flex-1`, a height) and scrolls inside: vertically through the rows, and
 sideways to the longest line, the two sides of a split view together. With `softWrap` long lines wrap at the side's
-width instead, and a split row is as tall as its taller side, so the sides stay aligned.
+width instead, and a split row is as tall as its taller side, so the sides stay aligned. Lines break where the
+[`Editor`](./editor.md)'s rows do: code and Latin text at spaces, Chinese, Japanese and Korean text where Unicode's line
+breaking rules allow, between characters but never before closing punctuation such as `，` or after opening
+punctuation such as `「`.
 
 ## Two texts or a patch
 
@@ -166,6 +169,18 @@ changed character in a sentence marks only itself. A line that changed almost en
 
 ```tsx
 <DiffView oldValue={before()} newValue={after()} language="md" layout="unified" inline="word" indicators="classic" class="flex-1" />
+```
+
+## Ignoring whitespace
+
+`ignoreWhitespace` compares lines with their whitespace removed, so a line that changed only in spaces, tabs or
+indentation is unchanged, as `git diff -w` and code review tools' "Hide whitespace" do. The lines show as they are,
+and a whitespace-only change reads as context. Line breaks are not whitespace here: a missing final line break is
+still a change. A patch's hunks are compared the same way; a hunk that changes only whitespace keeps its header and
+lines and counts no change.
+
+```tsx
+<DiffView oldValue={before()} newValue={after()} ignoreWhitespace class="flex-1" />
 ```
 
 ## Collapsed lines
@@ -555,6 +570,7 @@ and the rows and sides grow with it.
 | `patch` | `.patch(..)` | `string` | | A unified diff of one file or several, shown when `oldValue` and `newValue` are not set. |
 | `patchUrl` | `.patch_url(..)` | `string` | | A unified diff in a blob, by its `blob:` URL: shown as `patch`, read from the blob's bytes. Used when `patch` is not set either. |
 | `language` | `.language(..)` | `string` | plain text (a patch: each file's) | A language's name, alias, extension or file name. |
+| `ignoreWhitespace` | `.ignore_whitespace(..)` | `boolean` | `false` | Lines that differ only in whitespace are unchanged. |
 | `layout` | `.layout(..)` | `"split" \| "unified"` | `"split"` | Side by side or one column. |
 | `inline` | `.inline(..)` | `"wordAlt" \| "word" \| "char" \| "none"` | `"wordAlt"` | What is highlighted within changed lines. |
 | `indicators` | `.indicators(..)` | `"bars" \| "classic" \| "none"` | `"bars"` | How changed lines are marked beside their numbers. |

@@ -51,6 +51,8 @@ pub(crate) struct InputIvars {
     max_length: Cell<Option<u32>>,
     /// No caret is drawn (`caret={false}`).
     caret_hidden: Cell<bool>,
+    /// The input is another view's sink ([`is_sink`]).
+    sink: Cell<bool>,
     /// What return does (`InputConfig::submit`).
     submit: Cell<SubmitBehavior>,
     /// A line break typed with a modifier (Shift / Option+Return) is being
@@ -87,6 +89,9 @@ pub(crate) struct InputIvars {
     /// The whole text is selected when the input takes the focus
     /// (`selectTextOnFocus`).
     select_on_focus: Cell<bool>,
+    /// `autoFocus` was asked for while the view had no window, where UIKit
+    /// answers `false` to `becomeFirstResponder`: taken once it is in one.
+    focus_when_shown: Cell<bool>,
 }
 
 impl Default for InputIvars {
@@ -100,6 +105,7 @@ impl Default for InputIvars {
             }),
             max_length: Cell::new(None),
             caret_hidden: Cell::new(false),
+            sink: Cell::new(false),
             submit: Cell::new(SubmitBehavior::Newline),
             line_break: Cell::new(false),
             caret: Cell::new(Bounds::default()),
@@ -112,6 +118,7 @@ impl Default for InputIvars {
             edit_menu: RefCell::new(None),
             edit_interaction: RefCell::new(None),
             select_on_focus: Cell::new(false),
+            focus_when_shown: Cell::new(false),
         }
     }
 }
@@ -153,6 +160,18 @@ define_class!(
         fn shown_caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
+        }
+
+        /// A sink ([`is_sink`]: an editor's, which holds the text itself)
+        /// is often empty: it says it has text, as UIKit repeats a held
+        /// Delete only while the input has text.
+        #[unsafe(method(hasText))]
+        fn has_text(&self) -> Bool {
+            if self.ivars().sink.get() {
+                return Bool::YES;
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), hasText] }
         }
 
         /// A paste (the edit menu, Command+V): reported, and its text
@@ -254,6 +273,13 @@ define_class!(
                 // SAFETY: calling the superclass implementation.
                 let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
             }
+        }
+
+        #[unsafe(method(didMoveToWindow))]
+        fn did_move_to_window(&self) {
+            // SAFETY: UIView's `didMoveToWindow`, on the main thread.
+            let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
+            take_owed_focus(self.as_ref());
         }
     }
 );
@@ -362,6 +388,18 @@ define_class!(
         fn shown_caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
+        }
+
+        /// A sink ([`is_sink`]: an editor's, which holds the text itself)
+        /// is often empty: it says it has text, as UIKit repeats a held
+        /// Delete only while the input has text.
+        #[unsafe(method(hasText))]
+        fn has_text(&self) -> Bool {
+            if self.ivars().sink.get() {
+                return Bool::YES;
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), hasText] }
         }
 
         /// A paste (the edit menu, Command+V): reported, and its text
@@ -497,6 +535,13 @@ define_class!(
                 // SAFETY: calling the superclass implementation.
                 let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
             }
+        }
+
+        #[unsafe(method(didMoveToWindow))]
+        fn did_move_to_window(&self) {
+            // SAFETY: UIView's `didMoveToWindow`, on the main thread.
+            let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
+            take_owed_focus(self.as_ref());
         }
     }
 );
@@ -729,6 +774,32 @@ fn ivars_of(view: &UIView) -> Option<&InputIvars> {
     view.downcast_ref::<Field>()
         .map(|f| f.ivars())
         .or_else(|| view.downcast_ref::<Area>().map(|a| a.ivars()))
+}
+
+/// Takes the focus `autoFocus` asks for. UIKit answers `false` to
+/// `becomeFirstResponder` for a view that has no window yet, and that answer
+/// used to be dropped: an input mounted together with the container it arrives
+/// in (a field made with the panel it sits in) got no keyboard at all, and
+/// nothing tried again, since configuration runs once. What UIKit refuses is
+/// kept on the input and taken in `didMoveToWindow`.
+fn auto_focus_now(view: &UIView) {
+    let Some(ivars) = ivars_of(view) else { return };
+    if view.window().is_some() {
+        ivars.focus_when_shown.set(false);
+        view.becomeFirstResponder();
+    } else {
+        ivars.focus_when_shown.set(true);
+    }
+}
+
+/// Takes a focus UIKit refused while the input had no window, now that it has
+/// one (`didMoveToWindow`).
+fn take_owed_focus(view: &UIView) {
+    let Some(ivars) = ivars_of(view) else { return };
+    if ivars.focus_when_shown.get() && view.window().is_some() {
+        ivars.focus_when_shown.set(false);
+        view.becomeFirstResponder();
+    }
 }
 
 /// What a component's edit menu offers of `action`, while it has one open
@@ -1316,8 +1387,14 @@ impl Input {
             TextAlign::Center => NSTextAlignment::Center,
             TextAlign::Right => NSTextAlignment::Right,
         };
-        // UIKit tints the caret and the selection with one color.
-        let tint = config.caret_color.or(config.selection_color).map(ui_color);
+        // UIKit tints the caret and the selection with one color. It also
+        // draws an input method's marked range and a caret of its own in
+        // the tint while composing, whatever `caretRectForPosition:` says:
+        // on a sink they would show over the editor's own drawing.
+        let tint = match is_sink(&config) {
+            true => Some(UIColor::clearColor()),
+            false => config.caret_color.or(config.selection_color).map(ui_color),
+        };
         match &self.editor {
             Editor::Line(field) => {
                 field.setFont(Some(&font));
@@ -1330,6 +1407,7 @@ impl Input {
                 traits(field.as_ref(), &config);
                 field.ivars().max_length.set(config.max_length);
                 field.ivars().caret_hidden.set(config.caret_hidden);
+                field.ivars().sink.set(is_sink(&config));
             }
             Editor::Area { view, placeholder } => {
                 view.setFont(Some(&font));
@@ -1353,6 +1431,7 @@ impl Input {
                 traits(view.as_ref(), &config);
                 view.ivars().max_length.set(config.max_length);
                 view.ivars().caret_hidden.set(config.caret_hidden);
+                view.ivars().sink.set(is_sink(&config));
                 view.ivars().submit.set(config.submit());
                 // A built-in bar of the app's takes the indicator's place;
                 // the text still scrolls.
@@ -1381,7 +1460,7 @@ impl Input {
             target.input_scrolled(self.editor_view());
         }
         if first && auto_focus {
-            self.editor_view().becomeFirstResponder();
+            auto_focus_now(self.editor_view());
         }
     }
 
@@ -1429,16 +1508,19 @@ impl Input {
     }
 
     /// Sets the text from JS unless the user typed since JS saw `count`;
-    /// during a composition the value waits for it to end.
-    pub(crate) fn set_value(&mut self, text: &str, count: u32) {
+    /// during a composition the value waits for it to end. True when it is
+    /// dropped as stale now: a selection JS set with it is stale too.
+    pub(crate) fn set_value(&mut self, text: &str, count: u32) -> bool {
         // The marked text is read too: the callback reporting a composition
         // that just started may still be queued behind this batch.
         if self.composition.is_some() || marked_text(self.editor_view()).is_some() {
             self.pending = Some((text.to_owned(), count));
-            return;
+            return false;
         }
         self.pending = None;
+        let stale = count != self.count;
         self.apply_value(text, count);
+        stale
     }
 
     fn apply_value(&mut self, text: &str, count: u32) {
@@ -1709,6 +1791,12 @@ fn ui_color(color: Color) -> Retained<UIColor> {
     UIColor::colorWithRed_green_blue_alpha(r, g, b, a)
 }
 
+/// Whether an input draws no caret and no text: another view's sink for
+/// typed text and input methods (an editor's), which draws them itself.
+fn is_sink(config: &InputConfig) -> bool {
+    config.caret_hidden && config.style.color.is_transparent()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1747,5 +1835,47 @@ mod tests {
     #[test]
     fn a_missing_content_type_is_none() {
         assert!(ios17_content_type(c"UITextContentTypeThatDoesNotExist").is_none());
+    }
+
+    /// Only an input without a caret and with transparent text is a sink:
+    /// an app's `caret={false}` input keeps its selection's tint.
+    #[test]
+    // InputConfig is non-exhaustive outside nsh-core.
+    #[allow(clippy::field_reassign_with_default)]
+    fn only_an_input_without_caret_or_text_is_a_sink() {
+        let mut c = InputConfig::default();
+        c.caret_hidden = true;
+        c.style.color = Color::TRANSPARENT;
+        assert!(is_sink(&c));
+        c.style.color = Color::BLACK;
+        assert!(!is_sink(&c));
+        c.style.color = Color::TRANSPARENT;
+        c.caret_hidden = false;
+        assert!(!is_sink(&c));
+    }
+
+    /// An `autoFocus` asked for while the input had no window: UIKit answers
+    /// `false` to `becomeFirstResponder` for a view without one, and that
+    /// answer used to be dropped, since configuration runs once. The ask is
+    /// kept on the input and taken when it is in a window, which the keyboard
+    /// suite cannot show: a simulator with a hardware keyboard has UIKit take
+    /// the field itself.
+    #[test]
+    fn a_focus_asked_for_without_a_window_is_kept_until_the_view_has_one() {
+        // SAFETY: the view is made, used and dropped on this thread alone,
+        // outside any window: UIKit never sees it. (A `UIWindow` cannot be
+        // made here, and would check for the main thread.)
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let field = Field::new(mtm);
+
+        // No window holds it: the refusal is kept rather than dropped.
+        auto_focus_now(field.as_ref());
+        assert!(!field.isFirstResponder());
+        assert!(field.ivars().focus_when_shown.get());
+
+        // Still no window: the ask survives instead of being taken and lost.
+        take_owed_focus(field.as_ref());
+        assert!(!field.isFirstResponder());
+        assert!(field.ivars().focus_when_shown.get());
     }
 }

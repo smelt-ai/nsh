@@ -1198,7 +1198,7 @@ impl AppView {
             && let Some(action) = crate::key_scheme::terminal(stroke)
         {
             self.keyboard
-                .action(action, &mut self.tree, &self.geometry, &control, modifiers)
+                .action(action, &mut self.tree, &self.geometry, &control)
         } else {
             Handled::Ignored
         };
@@ -1615,6 +1615,7 @@ impl AppView {
 
     fn draw(&mut self, area: Rect, buffer: &mut Buffer) {
         let started = self.perf.as_ref().map(|_| Instant::now());
+        let drawn = area;
         // The application menu's bar is the top row; the app has the rows
         // below it (all of them while the bar hides itself).
         let reserved = self.tree.menus.reserves_row() && area.height > 1;
@@ -1807,16 +1808,27 @@ impl AppView {
             };
             self.selection.draw(scene, buffer);
             let changes = self.selection.changes(&self.tree, &self.geometry);
+            let kept = self.selection.kept_rows();
             if let Some(engine) = &self.surface.engine {
                 let control = engine.control();
-                for (id, text, start) in changes {
+                // Scrolled away, the ends' rows stay rendered: recycled,
+                // their texts would show other items.
+                if let Some(nodes) = kept {
+                    control.keep_rendered(nodes);
+                }
+                for (id, text, start, ends) in changes {
+                    let mut fields = vec![
+                        ("text", nsh_core::PayloadValue::Str(text)),
+                        ("start", nsh_core::PayloadValue::Number(f64::from(start))),
+                    ];
+                    // The core places them in list items.
+                    if let Some(ends) = ends {
+                        fields.extend(nsh_core::selection::end_fields(ends));
+                    }
                     control.dispatch_event(
                         id,
                         nsh_core::EventKind::SelectionChange,
-                        nsh_core::EventPayload::Map(vec![
-                            ("text", nsh_core::PayloadValue::Str(text)),
-                            ("start", nsh_core::PayloadValue::Number(f64::from(start))),
-                        ]),
+                        nsh_core::EventPayload::Map(fields),
                     );
                 }
             }
@@ -1843,6 +1855,10 @@ impl AppView {
             }
             for id in std::mem::take(&mut self.tree.clear_selection_requests) {
                 self.selection.clear_in(&self.tree, id);
+                self.surface.wake.notify();
+            }
+            for id in std::mem::take(&mut self.tree.select_all_requests) {
+                self.selection.select_in(&self.tree, &self.geometry, id);
                 self.surface.wake.notify();
             }
             if let Some(engine) = &self.surface.engine {
@@ -1889,6 +1905,9 @@ impl AppView {
             perf.pending.draw = drawing.elapsed();
             perf.draw(area, buffer);
         }
+        // Everything is drawn: no wide character is left cut by what was
+        // drawn over its second half (a menu's line, an overlay's frame).
+        crate::render::keep_wide_glyphs_whole(buffer, drawn);
         self.tree.images.finish(buffer);
         self.report_images();
         let painted = if self.options.capabilities.hyperlinks {

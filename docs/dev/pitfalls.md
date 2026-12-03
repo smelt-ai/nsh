@@ -151,6 +151,14 @@ Things that were found the hard way. Read the section of the area you change bef
   become the first responder and take typed text. Without it a hidden input (the `Editor`'s sink at its caret) takes
   the touches of whatever lies under it. A JS responder that blocks also cancels the `PressRecognizer`s of the views
   around it (`set_js_responder`): they keep tracking a finger a descendant took, and its lift was a press on them.
+- **UIKit repeats a held Delete only while the input has text** (`hasText`) before its caret: in an empty input the
+  keyboard deletes once. A sink (no caret and transparent text, `is_sink`: an editor's, which holds the text itself)
+  answers `hasText` YES whatever it holds, and the `RichEditor` keeps the text before its caret in its sink.
+- **A deletion in a sink that holds text cannot be read from the texts alone**: "hello" to "helo" reads the same
+  whichever "l" went, and read from the start it is the one after the caret. After the keyboard's trackpad moved the
+  sink's caret into "hel|lo", Delete took the letter after the caret, and the next ones went astray ("holo"). The iOS
+  input says the range each edit replaces (`onKeyPress`'s `start` and `end`), and the `RichEditor` takes a deletion
+  there (`exact_deletion`).
 
 - **Retained navigation tabs hide the stack's container or an ancestor, not the navigation controller's view**:
   check the entire ancestor chain before a stack updates a shared system tab bar, including from transition
@@ -242,6 +250,10 @@ Things that were found the hard way. Read the section of the area you change bef
   range the text never had (`NSMutableRLEArray` out of bounds). Inserting other text from the delegate during that
   paste crashes the same way. An input with `maxLength` therefore pastes by itself (`input::paste_text`): it clips the
   text, asks the delegate and calls `insertText:`, whose undo is right.
+- **An input method's marked range and caret are drawn in the input's tint whatever its colors**: an editor's sink
+  (transparent text, `caret={false}`, whose `caretRectForPosition:` is empty) showed UIKit's blue marked range and
+  caret at the editor's caret while composing pinyin. An input that draws no caret and no text is tinted clear
+  (`input.rs`, `is_sink`); an app's `caret={false}` input with visible text keeps its tint for the selection.
 - **UIKit passes nil where `UITextInput` declares a position or range nonnull** (a secondary click on selectable text
   with nothing selected moves a nil position): a method a class defines with `define_class!` takes these as `Option`,
   since a `&T` is a null reference then and objc2's debug-build nil check on messaging it aborts the app.
@@ -283,7 +295,13 @@ Things that were found the hard way. Read the section of the area you change bef
   safe area (the bottom of whatever bar UIKit shows) as their header (`Core::set_screen_header`), and the stack's bar gets
   the screen's appearance as well as its navigation item.
 - **Catalyst's Mac idiom presents page / form sheets as macOS sheets** at a default size wider than a 390pt window: they get
-  the window's size as `preferredContentSize`. Standalone apps have a white root view (UIKit windows are black).
+  the window's size as `preferredContentSize`.
+- **UIKit resizes the standalone window before the surface commits its new layout**: the window and root controller's
+  view keep the previous backdrop until that layout is ready, then use the first mounted child's opaque background
+  if it covers the surface without rounded corners, a clip path, or a mask. Animated color and coverage changes
+  follow the same rule; native keyframes and active opacity or transform animations do not supply a backdrop.
+  A finite native animation that blocks the current backdrop is rechecked on display frames until it settles.
+  The fallback is white in either appearance, since default text is black.
 - **iOS clamps shared corner radii itself** (`rounded-full` is 9999): Core Animation does not reliably clamp a `cornerRadius`
   over half the short side, so `decor.rs` clamps it and clamps again when the size changes.
 - **iOS, a side bar's safe area reaches past the bar**: a strip the device keeps along one side of the screen (a
@@ -298,6 +316,10 @@ Things that were found the hard way. Read the section of the area you change bef
   transforms around a view, and only on its own layout passes, so a pass while a container shows a stack scaled or
   moved aside leaves the stack the insets of that picture after the transform is gone. A stack's safe area follows
   where it is laid out: the navigation controller makes up what a transform takes away.
+- **iOS, a container's transform can move a stack's bar**: the same passes place the navigation bar for the
+  transformed picture, which puts a bar the device keeps along one side (the iPhone Duo's vertical bar) on the
+  wrong side, and nothing moves it back when the transform goes. A stack under a transform whose header changes,
+  and a stack whose surrounding transform returns to the identity, are laid out again for where the stack is.
 - **iPadOS 26, the window controls' corner**: `safeAreaInsets` leaves out the controls a windowed app has at its
   top-leading corner; the safe-area layout region with horizontal corner adaptation
   (`edgeInsetsForLayoutRegion:`) covers them, and also pads both sides alike for the display's rounded corners
@@ -434,6 +456,12 @@ Things that were found the hard way. Read the section of the area you change bef
   return early on an unchanged value, `setCameraDistance` does not: it invalidates the view on every call. Animated
   values and transitions write a view's whole transform each frame, so `Mounter.setPerspective` sets it only when it
   moves (it was a fifth of the UI thread's time on the gallery's Animations demo).
+- **Android, transforms animated every frame and accessibility**: View's transform setters report a subtree change to
+  accessibility whenever the value moves, so a transform set every frame keeps a screen reader receiving content
+  changes (and `uiautomator dump` never finds the window idle) for as long as a spinner turns. The platform's own
+  view animations report nothing per frame; `Mounter.transform` holds the frames' reports in NSH's view groups and
+  sends them once the animations rest or after a batch. The transforms stay the views' own, so touches and the
+  nodes' bounds follow them. `tests/transform-a11y/run.py` checks it on a device or emulator.
 - **Android, shadows moved by fractions of a pixel**: Skia caches a shadow's blurred mask keyed on the subpixel part
   of its position, so a view moved by a fractional offset each frame blurs its shadows again every frame (on the GPU,
   each into a new render target, slow on PowerVR). `StackBox`'s push / pop slides move by whole pixels; going back to
@@ -464,6 +492,9 @@ Things that were found the hard way. Read the section of the area you change bef
   little faster, but on the gallery's index they kept the GPU cache ~50 MB over its 125 MB budget on a Pixel 10 Pro,
   where the corners' squares bring it under (performance). A box
   too small for a middle between its corners' squares takes one layer; a software canvas still clips by path.
+  So does a box with a child drawn through a layer of its own (a `filter`, a blend mode: `Effects.layered`): hwui
+  filters a layer again for every clip it is drawn under, and the seven pieces made the gallery's Aurora card (four
+  blurred, drifting gradients) blur 28 times a frame, 75–85 % janky frames on a Pixel 10 Pro; 13–20 % in one layer.
 - **Android, backdrop blur**: `Backdrop` records what lies behind the view into a `RenderNode` before every frame,
   and hwui draws that whole node into a layer and blurs it every frame. The node is recorded at the size where the
   blur's deviation is 4 px (Skia's GPU blur scales its input down to that before blurring anyway) and stretched
@@ -472,13 +503,26 @@ Things that were found the hard way. Read the section of the area you change bef
   (`getGlobalVisibleRect`) records nothing. Four glass views of about the screen's size, without shadows, slid at
   34 ms a frame on an emulator, 12 ms after. Every blurred view still records and blurs its backdrop again on
   every frame, also when nothing behind it changed: a drawer sliding over blurred panes makes each of them blur
-  again (31 ms a frame on the emulator, 17 ms with the panes not blurred).
+  again (31 ms a frame on the emulator, 17 ms with the panes not blurred). A blurred view's display list holds its
+  backdrop node, so a backdrop that records it holds everything behind it a second time, and hwui's `prepareTree`
+  walks a node once for every display list that draws it: the five stacked layers of a progressive blur (the
+  gallery's Styles page) walked the window 31 times a frame, 37 ms of a Pixel 10 Pro's RenderThread while scrolling
+  and 808 ms in the first frame. A view that draws nothing but its blurred backdrop (`Backdrop.onlyBlurs`) is left
+  out of the backdrops behind it, which then blur what lies behind the whole stack: about 3 ms a frame.
 - **Android, hidden views lose their display lists**: HWUI drops the display list of a RenderNode no longer drawn,
   and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible` calls
   `invalidateSelf`. A whole screen hidden and shown again therefore records all of its views again (22–36 ms for the
   gallery's index on a Pixel 10 Pro). `StackBox` keeps drawing the screen a pop reveals at alpha 0 while it is
   `INVISIBLE` (which still keeps it out of touches, accessibility and focus), and `Decor.setVisible` does not
   invalidate (#519).
+- **Android, animations out of sight**: HWUI draws the window again for any view whose properties change, seen or
+  not. Native loops keep running on cards scrolled away (the gallery's Animations page: the hero's orbits, Aurora's
+  drifting lights), and a still screen above them drew 120 frames a second on a Pixel 10 Pro (~4.5 ms of
+  RenderThread and 2 ms of UI thread each). `Mounter.outputs` holds the animated look (alpha, transform, colors) of a
+  view whose parent is not in sight (`isShown` and `getGlobalVisibleRect`; the parent, as a view moved out by its own
+  transform would never move back) and sets the latest values once it is, on the next animation tick or before
+  the next frame draws (a scroll, a pop). The graph still steps, so ends and promises keep their time; the same
+  screen draws no frame.
 - **Android, focusing a view that is not shown**: `requestFocus` fails on a view that is not shown, and a page's
   `focus()` (from a timer of the render, say) can arrive in the batch that pushes it, the engine merging a wake-up's
   commits into one batch, whose commands run before `finishNavigation` places the page (a transition shader also
@@ -499,6 +543,23 @@ Things that were found the hard way. Read the section of the area you change bef
   (hover targets, whether it is hovered itself) and sends no exit or enter when only `pointerEvents` changes, so `Box`
   sends itself the exit when it turns inert while hovered, and the enter when it stops being `box-none` under the
   pointer. `tests/hover-routing/run.py` checks the routing on a device or emulator.
+- **Android, touches on overlapping siblings**: `ViewGroup` offers a DOWN to every child under it, top to bottom, until
+  one takes it, so a press on a box that takes none itself (a sheet panel's text or padding) reached a pressable
+  sibling under it (the dialog's backdrop, which closed the sheet, #3866). UIKit's hit test stops at the topmost view.
+  `Box` therefore notes, while it dispatches a DOWN, the topmost child there that it or a view inside it takes
+  touches (`coverAt` with `TouchTracker.deepest`: a box, text, image, scroll or stack view), and the box, input, text,
+  image, scroll and stack children under it refuse the DOWN (`Box.covered`): untaken, it goes to the parent. A child
+  with none, box-none away from its children, or alpha 0 (UIKit's hit test skips it) still passes it on. Views of
+  other kinds under it (web views) do not check it. `tests/touch-routing/run.py` checks the routing on a device or
+  emulator; `tests/covered-press.test.tsx` checks a Sheet with `nsh test --target android`.
+- **Android, an alert's first key**: Android focuses an `AlertDialog`'s positive button (NSH's last action) whatever
+  its role, so a remote's first OK confirmed a destructive last action. It does so as the alert's window takes focus
+  with keys, and on the first key after touches (in touch mode no button has focus until then).
+  `SystemUi.focusByDefault` takes the last shown default button, else a cancel button, from `OnShowListener` (a
+  focus requested right after `show()` is lost as the window takes focus): `requestFocus` for keys,
+  `setFocusedByDefault` for the first key after touches from Android 9, and for Android 8, whose first key searches
+  down from the top instead, a focus posted from the touch mode listener, which runs just before that search.
+  `tests/alert-focus/run.py` checks both on a device or emulator.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive
@@ -785,6 +846,12 @@ Things that were found the hard way. Read the section of the area you change bef
   sinks, wraps a line per character and soon holds such text. `TextArea` answers its visible part instead
   (`text_input.rs`).
 
+- **`NSTextView::setDefaultParagraphStyle:` updates neither `typingAttributes` nor existing `textStorage` attributes**:
+  a multiline input sets all three so typing into an empty view or at index 0 keeps its line height. Undo and redo
+  restore attributed substrings: after a restyle, reapply the current paragraph style to the restored range before
+  layout. A font or color change can split the effective range even when the paragraph style is unchanged; compare
+  its `longestEffectiveRange` before writing (`text_input.rs`).
+
 - **Closing a window synchronously calls its delegate**, which stops the surface and clears its mounter.
   Commands applied while the mounter is borrowed defer window closure to the next main-queue turn
   (`system.rs`, `ExitApp`), so teardown can borrow the mounter again.
@@ -1042,6 +1109,11 @@ Things that were found the hard way. Read the section of the area you change bef
   Apple Color Emoji at 14px measures 18 px on canvas and draws 14 at DPR 2 (16.8 at 1.25; Chrome 156 on macOS;
   emulating the ratio over the DevTools protocol does not show it, `--force-device-scale-factor` does), so a line of
   22 emoji was laid out 88 px too wide. Emoji clusters are measured in the DOM (`text.rs`, `emoji_excess`).
+- **Canvas `measureText` hints a font at a pixel ratio of 1, the DOM at the screen's**: a hinted font rounds its
+  advances to device pixels, so at 1.25 or 1.5 the DOM draws it narrower or wider than canvas measures it. NSimSun,
+  Chrome's `monospace` and its fallback for Han on Chinese Windows, measures 7 px per character at 13px and draws 6.5
+  at DPR 1.5 (Chrome 158 on Windows, `--force-device-scale-factor`), so runs of code stood up to 9 px apart. Canvas measures at
+  the font size times the ratio and scales back (`measureWidth` in `nsh.js`), which gives the DOM's width.
 - **A field paints an input method's marks on its composing text whatever its colors**: an editor's sink (transparent
   text, no caret, 1 px wide) showed a bar at the caret while composing (Chrome 156, `Input.imeSetComposition`). A
   field that shows nothing is `opacity: 0` (`encode/input.rs`, `shows_nothing`); it keeps the focus and the input

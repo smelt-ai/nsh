@@ -1,6 +1,6 @@
 ---
 title: DataTable
-description: DataTable 组件：向两个方向滚动、行数和列数不限的表格，列可以固定、调整宽度、移动和排序，支持按行、列、单元格选择，行由应用分页提供，带分组标签、键盘导航和由应用绘制的单元格。
+description: DataTable 组件：向两个方向滚动、行数和列数不限的表格，列可以隐藏、固定、调整宽度、移动和排序，支持按行、列、单元格选择，行由应用分页提供，带分组标签、键盘导航和由应用绘制的单元格。
 group: base
 demo: el-data-table
 ---
@@ -79,6 +79,7 @@ fn table() -> impl IntoElement {
 | `fixed` | 其他列在它下面滚动时它固定在哪一侧：`true` 或 `"left"` 固定在左侧，排在其他列之前；`"right"` 固定在右侧，排在其他列之后（滚动列放得下时紧跟在它们后面，放不下时贴住表格右边缘）。固定列保持各自的顺序。 |
 | `resizable`、`movable` | 拖动它的边缘是否调整宽度，拖动它的标题是否移动。默认取表格的 `resizableColumns` 和 `movableColumns`。 |
 | `selectable` | 是否参与选择。按钮或复选框所在的列设为 `false`。默认 `true`。 |
+| `hidden` | 不显示该列：没有标题、单元格和宽度，也不参与选择。它的宽度和位置会保留，再次显示时恢复（`columnWidths()` 仍会给出它的宽度）；分组 `span` 按显示的列计算。默认 `false`。 |
 | `cellClass` | 该列单元格的 classes，排在 `cell` 部件之后：单列的内边距或对齐。 |
 | `headerClass` | 该列标题的 classes，排在 `headerCell` 部件之后。 |
 | `positiveClass` | 该列中表示上涨的单元格的 classes：大于零的数字，或以 `+` 开头的文本。 |
@@ -88,7 +89,7 @@ fn table() -> impl IntoElement {
 
 ### 分组标签
 
-`groups` 在列的上方放置标签，从最低一层开始。每一层是一个 `{ label, span }` 列表，各 `span` 之和等于列数（或下一层的项数）。
+`groups` 在列的上方放置标签，从最低一层开始。每一层是一个 `{ label, span }` 列表，各 `span` 之和等于列数（或下一层的项数）。隐藏的列不占 `span`：`span` 按显示的列计算。
 
 ```tsx
 <DataTable
@@ -171,7 +172,15 @@ const page = signal({ start: 0, rows: load(0) });
 
 行从数据中的 0 开始计数，列是它在 `columns` 中的索引，不受用户移动后顺序的影响。`onSelectionChange` 报告用户的选择（没有选择时为 `null`）。`selection` 属性由应用设置选择；不设置时由表格自己保存。`onDoublePress` 报告一行、一个单元格或一个标题被连按两次，`onContextMenu` 报告次要按下或长按，并给出应用打开 [`Menu`](./menu.md) 的位置。两者都指出指针下的单元格（`row` 和 `column`）、行号（只有 `row`）或标题（只有 `column`）。在下一次按下之前，请求菜单的单元格带有 `cellActive` 部件；单元格不可选时，则是它所在的行带有 `rowActive` 部件。
 
-屏幕阅读器得到一个网格（名称来自 `accessibilityLabel`），由列标题和单元格组成，被选中的会读出为已选中。
+屏幕阅读器得到一个网格（名称来自 `accessibilityLabel`），其表头和表体中的每一行都包含自己的分组标签、列标题和单元格；被选中的会读出为已选中。
+
+### 拖选单元格区域
+
+同时开启 `cellSelectable` 和 `cellRangeSelectable` 后，可以用鼠标拖选矩形区域。按住 Shift 可从原起点扩选，拖到视图边缘时表格会自动滚动。`selectOnModifierPress={false}` 时，带修饰键的按下仍交给应用处理。
+
+`onSelectionChange` 和表格引用的 `selection()` 都会返回 `{ row, column, range: { start, end, active? } }`。区域包含起点和终点，每个坐标包含零起始的行索引和列定义索引，区间内的列按屏幕上的顺序计算。`active` 缺省时使用 `start`，外层的 `row` 和 `column` 指向活动单元格。应用也可以通过 `selection` 或 `select()` 设置该区域。方向键从活动单元格移动，复制快捷键复制该单元格。
+
+用 `selectionFill` 和 `selectionOutline` 设置选区样式。表格自动为选区内的行号应用 `rowHeaderHighlighted`，为列标题应用 `headerCellSelected`。
 
 <a id="keyboard"></a>
 
@@ -339,7 +348,7 @@ const columns: DataTableColumn[] = [
 | `headerContent` | 标题文字和排序按钮的布局行，可设置两者的间距 |
 | `headerCellDragging` | 正在拖动的标题，排在 `headerCell` 之后 |
 | `headerCellSorted` | 表格当前排序所依据的列的标题，排在 `headerCell` 之后 |
-| `headerCellSelected` | 被选中列的标题，排在 `headerCell` 之后 |
+| `headerCellSelected` | 被选中列或选区内列的标题，排在 `headerCell` 之后 |
 | `sortIndicator` | 可排序列的排序按钮 |
 | `sortAscending`、`sortDescending` | 上下两个箭头，当前排序方向应用 `selected:` |
 | `resizeHandle` | 列尾部边缘供拖动调整的线 |
@@ -355,6 +364,9 @@ const columns: DataTableColumn[] = [
 | `cellColumnSelected` | 被选中列的单元格，排在 `cell` 之后 |
 | `rowHeader` | 行号单元格 |
 | `rowHeaderCorner` | 行号上方的角落 |
+| `rowHeaderHighlighted` | 选区内的行号，排在 `rowHeader` 之后 |
+| `selectionFill` | 选区填充，活动单元格除外 |
+| `selectionOutline` | 选区外框 |
 | `fixedEdge` | 固定列和在其下滚动的列之间的线：左侧固定列的尾部边缘，右侧固定列的起始边缘 |
 | `empty` | `empty` 插槽的盒子 |
 
@@ -377,6 +389,7 @@ const columns: DataTableColumn[] = [
 | `rowSelectable` | `.row_selectable(..)` | `boolean` | `true` | 按下和按键可以选择行。 |
 | `columnSelectable` | `.column_selectable(..)` | `boolean` | `true` | 按下标题会选中该列，左右键在列之间移动。 |
 | `cellSelectable` | `.cell_selectable(..)` | `boolean` | `false` | 按下和按键可以选择单元格。 |
+| `cellRangeSelectable` | `.cell_range_selectable(..)` | `boolean` | `false` | 与 `cellSelectable` 一起启用鼠标拖选和 Shift 扩选。 |
 | `selectOnModifierPress` | `.select_on_modifier_press(..)` | `boolean` | `true` | 按住 Shift 或命令键按下时选中行、单元格或标题。 |
 | `selection` | `.selection(..)` | `DataTableSelection` | | 当前选择，由应用设置。 |
 | `loopSelection` | `.loop_selection(..)` | `boolean` | `true` | 方向键在两端循环。 |
@@ -407,7 +420,7 @@ const columns: DataTableColumn[] = [
 
 | 事件 | Rust | 说明 |
 |---|---|---|
-| `onSelectionChange` | `.on_selection_change(\|selection: &Option<DataTableSelection>\| ..)` | 用户改变了选择：`{ selection }`，一个 `{ row?, column? }` 或 `null`。 |
+| `onSelectionChange` | `.on_selection_change(\|selection: &Option<DataTableSelection>\| ..)` | 用户改变了选择：`{ selection }`，一个 `{ row?, column?, range? }` 或 `null`。 |
 | `onRowPress` | `.on_row_press(\|event: &DataTablePress\| ..)` | 按下了一行或一个单元格：`{ row, column?, clicks, shift, control, alt, platform }`。 |
 | `onColumnPress` | `.on_column_press(\|event: &DataTableColumnPress\| ..)` | 按下了一个标题：`{ column, clicks, shift, control, alt, platform }`。 |
 | `onDoublePress` | `.on_double_press(\|target: &DataTableTarget\| ..)` | 一行、一个单元格或一个标题被连按两次：`{ target }`，一个 `{ row?, column? }`。 |

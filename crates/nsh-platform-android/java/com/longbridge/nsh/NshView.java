@@ -898,6 +898,12 @@ public class NshView extends FrameLayout {
     /** Attached to a window and not laid out in it yet ({@link #onLayout}). */
     private boolean firstLayoutInWindow;
 
+    /** An animated frame's report goes no further ({@link Mounter#animating}): the root box's. */
+    @Override
+    public void notifySubtreeAccessibilityStateChanged(View child, View source, int changeType) {
+        if (mounter == null || !mounter.holdsReport(source)) super.notifySubtreeAccessibilityStateChanged(child, source, changeType);
+    }
+
     @Override
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
         super.onLayout(changed, left, top, right, bottom);
@@ -945,11 +951,14 @@ public class NshView extends FrameLayout {
         // app's fields back under the keys.
         if (modalKeyboard == 0 && ime != keyboard) {
             keyboard = ime;
-            // Nothing to do when the system pans the window instead.
-            int[] at = new int[2];
+            // Nothing to do when the app asked the system to pan the window instead. The keyboard's top on the
+            // screen comes from the view's top without the window's pan ({@link WindowGaps}): the pan moves the
+            // views, not the keyboard.
+            int[] at = new int[2], rootAt = new int[2];
             getLocationOnScreen(at);
+            getRootView().getLocationInWindow(rootAt);
             mounter.keyboard(ime > 0 && !systemPans()
-                    ? at[1] + getHeight() - Math.round(ime) : Integer.MAX_VALUE);
+                    ? at[1] - rootAt[1] + getHeight() - Math.round(ime) : Integer.MAX_VALUE);
         }
         // The host's own floating UI (setAdditionalSafeAreaInsets), on top of
         // the system bars'; the keyboard keeps measuring from the view's edge.
@@ -1328,6 +1337,22 @@ public class NshView extends FrameLayout {
         if (nav != null) nav.shaderFrame(pixels, width, height, replaces, overflow);
     }
 
+    private final android.graphics.Rect sightRect = new android.graphics.Rect();
+
+    /**
+     * Which of the shader views {@code ids} can be seen: shown, and not
+     * entirely clipped away by an ancestor (scrolled out of a scroll view).
+     * Called by libnsh on the UI thread during {@link Native#tick}.
+     */
+    boolean[] shadersInSight(int[] ids) {
+        boolean[] shown = new boolean[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            View v = mounter.view(ids[i]);
+            shown[i] = v != null && v.isShown() && v.getGlobalVisibleRect(sightRect);
+        }
+        return shown;
+    }
+
     /** A screen shader's frame where it replaces the surface. */
     @Override
     protected void dispatchDraw(android.graphics.Canvas canvas) {
@@ -1356,6 +1381,20 @@ public class NshView extends FrameLayout {
         main.post(() -> {
             if (handle != 0) Native.runMainThreadTasks(handle);
         });
+    }
+
+    /** {@code nsh::native_view}: the view of node {@code id}, or null. UI thread. */
+    View nativeView(int id) {
+        return mounter.view(id);
+    }
+
+    /**
+     * {@code nsh::presenting_activity}: the activity the view shows in, or null when it is in none that can show
+     * anything (finishing or destroyed). UI thread.
+     */
+    Activity presentingActivity() {
+        Activity activity = activity(getContext());
+        return activity == null || activity.isFinishing() || activity.isDestroyed() ? null : activity;
     }
 
     void reportError(String message) {
@@ -1459,27 +1498,25 @@ public class NshView extends FrameLayout {
     }
 
     /**
-     * Between the view and its window's edges (px: left, top, right, bottom). None before the window's first layout:
-     * the view's own frame is still the one it had in the window it was in before, if any (the activity made again
-     * for a configuration change), and the layout publishes the environment again ({@link #onLayout}).
+     * Between the view and its window's edges (px: left, top, right, bottom), without the window's pan ({@link
+     * WindowGaps}). None before the window's first layout: the view's own frame is still the one it had in the window
+     * it was in before, if any (the activity made again for a configuration change), and the layout publishes the
+     * environment again ({@link #onLayout}).
      */
     private int[] gaps() {
         View window = getRootView();
         if (window == this || window.getWidth() == 0 && window.getHeight() == 0) return new int[4];
-        int[] at = new int[2];
+        int[] at = new int[2], rootAt = new int[2];
         getLocationInWindow(at);
-        return new int[] {
-            at[0], at[1], window.getWidth() - at[0] - getWidth(), window.getHeight() - at[1] - getHeight(),
-        };
+        window.getLocationInWindow(rootAt);
+        return WindowGaps.of(at, getWidth(), getHeight(), rootAt, window.getWidth(), window.getHeight());
     }
 
     /** How far the system bars reach into this view from the top (0 when embedded below them). */
     private int topInset() {
         WindowInsets insets = getRootWindowInsets();
         if (insets == null) return 0;
-        int[] at = new int[2];
-        getLocationInWindow(at);
-        return Math.max(0, insets.getSystemWindowInsetTop() - at[1]);
+        return Math.max(0, insets.getSystemWindowInsetTop() - gaps()[1]);
     }
 
     /** Development: a status line over the app, or none. */

@@ -13,7 +13,7 @@
 //! - **Opening**: the root leaves the main window's modals
 //!   ([`crate::navigation::release`]) and becomes the content of the new
 //!   window, its size the root's (`set_root_size`). The window shows once a
-//!   batch laid out at that size is in ([`batch_applied`]), or after
+//!   batch laid out at that size is in ([`batch_applied`], [`laid_out`]), or after
 //!   [`FIRST_FRAME_MS`] if the engine is late, so it never flashes empty.
 //! - **Input** reaches the surface with the window's root as the root
 //!   events are picked in ([`crate::input::enter`]). A window under a
@@ -132,7 +132,10 @@ define_class!(
     /// there a press on the app's own views was lost. The key window hands such a press on to
     /// the content under it, so this window does too: what the title bar
     /// would only take to make the window key goes to the content's view at
-    /// that point, as do its drags and release.
+    /// that point, as do its drags and release. From macOS 27 the strip of
+    /// a hidden title bar over the content (the frame above its content
+    /// layout rectangle) needs it too, where AppKit hits the app's own view
+    /// and still gives the press only to a view that is a key stop.
     #[unsafe(super(NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = WindowIvars]
@@ -210,8 +213,11 @@ impl NshWindow {
     }
 
     /// The content's view under left press `event` when, in this window
-    /// that is not key, AppKit would give it to a view outside the content
-    /// that does not accept the first mouse (the title bar's toolbar).
+    /// that is not key, AppKit would not give it to the app's own view:
+    /// either a view outside the content that does not accept the first
+    /// mouse (a toolbar the title bar has), or, from macOS 27, the title
+    /// bar's strip over the content (a hidden title bar's), where AppKit
+    /// takes a press for the title bar's own unless its view is a key stop.
     fn title_bar_press_target(&self, event: &NSEvent) -> Option<Retained<NSView>> {
         if self.isKeyWindow() {
             return None;
@@ -219,12 +225,19 @@ impl NshWindow {
         let content = self.contentView()?;
         // SAFETY: a view's superview, read on the main thread.
         let frame = unsafe { content.superview() }?;
+        let at = event.locationInWindow();
         // The frame view's superview is none: it takes window points.
-        let hit = frame.hitTest(event.locationInWindow())?;
-        if hit.isDescendantOf(&content) || hit.acceptsFirstMouse(Some(event)) {
+        let hit = frame.hitTest(at)?;
+        if hit.isDescendantOf(&content) {
+            // The title bar is the frame above the content layout rectangle.
+            let layout = self.contentLayoutRect();
+            if at.y < layout.origin.y + layout.size.height {
+                return None;
+            }
+        } else if hit.acceptsFirstMouse(Some(event)) {
             return None;
         }
-        content.hitTest(frame.convertPoint_fromView(event.locationInWindow(), None))
+        content.hitTest(frame.convertPoint_fromView(at, None))
     }
 }
 
@@ -286,7 +299,7 @@ fn make_window(
         };
         Retained::into_super(Retained::into_super(panel))
     } else {
-        new_window(mtm, rect, style, focusable, false, false)
+        new_window(mtm, rect, style, focusable, false, in_background(mtm))
     };
     // SAFETY: the window is kept in `Surface::windows` until it goes.
     unsafe { window.setReleasedWhenClosed(false) };
@@ -440,7 +453,9 @@ pub(crate) struct AppWindow {
     /// It takes its parent's input while it shows.
     modal: bool,
     held: Held,
-    watch: Watch,
+    /// Shared, so a mode or a placement applies outside the borrow of the
+    /// surface's windows ([`with_watch`]).
+    watch: Rc<Watch>,
     /// The size last reported to the core.
     reported: Cell<Option<Size<Points>>>,
     /// The state last reported to the app.
@@ -587,7 +602,15 @@ impl Sight {
     /// Whether some of the window shows on a screen now: AppKit fires its
     /// views' display links only then ([`link_window`]).
     fn seen(self) -> bool {
-        self.shown && !self.minimized && self.on_screen && !self.occluded
+        self.placed() && !self.occluded
+    }
+
+    /// Whether the window is ordered in on a screen and not minimized: it
+    /// shows unless covered. Its occlusion may be reported late or not at
+    /// all (#3505), so its link may fire although the window server says
+    /// it is covered; a hidden window's never does.
+    fn placed(self) -> bool {
+        self.shown && !self.minimized && self.on_screen
     }
 }
 
@@ -641,7 +664,11 @@ struct LinkCandidate {
 /// follows now, so a new link is made only when needed, then any. While
 /// none shows, no link fires wherever it is made: it stays on the window
 /// it follows (the main window when that one closed), and moves when one
-/// shows again.
+/// shows again. Only, while the main window is not even placed (the
+/// hidden host of window model v2), one of the app's own that is placed
+/// but said to be covered goes before it: its occlusion may never be
+/// reported as visible although it shows (#3505), and a link of the
+/// hidden main window never fires.
 fn link_window<T>(
     main: Option<Sight>,
     own: impl IntoIterator<Item = (T, LinkCandidate)>,
@@ -649,8 +676,10 @@ fn link_window<T>(
     if main.is_some_and(Sight::seen) {
         return None;
     }
+    let main_placed = main.is_some_and(Sight::placed);
     // The best so far, by rank: 0 key and seen (taken at once), 1 followed
-    // now and seen, 2 seen, 3 followed now and out of sight.
+    // now and seen, 2 seen, 3 followed now and out of sight, 4 placed but
+    // said to be covered while the main window is not placed.
     let mut best: Option<(u8, T)> = None;
     for (window, c) in own {
         let rank = match (c.sight.seen(), c.key, c.current) {
@@ -658,6 +687,7 @@ fn link_window<T>(
             (true, false, true) => 1,
             (true, false, false) => 2,
             (false, _, true) => 3,
+            (false, _, false) if !main_placed && c.sight.placed() => 4,
             (false, _, false) => continue,
         };
         if best.as_ref().is_none_or(|(r, _)| rank < *r) {
@@ -763,14 +793,17 @@ pub(crate) fn window_of(surface: &Surface, id: NodeId) -> Option<Retained<NSWind
         .map(|w| w.window.clone())
 }
 
-/// `f` with the watch of window `id`.
+/// `f` with the watch of window `id`, outside the borrow of the surface's
+/// windows: a zoom or a full screen transition `f` starts resizes the
+/// window within the call, and that resize waits for the layout at the new
+/// size only while the windows are not borrowed ([`Surface::await_layout`]).
 pub(crate) fn with_watch<R>(
     surface: &Surface,
     id: NodeId,
     f: impl FnOnce(&Watch) -> R,
 ) -> Option<R> {
-    let windows = surface.windows.try_borrow().ok()?;
-    windows.get(&id).map(|w| f(&w.watch))
+    let watch = surface.windows.try_borrow().ok()?.get(&id)?.watch.clone();
+    Some(f(&watch))
 }
 
 /// `f` with the title bar of window `id` (the main window's for the root).
@@ -912,6 +945,9 @@ fn apply(
     if let Some(max) = a.max_size {
         window.setContentMaxSize(max.map_or(NSSize::new(f64::MAX, f64::MAX), ns_size));
     }
+    if let Some(ratio) = a.aspect_ratio {
+        set_aspect_ratio(window, ratio);
+    }
     if let Some(movable) = a.movable {
         window.setMovable(movable);
     }
@@ -958,7 +994,21 @@ fn apply(
         ));
     }
     if let Some(pointer) = a.pointer_events {
-        window.setIgnoresMouseEvents(pointer == WindowPointerEvents::None);
+        crate::input::set_ignores_mouse_events(
+            surface,
+            id,
+            window,
+            pointer == WindowPointerEvents::None,
+        );
+        // Not the window of a host the app is embedded in: it holds the
+        // host's own views too.
+        let own = id != ROOT_ID || surface.standalone.get();
+        crate::box_none::set(
+            surface,
+            id,
+            window,
+            own && pointer == WindowPointerEvents::BoxNone,
+        );
     }
     if let Some(shadow) = a.shadow {
         window.setHasShadow(shadow);
@@ -1167,6 +1217,27 @@ fn set_look(
 
 /// A request to window `id`.
 fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
+    // A mode or a placement asked for by a batch, which holds the mounter,
+    // waits for the main queue's next turn. Leaving full screen, AppKit
+    // resizes the window within `toggleFullScreen:`: in the batch, that
+    // resize could not wait for the layout at the windowed size
+    // (`Surface::await_layout`), and the shrink animation showed the full
+    // screen content (#3494). A zoom runs its animation's run loop within
+    // `zoom:` (#3175).
+    if matches!(
+        request,
+        WindowRequest::SetMode(_) | WindowRequest::SetPlacement(_)
+    ) && surface.mounter.try_borrow_mut().is_err()
+    {
+        let key = surface.key();
+        let request = request.clone();
+        DispatchQueue::main().exec_async(move || {
+            if let Some(surface) = Surface::with_key(key) {
+                self::request(&surface, id, &request);
+            }
+        });
+        return;
+    }
     let Some(window) = window_of(surface, id) else {
         return log::debug!("window: no window for {id}");
     };
@@ -1309,17 +1380,32 @@ fn show(surface: &Surface, id: NodeId, window: &NSWindow, focus: bool) {
     });
 }
 
+/// Whether a minimized key-capable window needs its restore and key steps
+/// separated. `makeKeyAndOrderFront:` combines them into an AppKit transaction
+/// that can produce stepped Dock frames for a large native window.
+fn direct_restore(minimized: bool, key: bool, can_become_key: bool) -> bool {
+    minimized && key && can_become_key
+}
+
 /// Orders `window` front: the app activates first when it may (ordering a
 /// window front in an inactive app leaves it behind the front app's), the
 /// window becomes key when it may.
 fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, focus: bool) {
     let app = NSApplication::sharedApplication(surface.mtm);
-    if focus && window.isMiniaturized() {
+    let minimized = window.isMiniaturized();
+    let can_become_key = window.canBecomeKeyWindow();
+    let direct = direct_restore(minimized, key, can_become_key);
+    if focus && minimized && !direct {
         window.deminiaturize(None);
     }
     activation(app.isActive(), in_background(surface.mtm), activate, focus).apply(&app);
-    if key && window.canBecomeKeyWindow() {
-        window.makeKeyAndOrderFront(None);
+    if key && can_become_key {
+        if direct {
+            window.deminiaturize(None);
+            window.makeKeyWindow();
+        } else {
+            window.makeKeyAndOrderFront(None);
+        }
         became_key(surface, window);
     } else {
         window.orderFront(None);
@@ -1329,6 +1415,7 @@ fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, 
         // shows (a test's app never activates).
         window.orderFrontRegardless();
     }
+    crate::box_none::shown(window);
 }
 
 /// How [`order_front`] activates the app (and [`panel_window`], for an
@@ -1516,7 +1603,7 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             parent,
             modal: options.modal && parent.is_some(),
             held,
-            watch: Watch::default(),
+            watch: Rc::default(),
             reported: Cell::new(None),
             state: Cell::new(None),
             title_bar_area: Cell::new(None),
@@ -1644,6 +1731,7 @@ fn opening_position(
 /// A batch was applied: the windows waiting for their first frame show
 /// once one laid out at their size is in.
 pub(crate) fn batch_applied(surface: &Surface) {
+    crate::box_none::batch_applied(surface);
     let ready: Vec<NodeId> = {
         let Ok(windows) = surface.windows.try_borrow() else {
             return;
@@ -1662,6 +1750,28 @@ pub(crate) fn batch_applied(surface: &Surface) {
     };
     for id in ready {
         first_frame(surface, id);
+    }
+}
+
+/// The engine laid root `id` out at `size`, and the batch that came of it
+/// was applied: a window waiting for its first frame at that size has it,
+/// even when its content was in the commit that opened it and nothing
+/// changed since (no batch follows to show it). Shown on the next turn of
+/// the run loop: this may run while a resize waits for its layout
+/// ([`Surface::await_layout`]).
+pub(crate) fn laid_out(surface: &Surface, id: NodeId, size: Size<Points>) {
+    let ready = surface.windows.try_borrow().is_ok_and(|windows| {
+        windows.get(&id).is_some_and(|w| {
+            matches!(w.showing.get(), Showing::Waiting(_)) && w.reported.get() == Some(size)
+        })
+    });
+    if ready {
+        let key = surface.key();
+        crate::surface::after(0, move || {
+            if let Some(surface) = Surface::with_key(key) {
+                first_frame(&surface, id);
+            }
+        });
     }
 }
 
@@ -1695,7 +1805,7 @@ fn first_frame(surface: &Surface, id: NodeId) {
 }
 
 /// Whether a window of the app's own is still opening, hidden until its
-/// first frame ([`batch_applied`], or [`FIRST_FRAME_MS`] after it opened):
+/// first frame ([`batch_applied`], [`laid_out`], or [`FIRST_FRAME_MS`] after it opened):
 /// AppKit gives it no mouse events until it shows, so the test agent waits
 /// for it (`nsh_testing::agent::Native::opening`).
 #[cfg(feature = "dev")]
@@ -1922,16 +2032,35 @@ thread_local! {
     /// no window of an app that never activates key, so the app keeps
     /// which one would be, the one the test agent's keys go to.
     static BACKGROUND_KEY: RefCell<Option<objc2::rc::Weak<NSWindow>>> = const { RefCell::new(None) };
+    /// Whether the app runs in the background ([`in_background`]), once
+    /// known: told by [`set_activation_policy`] or asked of AppKit once.
+    static BACKGROUND: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Whether the app runs in the background: it never activates, and AppKit
-/// gives none of its windows the keyboard. Costly: AppKit asks Launch
-/// Services for the policy on every call (a round trip to another process,
-/// 0.5 ms and more), so checks that run per batch ask it last, after
-/// [`background_key`] (only ever set in such an app).
+/// gives none of its windows the keyboard. AppKit asks Launch Services for
+/// the policy on every call (a round trip to another process, 0.5 ms and
+/// more): a background app's display link asked it on every frame
+/// ([`is_key`], from [`link_root`]), so it is asked once and kept. Only
+/// [`crate::run_app`] makes an app Prohibited, and it says so
+/// ([`set_activation_policy`]).
 fn in_background(mtm: MainThreadMarker) -> bool {
-    NSApplication::sharedApplication(mtm).activationPolicy()
-        == objc2_app_kit::NSApplicationActivationPolicy::Prohibited
+    BACKGROUND.with(|b| {
+        *b.get().get_or_insert_with(|| {
+            NSApplication::sharedApplication(mtm).activationPolicy()
+                == objc2_app_kit::NSApplicationActivationPolicy::Prohibited
+        })
+    })
+}
+
+/// The app was given an activation policy: it runs in the background when
+/// that is `Prohibited` ([`in_background`]).
+pub(crate) fn set_activation_policy(policy: objc2_app_kit::NSApplicationActivationPolicy) {
+    BACKGROUND.with(|b| {
+        b.set(Some(
+            policy == objc2_app_kit::NSApplicationActivationPolicy::Prohibited,
+        ))
+    });
 }
 
 fn background_key() -> Option<Retained<NSWindow>> {
@@ -2246,6 +2375,7 @@ pub(crate) fn close_all(surface: &Surface) {
 }
 
 fn close(w: AppWindow) {
+    crate::box_none::forget(&w.window);
     w.watch.stop();
     w.view.set_window_of(std::rc::Weak::new());
     w.view.ns().unregisterDraggedTypes();
@@ -2388,6 +2518,19 @@ fn ns_color(color: nsh_core::Color) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(f(24), f(16), f(8), f(0))
 }
 
+/// Keeps the user's resizes of `window`'s content at `ratio` (width /
+/// height), or lets them free (`None`). AppKit holds one of the content's
+/// aspect ratio and its resize increments: the later set wins, so
+/// increments of one point clear the ratio.
+fn set_aspect_ratio(window: &NSWindow, ratio: Option<f32>) {
+    match ratio {
+        Some(r) if r.is_finite() && r > 0.0 => {
+            window.setContentAspectRatio(NSSize::new(f64::from(r), 1.0))
+        }
+        _ => window.setContentResizeIncrements(NSSize::new(1.0, 1.0)),
+    }
+}
+
 fn ns_size(size: Size<Points>) -> NSSize {
     NSSize::new(
         f64::from(size.width.0.max(1.0)),
@@ -2477,6 +2620,24 @@ define_class!(
                 });
             }
             Bool::YES
+        }
+
+        // No notification says so: only the delegate hears that a full
+        // screen transition failed (`crate::window_state`).
+        #[unsafe(method(windowDidFailToEnterFullScreen:))]
+        fn window_did_fail_to_enter_full_screen(&self, _window: &NSWindow) {
+            let (key, id) = *self.ivars();
+            if let Some(surface) = Surface::with_key(key) {
+                crate::window_state::failed_to_enter_full_screen(&surface, Target::Own(id));
+            }
+        }
+
+        #[unsafe(method(windowDidFailToExitFullScreen:))]
+        fn window_did_fail_to_exit_full_screen(&self, _window: &NSWindow) {
+            let (key, id) = *self.ivars();
+            if let Some(surface) = Surface::with_key(key) {
+                crate::window_state::failed_to_leave_full_screen(&surface, Target::Own(id));
+            }
         }
 
         #[unsafe(method(windowDidResignKey:))]
@@ -2770,6 +2931,14 @@ mod tests {
     }
 
     #[test]
+    fn minimized_key_windows_restore_before_becoming_key() {
+        assert!(direct_restore(true, true, true));
+        assert!(!direct_restore(false, true, true));
+        assert!(!direct_restore(true, false, true));
+        assert!(!direct_restore(true, true, false));
+    }
+
+    #[test]
     fn panels_are_sheets_of_windows_in_sight_else_shown_alone() {
         let seen = Sight {
             shown: true,
@@ -2936,6 +3105,78 @@ mod tests {
             // ...or on the main window, as when the one it followed closed.
             assert_eq!(link_window(main, [("a", own(hidden, true, false))]), None);
             assert_eq!(link_window::<&str>(main, []), None);
+        }
+        // The main window placed but covered: a covered window of the
+        // app's own does not take its place.
+        assert_eq!(
+            link_window(Some(covered), [("a", own(covered, true, false))]),
+            None
+        );
+    }
+
+    /// A window whose occlusion is never reported as visible although it
+    /// shows (#3505): while the main window is not even placed (the hidden
+    /// host of window model v2), the link follows it, not the main window,
+    /// whose link never fires.
+    #[test]
+    fn the_link_leaves_a_hidden_main_window_for_a_placed_one() {
+        let seen = Sight {
+            shown: true,
+            minimized: false,
+            on_screen: true,
+            occluded: false,
+        };
+        let covered = Sight {
+            occluded: true,
+            ..seen
+        };
+        let hidden = Sight {
+            shown: false,
+            occluded: true,
+            ..seen
+        };
+        let minimized = Sight {
+            minimized: true,
+            occluded: true,
+            ..seen
+        };
+        let own = |sight, key, current| LinkCandidate {
+            sight,
+            key,
+            current,
+        };
+        for main in [Some(hidden), Some(minimized), None] {
+            assert_eq!(
+                link_window(main, [("a", own(covered, false, false))]),
+                Some("a")
+            );
+            // One that shows, or the one followed now, still goes first.
+            assert_eq!(
+                link_window(
+                    main,
+                    [
+                        ("a", own(covered, true, false)),
+                        ("b", own(seen, false, false))
+                    ]
+                ),
+                Some("b")
+            );
+            assert_eq!(
+                link_window(
+                    main,
+                    [
+                        ("a", own(covered, true, false)),
+                        ("b", own(hidden, false, true))
+                    ]
+                ),
+                Some("b")
+            );
+            // A hidden or minimized one is still passed over.
+            assert_eq!(link_window(main, [("a", own(hidden, false, false))]), None);
+            assert_eq!(
+                link_window(main, [("a", own(minimized, false, false))]),
+                None
+            );
         }
     }
 }

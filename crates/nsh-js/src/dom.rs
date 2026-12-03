@@ -494,6 +494,14 @@ pub(crate) const NODE_METHODS: &[(&str, c_int, &str, &str)] = &[
         ),
     ),
     (
+        "selectAll",
+        0,
+        decl!("(): void"),
+        decl!(
+            "Selects all the text of the `selectable` view this view is or is inside, as the selection menu's Select All does: the texts are highlighted (on phones with the handles and the edit menu) and the selectable view hears `onSelectionChange`."
+        ),
+    ),
+    (
         "setSelection",
         2,
         decl!("(start: number, end?: number): void"),
@@ -1081,7 +1089,7 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
             // Not the op queue: a finalizer may run while it is borrowed.
             d.shared.releases.borrow_mut().push(data.id);
         }
-        // Trailing header bar handlers live as long as the page, a
+        // Header bar handlers live as long as the page, a
         // selection menu's as long as its view.
         if data.tag == Some(Tag::Screen) || data.selection_menu {
             crate::desktop::clear_header_rt(rt, data.id);
@@ -1571,8 +1579,8 @@ fn set_prop(
         unsafe { (*p).selection_menu = true };
         return crate::desktop::set_selection_menu(cx, id, value);
     }
-    if name == "headerRightItems" {
-        return crate::desktop::set_header_right_items(cx, id, value);
+    if name == "headerLeftItems" || name == "headerRightItems" {
+        return crate::desktop::set_header_items(cx, id, name == "headerLeftItems", value);
     }
     if let Some(prop) = nsh_core::js::host::style_patch_prop(name) {
         let prop = prop(part_style(cx, name, value)?);
@@ -4460,6 +4468,11 @@ pub(crate) const RT_EXPORTS: &[crate::modules::Item] = &[
     ("font", Export::Function(font, 2), Ts::Internal),
     ("metaUrl", Export::Function(meta_url, 1), Ts::Internal),
     ("ref", Export::Function(ref_, 3), Ts::Internal),
+    (
+        "target",
+        Export::Function(crate::env::set_target, 1),
+        Ts::Internal,
+    ),
 ];
 
 /// `metaUrl(path)`: what `import.meta.url` of the app's module `path`

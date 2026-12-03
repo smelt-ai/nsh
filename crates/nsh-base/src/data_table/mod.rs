@@ -1,6 +1,6 @@
 //! `DataTable`: a table of rows and columns (`nsh/base`) that scrolls both
 //! ways over any number of either, selecting rows, columns or cells, with
-//! columns that resize, move, sort and stay fixed. `docs/dev/data-table.md`
+//! columns that hide, resize, move, sort and stay fixed. `docs/dev/data-table.md`
 //! has the design.
 
 mod axis;
@@ -151,6 +151,12 @@ pub struct DataTableColumn {
     /// select.
     #[prop(skip_none)]
     pub selectable: Option<bool>,
+    /// It is not shown (default false): no title, cells or width, and no
+    /// part in selection. Its `key`, width and place stay, so showing it
+    /// again restores them. Group `span`s count the columns shown, so hide
+    /// a column from its group's span too.
+    #[prop(default)]
+    pub hidden: bool,
     /// Classes of its cells, after the `cell` part's (paddings and
     /// alignment of one column, for instance).
     #[prop(skip_none)]
@@ -190,7 +196,57 @@ pub struct DataTableSort {
     pub direction: DataTableSortDirection,
 }
 
-/// What is selected: a row alone, a column alone, or a cell (both). Rows
+/// The data indexes of a cell. Columns keep their definition indexes when moved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, JsObject)]
+#[non_exhaustive]
+pub struct DataTableCellPosition {
+    /// The zero-based data row.
+    pub row: u32,
+    /// The zero-based index in `columns`.
+    pub column: u32,
+}
+
+impl DataTableCellPosition {
+    /// Makes a position from a data row and a column definition index.
+    pub fn new(row: u32, column: u32) -> Self {
+        Self { row, column }
+    }
+}
+
+/// A rectangular selection between two cells, including both endpoints.
+/// Between the endpoints, columns follow their order on screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, JsObject)]
+#[non_exhaustive]
+pub struct DataTableCellRange {
+    /// The cell where selection began.
+    pub start: DataTableCellPosition,
+    /// The cell where selection ends.
+    pub end: DataTableCellPosition,
+    /// The active, unfilled cell within the range. Defaults to `start`.
+    #[prop(skip_none)]
+    pub active: Option<DataTableCellPosition>,
+}
+
+impl DataTableCellRange {
+    /// Makes a range with its start as the active cell.
+    pub fn new(start: DataTableCellPosition, end: DataTableCellPosition) -> Self {
+        Self {
+            start,
+            end,
+            active: None,
+        }
+    }
+
+    pub(crate) fn active_cell(self) -> DataTableCellPosition {
+        self.active.unwrap_or(self.start)
+    }
+
+    pub(crate) fn rows(self) -> std::ops::RangeInclusive<u32> {
+        self.start.row.min(self.end.row)..=self.start.row.max(self.end.row)
+    }
+}
+
+/// What is selected: a row alone, a column alone, a cell or a cell range. Rows
 /// count from 0 in the data; a column is its index among the `columns`
 /// (whatever order the user moved them to).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, JsObject)]
@@ -202,6 +258,9 @@ pub struct DataTableSelection {
     /// The selected column.
     #[prop(skip_none)]
     pub column: Option<u32>,
+    /// A rectangle of selected cells. When present, `row` and `column` report its active cell.
+    #[prop(skip_none)]
+    pub range: Option<DataTableCellRange>,
 }
 
 /// A range of rows or columns, `start` up to but not including `end`.
@@ -371,10 +430,10 @@ pub struct DataTableDump {
 /// app keeps a selection of several rows, cells or columns itself
 /// (`selectOnModifierPress`, `onRowPress`, `onColumnPress`, `cellClasses`).
 /// Columns resize, move, stay fixed at the left and sort (the app sorts:
-/// `sort`, `onSortChange`), titles can sit under group
-/// labels, and a cell or a title can be drawn by the app (`renderCell`,
-/// `renderHeaderCell`). The table supplies layout and alignment; the app
-/// styles its parts (`classes`, `styles`).
+/// `sort`, `onSortChange`), a column can be hidden (`hidden`) and titles can
+/// sit under group labels, and a cell or a title can be drawn by the app
+/// (`renderCell`, `renderHeaderCell`). The table supplies layout and
+/// alignment; the app styles its parts (`classes`, `styles`).
 #[derive(Clone, Copy, PartialEq, Props)]
 #[props(generic)]
 pub struct DataTableProps {
@@ -432,6 +491,9 @@ pub struct DataTableProps {
     /// its row (when `rowSelectable`).
     #[prop(default)]
     pub cell_selectable: Prop<bool>,
+    /// With `cellSelectable`, mouse drags and Shift-presses select a rectangle of cells.
+    #[prop(default)]
+    pub cell_range_selectable: Prop<bool>,
     /// Whether a press with Shift or the platform's secondary modifier
     /// (Command on Apple platforms, Control elsewhere) held selects, as a
     /// press without it does (default true): a row, a cell or a title. An

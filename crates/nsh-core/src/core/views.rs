@@ -23,7 +23,7 @@ use super::{
 use crate::{
     NodeId, Op, Tag, TextEngine,
     element::{
-        Attrs, BoundListConfig, ElNode, ListConfig, SharedString, StyleRefinement,
+        Attrs, BoundListConfig, ElNode, ListConfig, Owner, SharedString, StyleRefinement,
         builder::BoundAttrs,
         flow::{Region, RegionElement},
         reactive::render_effect,
@@ -56,7 +56,11 @@ pub(super) enum Patch {
         elements: Vec<RegionElement>,
     },
     /// A list's layout, its bound parts read again.
-    Layout { list: NodeId, config: ListConfig },
+    Layout {
+        list: NodeId,
+        binding: Owner,
+        config: ListConfig,
+    },
     /// The styles a view gives a nested component (its host), the bound
     /// parts read again.
     Nested {
@@ -69,6 +73,7 @@ pub(super) enum Patch {
     /// A list's rows, its bound count or keys read again.
     Rows {
         list: NodeId,
+        binding: Owner,
         count: u32,
         keys: Option<Rc<[u64]>>,
     },
@@ -328,7 +333,11 @@ impl<M: TextEngine> Core<M> {
                 part(&mut config);
             }
             runs.run(config, |config| {
-                patches.borrow_mut().push(Patch::Layout { list, config });
+                patches.borrow_mut().push(Patch::Layout {
+                    list,
+                    binding: Owner::current(),
+                    config,
+                });
             });
         });
         let config = first.take().unwrap_or(base);
@@ -387,7 +396,8 @@ impl<M: TextEngine> Core<M> {
         match e.part {
             Part::Region(region) => self.region_nodes(region),
             Part::Fill(_) => e.children.iter().flat_map(|c| self.placed(c)).collect(),
-            Part::Filled(_) => Vec::new(),
+            // Shown by a nested component's root, not put in a parent.
+            Part::Filled(_) | Part::Tooltip => Vec::new(),
             _ => vec![e.id],
         }
     }
@@ -411,7 +421,7 @@ impl<M: TextEngine> Core<M> {
                 .and_then(|f| self.fill_nodes(f).first().copied()),
             Part::Region(region) => self.first_node(region),
             // A slot's: placed by the nested view where it places it.
-            Part::Fill(_) => None,
+            Part::Fill(_) | Part::Tooltip => None,
             _ => (e.id != 0).then_some(e.id),
         }
     }
@@ -510,7 +520,17 @@ impl<M: TextEngine> Core<M> {
         }
         match patch {
             Patch::Region { region, elements } => self.reconcile_region(region, elements),
-            Patch::Rows { list, count, keys } => self.set_list_rows(list, count, keys),
+            Patch::Rows {
+                list,
+                binding,
+                count,
+                keys,
+            } => {
+                // The list node can outlive the binding that queued these rows.
+                if binding.is_live() {
+                    self.set_list_rows(list, count, keys);
+                }
+            }
             Patch::NestedAttrs { host, attrs } => {
                 if self.is_host(host) {
                     self.set_given(host, *attrs);
@@ -522,7 +542,14 @@ impl<M: TextEngine> Core<M> {
                     self.set_user(host, user);
                 }
             }
-            Patch::Layout { list, config } => {
+            Patch::Layout {
+                list,
+                binding,
+                config,
+            } => {
+                if !binding.is_live() {
+                    return;
+                }
                 let Some(old) = self.components.list_layouts.get_mut(&list) else {
                     return;
                 };
@@ -585,10 +612,10 @@ impl<M: TextEngine> Core<M> {
                     Some(cx) => {
                         let mut old = old;
                         old.set_insets(inst.root_insets_applied);
-                        let old = super::components::with_test_id(old, &inst.root_test_id_applied);
+                        let old = super::components::with_host(old, &inst.root_host_applied);
                         let attrs = cx.over(attrs);
                         inst.root_insets_applied = attrs.insets();
-                        inst.root_test_id_applied = super::components::test_id_of(&attrs);
+                        inst.root_host_applied = cx.host.clone();
                         (attrs, old)
                     }
                     None => (attrs, old),
@@ -843,6 +870,7 @@ impl<M: TextEngine> Core<M> {
     /// and its slot prop follows whether there are any.
     fn refill(&mut self, nested: NodeId, name: &'static str) {
         self.components.mark(nested);
+        self.join_fill(nested, name, None);
         self.place_fill(nested, name);
     }
 

@@ -72,6 +72,10 @@ pub struct WebProps {
     /// backend checks its navigations with
     /// [`Access::allows_webview_with`](crate::access::Access::allows_webview_with).
     pub allow_origin: Option<crate::access::WebOrigin>,
+    /// The hosts this web view may show, narrower than the app's grant
+    /// (`allowNavigation`; none: not narrowed). Checked with
+    /// [`Access::allows_webview_in`](crate::access::Access::allows_webview_in).
+    pub allow_navigation: Option<crate::access::WebHosts>,
     /// Script run after each page loads.
     pub injected_js: Option<Arc<str>>,
     /// Script run before each page's own scripts.
@@ -110,6 +114,7 @@ impl Default for WebProps {
             src: None,
             base_url: None,
             allow_origin: None,
+            allow_navigation: None,
             injected_js: None,
             injected_js_before: None,
             user_agent: None,
@@ -150,6 +155,9 @@ pub enum AudioSession {
 pub struct VideoProps {
     /// The video's URL (or `asset:/` URI).
     pub source: Option<Arc<str>>,
+    /// An image (URL or `asset:/` URI) shown while the video loads, until
+    /// its first frame is ready.
+    pub poster: Option<Arc<str>>,
     /// What its sound does to the rest of the device's audio.
     pub audio_session: AudioSession,
     /// Paused.
@@ -174,6 +182,7 @@ impl Default for VideoProps {
     fn default() -> Self {
         Self {
             source: None,
+            poster: None,
             audio_session: AudioSession::default(),
             paused: false,
             muted: false,
@@ -389,20 +398,22 @@ fn nearest(points: &[f32], to: f32) -> Option<f32> {
         .min_by(|a, b| (a - to).abs().total_cmp(&(b - to).abs()))
 }
 
-/// A list cell that sticks to the start of the viewport (or the list's
-/// sticky offset from it): at scroll offset `offset` (along the main axis)
-/// it shows `clamp(offset - start, 0, end - start)` past where it is laid
-/// out.
+/// A sticky cell that sticks to the start of the viewport (or the list's
+/// sticky offset from it), or, when `end` is before `start`, to its end less
+/// the inset: at scroll offset `offset` (along the main axis) it shows
+/// `offset - start` past where it is laid out, clamped between 0 and
+/// `end - start`, or between `end - start` and 0.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[non_exhaustive]
 pub struct StickyCell {
     /// The cell.
     pub cell: NodeId,
     /// The scroll offset from which it moves with the scroll: its position
-    /// in the content less the list's sticky offset.
+    /// in the content less the list's sticky offset, or its position plus
+    /// its size and inset less the viewport for an end inset.
     pub start: Points,
     /// The scroll offset at which the next sticky cell pushes it out (may be
-    /// infinite).
+    /// infinite), or where its containing block starts for an end inset.
     pub end: Points,
     /// An animated value added to the scroll offset: it sticks that much
     /// further from the viewport's start (below a header that moves), at
@@ -484,6 +495,9 @@ pub struct ScreenConfig {
     /// non-empty list wins over `right_system_item` / `right_symbol` and
     /// leaves `right`'s view out of the iOS bar. Empty is unset.
     pub right_items: Vec<crate::HeaderItem>,
+    /// As `right_items`, the leading bar buttons (`ios={{ headerLeftItems
+    /// }}`), over `left_system_item` / `left_symbol` and `left`'s view.
+    pub left_items: Vec<crate::HeaderItem>,
     /// Custom title view.
     pub title_view: Option<NodeId>,
     /// The app's header (`header`): on a platform without a native header
@@ -523,6 +537,7 @@ impl Default for ScreenConfig {
             left_system_item: None,
             left_symbol: None,
             right_items: Vec::new(),
+            left_items: Vec::new(),
             title_view: None,
             header_view: None,
             header_height: Points::ZERO,
@@ -989,6 +1004,17 @@ pub enum MountItem {
         /// The program and its uniforms.
         layer: Option<Arc<crate::shader::ShaderLayer>>,
     },
+    /// The renderer of a GPU view (`None`: none, or a name no UI set
+    /// registered: it draws nothing), sent after its `Create` and when it
+    /// changes. Its own props come as [`MountItem::ComponentProps`] and
+    /// [`MountItem::ComponentPropSlots`], as a native component's
+    /// ([`crate::gpu`]).
+    GpuView {
+        /// The view.
+        id: NodeId,
+        /// What makes its renderer.
+        source: Option<crate::gpu::GpuSource>,
+    },
     /// A shader transition starts: its `value` changed. It comes first in
     /// its batch, so the platform takes the picture of what the view (the
     /// surface, for a screen transition) shows before the batch's other
@@ -1163,6 +1189,7 @@ impl MountItem {
             | M::ScrollContent { id, .. }
             | M::Canvas { id, .. }
             | M::Shader { id, .. }
+            | M::GpuView { id, .. }
             | M::ViewProps { id, .. }
             | M::Input { id, .. }
             | M::InputValue { id, .. }

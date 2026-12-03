@@ -199,8 +199,9 @@ pub(crate) struct Joined {
 }
 
 /// The files of `text`, a unified diff, joined; `language` (the prop) is
-/// every file's language, else each file's path decides its own.
-pub(crate) fn join(text: &str, language: Option<&str>) -> Joined {
+/// every file's language, else each file's path decides its own; with
+/// `ignore_whitespace`, changes only in whitespace are unchanged.
+pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) -> Joined {
     let files = match patch::parse_patch(text) {
         Ok(files) => files,
         Err(e) => {
@@ -213,7 +214,7 @@ pub(crate) fn join(text: &str, language: Option<&str>) -> Joined {
     let (mut old_at, mut new_at, mut header_at) = (0, 0, 0);
     for (index, file) in files.iter().enumerate() {
         let (old, new, firsts) = file.texts();
-        let model = DiffModel::compute(&old, &new);
+        let model = DiffModel::compute_with(&old, &new, ignore_whitespace);
         let mut headers = Vec::with_capacity(file.hunks.len());
         let places = file.hunks.iter().zip(firsts).zip(file.text_starts());
         for ((hunk, (old_first, new_first)), (old_line, new_line)) in places {
@@ -614,7 +615,7 @@ Binary files a/logo.png and b/logo.png differ
     #[test]
     fn a_hunk_s_patch_is_its_file_s_header_and_its_lines() {
         let mut files = Files::default();
-        files.set(join(PATCH, None).sections);
+        files.set(join(PATCH, None, false).sections);
         assert_eq!(
             files.hunk_patch(PATCH, 1).unwrap(),
             "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -20,2 +20,3 @@ fn b\n x\n+y\n z\n"
@@ -634,7 +635,7 @@ Binary files a/logo.png and b/logo.png differ
     fn a_hunk_s_patch_keeps_its_carriage_returns_and_ends_with_a_line_break() {
         let patch = "--- a/w.txt\r\n+++ b/w.txt\r\n@@ -1 +1 @@\r\n-a\r\n+b\r";
         let mut files = Files::default();
-        files.set(join(patch, None).sections);
+        files.set(join(patch, None, false).sections);
         assert_eq!(
             files.hunk_patch(patch, 0).unwrap(),
             "--- a/w.txt\r\n+++ b/w.txt\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n"
@@ -644,7 +645,7 @@ Binary files a/logo.png and b/logo.png differ
     #[test]
     fn a_joined_line_is_in_the_file_whose_lines_it_is() {
         let mut files = Files::default();
-        files.set(join(PATCH, None).sections);
+        files.set(join(PATCH, None, false).sections);
         let of = |old, line| {
             files
                 .file_of_line(old, line)
@@ -661,7 +662,7 @@ Binary files a/logo.png and b/logo.png differ
 
     #[test]
     fn files_join_with_their_lines_and_hunks_in_order() {
-        let joined = join(PATCH, None);
+        let joined = join(PATCH, None, false);
         assert_eq!(joined.sections.len(), 3);
         // a.rs: 5 old lines (3 + 2), 6 new; c.txt: 2 old, 1 new (its last
         // line given a line break in the joined text).
@@ -705,7 +706,7 @@ Binary files a/logo.png and b/logo.png differ
 
     #[test]
     fn rows_put_each_file_under_its_header_and_collapse() {
-        let joined = join(PATCH, None);
+        let joined = join(PATCH, None, false);
         let mut files = Files::default();
         files.set(joined.sections);
         let rows = files.rows(Layout::Unified, true);
@@ -755,19 +756,19 @@ Binary files a/logo.png and b/logo.png differ
     #[test]
     fn collapsed_files_stay_collapsed_while_the_patch_has_them() {
         let mut files = Files::default();
-        files.set(join(PATCH, None).sections);
+        files.set(join(PATCH, None, false).sections);
         files.set_collapsed("c.txt", Some(true));
-        files.set(join(PATCH, None).sections);
+        files.set(join(PATCH, None, false).sections);
         assert!(files.list()[1].collapsed);
         let one = "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b\n";
-        files.set(join(one, None).sections);
-        files.set(join(PATCH, None).sections);
+        files.set(join(one, None, false).sections);
+        files.set(join(PATCH, None, false).sections);
         assert!(!files.list()[1].collapsed);
     }
 
     #[test]
     fn hunks_are_given_back_in_their_files() {
-        let joined = join(PATCH, None);
+        let joined = join(PATCH, None, false);
         let mut files = Files::default();
         files.set(joined.sections);
         let mut hunks: Vec<DiffHunk> = joined
@@ -808,7 +809,7 @@ Binary files a/logo.png and b/logo.png differ
 
     #[test]
     fn a_bad_patch_has_no_files() {
-        let joined = join("@@ -1,2 +1,2 @@\n-a\n", None);
+        let joined = join("@@ -1,2 +1,2 @@\n-a\n", None, false);
         assert!(joined.sections.is_empty() && joined.old.is_empty());
     }
 }

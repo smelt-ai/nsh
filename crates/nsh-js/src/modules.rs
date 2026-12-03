@@ -116,6 +116,7 @@ pub(crate) struct NativeModule {
 const NSH: &[Item] = &[
     crate::env::TOKEN_EXPORT,
     crate::env::SET_THEME_EXPORT,
+    crate::env::SET_SNAP_TO_WINDOW_MARGIN_EXPORT,
     crate::env::APP_INFO_EXPORT,
     (
         "signal",
@@ -482,7 +483,7 @@ pub(crate) const MODULES: &[NativeModule] = &[
         exports: crate::i18n::EXPORTS,
         also: &[],
         moved_to: None,
-        types: "",
+        types: decl!(crate::i18n::TYPES),
     },
     NativeModule {
         name: "nsh/mobile",

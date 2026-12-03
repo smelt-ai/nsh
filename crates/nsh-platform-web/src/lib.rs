@@ -132,12 +132,18 @@ pub fn add_ui_set(set: Registry) {
 }
 
 /// The UI sets engines serve: [`set_ui_sets`]'s, else `nsh/base`'s parts
-/// and the app's sets their gates added ([`add_ui_set`]).
+/// and the app's sets their gates added ([`add_ui_set`]). A Rust app's
+/// runtime (feature `rust-parts`) has no `nsh/base` default: `rust_app!`
+/// sets its sets before the page can start it, and a default would keep
+/// parts of `nsh/base` the app never uses in its module.
 fn ui_sets() -> Vec<Registry> {
     UI_SETS
         .with(|s| s.borrow().clone())
         .map(with_gated_parts)
         .unwrap_or_else(|| {
+            #[cfg(feature = "rust-parts")]
+            let mut sets = Vec::new();
+            #[cfg(not(feature = "rust-parts"))]
             let mut sets = vec![base_set()];
             APP_SETS.with(|a| sets.extend(a.borrow().iter().cloned()));
             sets
@@ -289,8 +295,8 @@ pub extern "C" fn nsh_feature_math() {
 
 /// `nsh/base` in the lite runtime (feature `base-full` off): its controls
 /// (the core and the parts split from it), so the larger parts' code stays
-/// out of the module.
-#[cfg(not(feature = "base-full"))]
+/// out of the module. A Rust app's runtime (`rust-parts`) has none.
+#[cfg(not(any(feature = "base-full", feature = "rust-parts")))]
 fn base_set() -> Registry {
     use nsh_base::parts::{self, Part};
     nsh_base::registry_of([
@@ -541,7 +547,7 @@ fn page() -> Environment {
 /// `network()`, from `navigator.onLine` and `navigator.connection`),
 /// `host` (the page answers `nsh/host` calls:
 /// `createPlayer`'s `host`), `screenColor` (the browser has an
-/// `EyeDropper`), `share` (the browser has `navigator.share`) and `shaders` (`false` once a shader view found no
+/// `EyeDropper`) and `shaders` (`false` once a shader view found no
 /// WebGL 2); missing keys keep their value. Called before the app starts
 /// and on every change; the idiom and `host` are the ones at start, as on every
 /// platform. Returns the pump delay.
@@ -652,7 +658,6 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
     }
     env.screen_color = flag("screenColor").unwrap_or(env.screen_color);
     env.clipboard_write_result = flag("clipboardWriteResult").unwrap_or(env.clipboard_write_result);
-    env.share = flag("share").unwrap_or(env.share);
     env.notifications = flag("notifications").unwrap_or(env.notifications);
     env.audio = flag("audio").unwrap_or(env.audio);
     env.shaders = flag("shaders").unwrap_or(env.shaders);
@@ -673,13 +678,14 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.network = env.network;
         e.screen_color = env.screen_color;
         e.clipboard_write_result = env.clipboard_write_result;
-        e.share = env.share;
         e.notifications = env.notifications;
         e.audio = env.audio;
         e.shaders = env.shaders;
         app.control.set_environment(app.environment);
-        // The DOM draws emoji as wide as the pixel ratio makes them.
-        if rescaled && app.text.emoji_measured() {
+        // Text is measured as the DOM draws it at the pixel ratio
+        // (`measureWidth` in `nsh.js`): a hinted font's widths and emoji
+        // change with it.
+        if rescaled {
             app.text.clear_caches();
             app.control.fonts_changed();
         }
@@ -1611,7 +1617,8 @@ pub unsafe extern "C" fn nsh_canvas_image(
 }
 
 /// Touches, as JSON `{ phase, time, points: [{ id, target, path, pageX,
-/// pageY, x, y, changed, pointerType, pressure, tiltX, tiltY }] }` (`phase`: 0 start, 1 move, 2 end, 3
+/// pageY, x, y, changed, pointerType, pressure, tiltX, tiltY, eraser, barrel, coalesced: [{
+/// pageX, pageY, pressure, tiltX, tiltY, time }] }] }` (`phase`: 0 start, 1 move, 2 end, 3
 /// cancel).
 ///
 /// # Safety
@@ -1637,38 +1644,60 @@ pub unsafe extern "C" fn nsh_touch(ptr: *const u8, len: usize) -> f64 {
         .map(|points| {
             points
                 .iter()
-                .map(|p| nsh_core::TouchPoint {
-                    id: f(p, "id") as u32,
-                    target: f(p, "target") as u32,
-                    path: p
-                        .get("path")
-                        .and_then(|p| p.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_u64())
-                                .map(|v| v as u32)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    page: point(Points(f(p, "pageX") as f32), Points(f(p, "pageY") as f32)),
-                    location: point(Points(f(p, "x") as f32), Points(f(p, "y") as f32)),
-                    changed: p.get("changed").and_then(|v| v.as_bool()).unwrap_or(true),
-                    pointer_type: p
-                        .get("pointerType")
-                        .and_then(|v| v.as_str())
-                        .and_then(nsh_core::PointerType::from_name)
-                        .unwrap_or(nsh_core::PointerType::Touch),
-                    pressure: p.get("pressure").and_then(|v| v.as_f64()).map_or_else(
-                        || {
-                            nsh_core::TouchPoint::default_pressure(
-                                phase,
-                                p.get("changed").and_then(|v| v.as_bool()).unwrap_or(true),
-                            )
-                        },
-                        |v| v.clamp(0.0, 1.0) as f32,
-                    ),
-                    tilt_x: f(p, "tiltX") as f32,
-                    tilt_y: f(p, "tiltY") as f32,
+                .map(|p| {
+                    let mut touch = nsh_core::TouchPoint {
+                        id: f(p, "id") as u32,
+                        target: f(p, "target") as u32,
+                        path: p
+                            .get("path")
+                            .and_then(|p| p.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_u64())
+                                    .map(|v| v as u32)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        page: point(Points(f(p, "pageX") as f32), Points(f(p, "pageY") as f32)),
+                        location: point(Points(f(p, "x") as f32), Points(f(p, "y") as f32)),
+                        changed: p.get("changed").and_then(|v| v.as_bool()).unwrap_or(true),
+                        pointer_type: p
+                            .get("pointerType")
+                            .and_then(|v| v.as_str())
+                            .and_then(nsh_core::PointerType::from_name)
+                            .unwrap_or(nsh_core::PointerType::Touch),
+                        pressure: p.get("pressure").and_then(|v| v.as_f64()).map_or_else(
+                            || {
+                                nsh_core::TouchPoint::default_pressure(
+                                    phase,
+                                    p.get("changed").and_then(|v| v.as_bool()).unwrap_or(true),
+                                )
+                            },
+                            |v| v.clamp(0.0, 1.0) as f32,
+                        ),
+                        tilt_x: f(p, "tiltX") as f32,
+                        tilt_y: f(p, "tiltY") as f32,
+                        coalesced: Vec::new(),
+                        eraser: p.get("eraser").and_then(|v| v.as_bool()).unwrap_or(false),
+                        barrel: p.get("barrel").and_then(|v| v.as_bool()).unwrap_or(false),
+                    };
+                    for c in p
+                        .get("coalesced")
+                        .and_then(|c| c.as_array())
+                        .into_iter()
+                        .flatten()
+                    {
+                        touch.push_coalesced(
+                            point(Points(f(c, "pageX") as f32), Points(f(c, "pageY") as f32)),
+                            c.get("pressure")
+                                .and_then(|v| v.as_f64())
+                                .map_or(touch.pressure, |v| v.clamp(0.0, 1.0) as f32),
+                            f(c, "tiltX") as f32,
+                            f(c, "tiltY") as f32,
+                            f(c, "time"),
+                        );
+                    }
+                    touch
                 })
                 .collect()
         })
@@ -1964,6 +1993,16 @@ pub extern "C" fn nsh_pull(id: u32, distance: f32) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_scroll_ended(id: u32) -> f64 {
     send(|app| app.animation.scroll_ended(id))
+}
+
+/// Registered native component `id` sized itself (`ctx.setSize` in
+/// `nsh.js`): the size its style leaves open.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_component_size(id: u32, width: f32, height: f32) -> f64 {
+    send(|app| {
+        app.control
+            .set_component_size(id, Size::new(Points(width), Points(height)))
+    })
 }
 
 /// The user zoomed zoomable scroll view `id` to `scale` (reported before

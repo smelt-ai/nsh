@@ -16,6 +16,11 @@ mod access;
 mod app_directory;
 mod cache;
 mod error;
+#[cfg_attr(not(feature = "shader"), path = "gpu_off.rs")]
+pub mod gpu;
+// Where shader frames go: read back, or on surfaces the backend shows.
+#[cfg(feature = "shader")]
+mod frames;
 mod host_channel;
 mod local_storage;
 #[cfg(not(target_arch = "wasm32"))]
@@ -89,7 +94,9 @@ pub use storage::{FileStorage, resolve_data_dir, support_dir};
 pub use crate::{
     cache::{ByteSize, CacheLocation, CacheOptions, CachePolicy},
     error::{AppError, AppErrorKind, PackageInfo},
-    host_channel::{HostCall, HostChannel, HostReply, OpenUrlRequest},
+    host_channel::{
+        HostCall, HostChannel, HostReply, HostSender, HostSenderClosed, OpenUrlRequest,
+    },
     plugins::{
         DEFAULT_PLUGIN_CALL_BUDGET, DEFAULT_PLUGIN_CPU_WINDOW, DEFAULT_PLUGIN_LOAD_BUDGET,
         DEFAULT_PLUGIN_MAX_NODES, DEFAULT_PLUGIN_MEMORY_BYTES, EngineStats, PluginConfig,
@@ -179,6 +186,7 @@ fn message_label(message: &Message) -> &'static str {
         Message::Tokens(..) => "tokens",
         Message::HostFont(..) => "host_font",
         Message::HostEvent(..) => "host_event",
+        Message::CallerEvent(..) => "caller_event",
         Message::HostReply(..) => "host_reply",
         Message::CoreHostReply(..) => "core_host_reply",
         Message::LoadPlugin(..) => "load_plugin",
@@ -215,6 +223,19 @@ fn track_handle<M: TextEngine + 'static>(
     }
     keep
 }
+
+/// The longest time between idle collections while display frames come
+/// one after another (an animation, a frame callback every frame): a
+/// collection there costs frames, one per [frame budget] it takes, so it
+/// waits for the frames to stop (then [`IDLE_GC_QUIET`]) up to this long.
+/// Detached subtrees keep their views until then.
+///
+/// [frame budget]: nsh_core::time::FRAME
+const IDLE_GC_LONGEST_ANIMATING: Duration = Duration::from_secs(30);
+
+/// How long after a display frame frames still count as continuous: a few
+/// frames at 60 Hz, so a frame skipped under load does not end it.
+const ANIMATING_GAP: Duration = Duration::from_millis(100);
 
 /// The shortest time between two deliveries of mouse motion: a frame at
 /// 120 Hz. Mice report moves far more often (up to 1000 Hz), and a handler
@@ -1059,6 +1080,9 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
         from: u64,
         sink: nsh_core::runtime::UpdaterSink<'_>,
     ) -> Result<(), String> {
+        if let Some(get) = nsh_core::runtime::updater_transport() {
+            return get(url, from, sink);
+        }
         const MAX_REDIRECTS: usize = 20;
         let mut current = url.to_owned();
         for hops in 0..=MAX_REDIRECTS {
@@ -1075,7 +1099,8 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
             }
             // Follow redirects here so `Range` and `Accept-Encoding` survive
             // cross-origin redirects (e.g. GitHub Releases -> asset CDN) on
-            // every platform stack and every hop stays HTTPS (or loopback).
+            // every platform stack and every hop stays HTTPS (or loopback), or
+            // on the origin of a plain-HTTP feed (`updater_redirect_allowed`).
             request.follow_redirects = false;
             let task = self.network.fetch(request, events);
 
@@ -1087,7 +1112,19 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
             let mut total: Option<u64> = None;
 
             let outcome = loop {
-                match rx.recv() {
+                // Platform stacks only time out connecting and waiting for
+                // headers; a body that stops arriving would hang forever.
+                let event = match rx.recv_timeout(UPDATER_STALL_TIMEOUT) {
+                    Ok(event) => Ok(event),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        break Err(format!(
+                            "download stalled (no data for {}s)",
+                            UPDATER_STALL_TIMEOUT.as_secs()
+                        ));
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
+                };
+                match event {
                     Ok(FetchEvent::Head(head)) => {
                         if matches!(head.status, 301 | 302 | 303 | 307 | 308)
                             && let Some(location) = updater_header(&head.headers, "location")
@@ -1101,8 +1138,11 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
                                 head.url.as_str()
                             };
                             let next = nsh_core::access::resolve_reference(base, location.trim());
-                            if !is_updater_url(&next) {
-                                break Err(format!("redirect to non-HTTPS URL {next:?}"));
+                            if !updater_redirect_allowed(base, &next) {
+                                break Err(format!(
+                                    "redirect to non-HTTPS URL {next:?} (plain HTTP stays on \
+                                     the feed's origin)"
+                                ));
                             }
                             redirect_to = Some(next);
                             break Ok(());
@@ -1171,6 +1211,14 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
     }
 }
 
+/// How long an update download may go without any network event before
+/// it fails as stalled (and is retried from the bytes already on disk).
+const UPDATER_STALL_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(200)
+} else {
+    std::time::Duration::from_secs(60)
+};
+
 /// First value of header `target` (ASCII case-insensitive).
 fn updater_header<'a>(headers: &'a [(String, String)], target: &str) -> Option<&'a str> {
     headers
@@ -1228,6 +1276,23 @@ fn is_updater_url(url: &str) -> bool {
                 parts.host.as_str(),
                 "127.0.0.1" | "localhost" | "::1" | "[::1]"
             ))
+}
+
+/// Whether a response from `from` may redirect to `to`: HTTPS (or loopback)
+/// always; plain HTTP only from plain HTTP on the same origin. `nsh-updater`
+/// lets a request start on plain HTTP only for a feed the app opted in to
+/// (`packages.allowHttp`), and keeps what the feed names on its origin; this
+/// keeps its redirects there too, and never downgrades an HTTPS request.
+fn updater_redirect_allowed(from: &str, to: &str) -> bool {
+    if is_updater_url(to) {
+        return true;
+    }
+    let origin = |url| {
+        nsh_core::access::parse_url(url)
+            .filter(|parts| parts.scheme == "http")
+            .map(|parts| (parts.host, parts.port.unwrap_or(80)))
+    };
+    origin(from).is_some_and(|from| origin(to) == Some(from))
 }
 
 /// The platform's HTTP stack, used by JS `fetch`.
@@ -1670,6 +1735,9 @@ enum Message {
     /// The embedding app's event (`nsh/host`'s `host.on`): its name and
     /// data.
     HostEvent(String, nsh_core::JsonValue),
+    /// An event of one of this app's calls ([`HostSender`]): delivered as
+    /// [`Message::HostEvent`], but never kept for the next app.
+    CallerEvent(String, nsh_core::JsonValue),
     /// The embedding app's answer to call `.0` (`host.call`).
     HostReply(u64, Result<nsh_core::host_channel::HostAnswer, String>),
     /// The embedding app's answer to call `.0` the core made
@@ -2119,7 +2187,7 @@ impl Engine {
             .spawn(move || {
                 run(
                     config,
-                    make_text_engine(),
+                    make_text_engine,
                     sink,
                     (engine_tx, rx),
                     engine_stop,
@@ -2201,6 +2269,22 @@ fn raise_thread_priority() {
     }
 }
 
+/// Runs `f` inside an Objective-C autorelease pool on Apple platforms.
+///
+/// The engine thread has no run loop, so objects autoreleased by CoreText,
+/// Foundation, AppKit or UIKit during startup or a turn would otherwise stay
+/// allocated until the thread exits.
+fn with_autorelease_pool<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_vendor = "apple")]
+    {
+        objc2::rc::autoreleasepool(|_| f())
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        f()
+    }
+}
+
 /// How long the engine runs the app's quit listeners at most.
 #[cfg(not(target_arch = "wasm32"))]
 use nsh_core::element::desktop::QUIT_TIMEOUT;
@@ -2216,9 +2300,9 @@ const RESIZE_BURST_GAP: Duration = Duration::from_millis(120);
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments, reason = "engine thread startup state")]
-fn run<M: TextEngine + 'static, S: MountSink>(
+fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     config: EngineConfig,
-    text_engine: M,
+    make_text_engine: F,
     sink: S,
     messages: (Sender<Message>, Receiver<Message>),
     stop: Arc<std::sync::atomic::AtomicBool>,
@@ -2231,15 +2315,17 @@ fn run<M: TextEngine + 'static, S: MountSink>(
     // The thread's time is the engine's from its first line of JS on.
     let _clock = config.clock.enter();
     let _context = config.context.enter();
-    let Some(mut driver) = Driver::start(
-        config,
-        text_engine,
-        Rc::new(sink),
-        tx,
-        &rx,
-        stop,
-        Arc::clone(&wakeups),
-    ) else {
+    let Some(mut driver) = with_autorelease_pool(|| {
+        Driver::start(
+            config,
+            make_text_engine(),
+            Rc::new(sink),
+            tx,
+            &rx,
+            stop,
+            Arc::clone(&wakeups),
+        )
+    }) else {
         return;
     };
     driver.state.core.set_download_cleanup(downloads);
@@ -2251,6 +2337,7 @@ fn run<M: TextEngine + 'static, S: MountSink>(
     if let Some(trial) = &driver.trial {
         trial.healthy();
     }
+    with_autorelease_pool(|| drop(driver));
 }
 
 /// Tells `trial` the app is healthy [`TRIAL_PERIOD`] after its first frame
@@ -2329,129 +2416,137 @@ fn drive<M: TextEngine + 'static>(
                 },
             }
         };
-        wakeups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let started = driver.state.perf.is_some().then(Instant::now);
-        let slow = slow_turn_threshold();
-        let turn_start = Instant::now();
-        let mut ran_high = false;
-        let mut high_count = 0usize;
-        let mut max_msg_label = "none";
-        let mut max_msg_dur = Duration::ZERO;
+        // Objects CoreText, Foundation or AppKit autorelease in a turn
+        // go with it: the thread has no run loop to drain them.
+        let running = with_autorelease_pool(|| {
+            wakeups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let started = driver.state.perf.is_some().then(Instant::now);
+            let slow = slow_turn_threshold();
+            let turn_start = Instant::now();
+            let mut ran_high = false;
+            let mut high_count = 0usize;
+            let mut max_msg_label = "none";
+            let mut max_msg_dur = Duration::ZERO;
 
-        if let Some(first) = first {
-            let mut incoming =
-                std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok()));
-            for message in &mut incoming {
-                if matches!(message, Message::Shutdown) {
-                    let _ = driver.handle(message, rx);
-                    return;
-                }
-                if is_high_priority(&message) {
-                    if !track_handle(
-                        driver,
-                        message,
-                        rx,
-                        slow.is_some(),
-                        &mut max_msg_label,
-                        &mut max_msg_dur,
-                    ) {
-                        return;
+            if let Some(first) = first {
+                let mut incoming =
+                    std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok()));
+                for message in &mut incoming {
+                    if matches!(message, Message::Shutdown) {
+                        let _ = driver.handle(message, rx);
+                        return false;
                     }
-                    ran_high = true;
-                    high_count += 1;
-                } else if is_barrier(&message) {
-                    while let Some(queued) = deferred.pop_front() {
+                    if is_high_priority(&message) {
                         if !track_handle(
                             driver,
-                            queued,
+                            message,
                             rx,
                             slow.is_some(),
                             &mut max_msg_label,
                             &mut max_msg_dur,
                         ) {
-                            return;
+                            return false;
                         }
+                        ran_high = true;
+                        high_count += 1;
+                    } else if is_barrier(&message) {
+                        while let Some(queued) = deferred.pop_front() {
+                            if !track_handle(
+                                driver,
+                                queued,
+                                rx,
+                                slow.is_some(),
+                                &mut max_msg_label,
+                                &mut max_msg_dur,
+                            ) {
+                                return false;
+                            }
+                        }
+                        if !track_handle(
+                            driver,
+                            message,
+                            rx,
+                            slow.is_some(),
+                            &mut max_msg_label,
+                            &mut max_msg_dur,
+                        ) {
+                            return false;
+                        }
+                    } else {
+                        deferred.push_back(message);
                     }
-                    if !track_handle(
-                        driver,
-                        message,
-                        rx,
-                        slow.is_some(),
-                        &mut max_msg_label,
-                        &mut max_msg_dur,
-                    ) {
-                        return;
-                    }
-                } else {
-                    deferred.push_back(message);
                 }
             }
-        }
 
-        let mut ran_deferred = 0usize;
-        while let Some(message) = deferred.pop_front() {
-            if ran_high && turn_start.elapsed() >= FRAME_BUDGET {
-                deferred.push_front(message);
-                break;
-            }
-            if !track_handle(
-                driver,
-                message,
-                rx,
-                slow.is_some(),
-                &mut max_msg_label,
-                &mut max_msg_dur,
-            ) {
-                return;
-            }
-            ran_deferred += 1;
-            if let Ok(next) = rx.try_recv() {
-                if matches!(next, Message::Shutdown) {
-                    let _ = driver.handle(next, rx);
-                    return;
-                }
-                if is_high_priority(&next) {
-                    if !track_handle(
-                        driver,
-                        next,
-                        rx,
-                        slow.is_some(),
-                        &mut max_msg_label,
-                        &mut max_msg_dur,
-                    ) {
-                        return;
-                    }
-                    high_count += 1;
+            let mut ran_deferred = 0usize;
+            while let Some(message) = deferred.pop_front() {
+                if ran_high && turn_start.elapsed() >= FRAME_BUDGET {
+                    deferred.push_front(message);
                     break;
-                } else {
-                    deferred.push_back(next);
+                }
+                if !track_handle(
+                    driver,
+                    message,
+                    rx,
+                    slow.is_some(),
+                    &mut max_msg_label,
+                    &mut max_msg_dur,
+                ) {
+                    return false;
+                }
+                ran_deferred += 1;
+                if let Ok(next) = rx.try_recv() {
+                    if matches!(next, Message::Shutdown) {
+                        let _ = driver.handle(next, rx);
+                        return false;
+                    }
+                    if is_high_priority(&next) {
+                        if !track_handle(
+                            driver,
+                            next,
+                            rx,
+                            slow.is_some(),
+                            &mut max_msg_label,
+                            &mut max_msg_dur,
+                        ) {
+                            return false;
+                        }
+                        high_count += 1;
+                        break;
+                    } else {
+                        deferred.push_back(next);
+                    }
+                }
+                if ran_deferred > 0 && turn_start.elapsed() >= FRAME_BUDGET {
+                    break;
                 }
             }
-            if ran_deferred > 0 && turn_start.elapsed() >= FRAME_BUDGET {
-                break;
-            }
-        }
 
-        driver.turn();
-        if let Some(threshold) = slow {
-            let elapsed = turn_start.elapsed();
-            if elapsed >= threshold {
-                log::warn!(
-                    target: "nsh::perf",
-                    "[nsh::slow] turn={:.1}ms high={} deferred={} remaining={} max_msg={}({:.1}ms)",
-                    elapsed.as_secs_f64() * 1000.0,
-                    high_count,
-                    ran_deferred,
-                    deferred.len(),
-                    max_msg_label,
-                    max_msg_dur.as_secs_f64() * 1000.0,
-                );
+            driver.turn();
+            if let Some(threshold) = slow {
+                let elapsed = turn_start.elapsed();
+                if elapsed >= threshold {
+                    log::warn!(
+                        target: "nsh::perf",
+                        "[nsh::slow] turn={:.1}ms high={} deferred={} remaining={} max_msg={}({:.1}ms)",
+                        elapsed.as_secs_f64() * 1000.0,
+                        high_count,
+                        ran_deferred,
+                        deferred.len(),
+                        max_msg_label,
+                        max_msg_dur.as_secs_f64() * 1000.0,
+                    );
+                }
             }
-        }
-        driver.state.record_perf(started);
-        driver.read_perf_stats();
-        if rx.is_empty() && deferred.is_empty() {
-            driver.collect_if_idle();
+            driver.state.record_perf(started);
+            driver.read_perf_stats();
+            if rx.is_empty() && deferred.is_empty() {
+                driver.collect_if_idle();
+            }
+            true
+        });
+        if !running {
+            return;
         }
     }
 }
@@ -2503,15 +2598,17 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         setup(&control);
         let _clock = config.clock.enter();
         let _context = config.context.enter();
-        let mut driver = Driver::start(
-            config,
-            text_engine,
-            Rc::new(sink),
-            tx,
-            &rx,
-            stop,
-            wakeups,
-        )?;
+        let mut driver = with_autorelease_pool(|| {
+            Driver::start(
+                config,
+                text_engine,
+                Rc::new(sink),
+                tx,
+                &rx,
+                stop,
+                wakeups,
+            )
+        })?;
         driver.state.core.set_download_cleanup(downloads);
         Some(LocalEngine {
             driver: ManuallyDrop::new(driver),
@@ -2593,16 +2690,19 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     ) -> bool {
         let _clock = self.driver.clock.enter();
         let _context = self.driver.context.enter();
-        let prevented = match &mut payload {
-            EventPayload::Key(event) => {
-                event.default_prevented = self.driver.state.core.key_captured(id, stroke.as_ref());
-                event.default_prevented
-            }
-            _ => false,
-        };
-        self.driver
-            .handle(Message::Event(id, kind, payload), &self.rx);
-        prevented
+        with_autorelease_pool(|| {
+            let prevented = match &mut payload {
+                EventPayload::Key(event) => {
+                    event.default_prevented =
+                        self.driver.state.core.key_captured(id, stroke.as_ref());
+                    event.default_prevented
+                }
+                _ => false,
+            };
+            self.driver
+                .handle(Message::Event(id, kind, payload), &self.rx);
+            prevented
+        })
     }
 
     /// Whether `id` has a key listener or a capture rule on itself or an
@@ -2625,18 +2725,22 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         // Bounded: messages sent while handling (a task waking another)
         // are handled in the same call, a loop that never settles is not.
         for _ in 0..4 {
-            let started = self.driver.state.perf.is_some().then(Instant::now);
-            while let Ok(message) = self.rx.try_recv() {
-                self.driver.handle(message, &self.rx);
-            }
-            self.driver.turn();
-            self.driver.state.record_perf(started);
+            with_autorelease_pool(|| {
+                let started = self.driver.state.perf.is_some().then(Instant::now);
+                while let Ok(message) = self.rx.try_recv() {
+                    self.driver.handle(message, &self.rx);
+                }
+                self.driver.turn();
+                self.driver.state.record_perf(started);
+            });
             if self.rx.is_empty() {
                 break;
             }
         }
-        self.driver.read_perf_stats();
-        self.driver.collect_if_idle();
+        with_autorelease_pool(|| {
+            self.driver.read_perf_stats();
+            self.driver.collect_if_idle();
+        });
         self.pumping
             .store(false, std::sync::atomic::Ordering::SeqCst);
         // What the bound left waits for the next pump: soon, not at the
@@ -2667,7 +2771,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             if !self.driver.state.core.has_quit_listeners() {
                 return;
             }
-            self.driver.state.core.start_quit();
+            with_autorelease_pool(|| self.driver.state.core.start_quit());
         }
         self.pump();
     }
@@ -2679,9 +2783,11 @@ impl<M: TextEngine + 'static> Drop for LocalEngine<M> {
         // engine's context. `run` keeps its guard across the driver's
         // drop; this path enters for the drop itself.
         let _context = self.driver.context.enter();
-        // SAFETY: `driver` is dropped once, here. `ManuallyDrop` keeps
-        // the field drop from dropping it again.
-        unsafe { ManuallyDrop::drop(&mut self.driver) };
+        with_autorelease_pool(|| {
+            // SAFETY: `driver` is dropped once, here. `ManuallyDrop` keeps
+            // the field drop from dropping it again.
+            unsafe { ManuallyDrop::drop(&mut self.driver) };
+        });
     }
 }
 
@@ -2701,6 +2807,9 @@ struct Driver<M: TextEngine + 'static> {
     /// When a message or a due timer last gave the engine work
     /// ([`IDLE_GC_QUIET`]).
     last_active: Instant,
+    /// When the platform's last display frame ran on the engine
+    /// ([`IDLE_GC_LONGEST_ANIMATING`]).
+    last_display_frame: Option<Instant>,
     /// The queue of the JS calls Rust posts: its notify wakes the engine,
     /// as the core's task notify does ([`LocalEngine::set_wake`]).
     posts: nsh_core::element::Posts,
@@ -2751,16 +2860,19 @@ impl<M: TextEngine + 'static> Driver<M> {
         let text_engine = Rc::new(text_engine);
         let access = Arc::new(app_access(&config.app));
         let mut core = Core::new(text_engine.clone(), config.viewport);
-        // nsh.json's `application.quitMode`, else the default
-        // `"platform"`: Windows and Linux quit when the last window
-        // closes; macOS stays in the Dock. The app can change it at run
-        // time with `Application.setQuitMode`.
-        let mode = config
+        // Explicit `<Window>` scenes default to `"platform"` (Windows and
+        // Linux quit when the last window closes; macOS stays in the Dock),
+        // while a plain root's implicit main window quits on close unless the
+        // app explicitly sets `application.quitMode` or calls
+        // `Application.setQuitMode`.
+        core.__set_default_quit_mode(nsh_core::desktop::QuitMode::Platform);
+        if let Some(mode) = config
             .app
             .application()
-            .map(|options| options.quit_mode)
-            .unwrap_or_default();
-        core.set_quit_mode(mode);
+            .and_then(|options| options.__explicit_quit_mode())
+        {
+            core.set_quit_mode(mode);
+        }
         core.set_content_culling(config.content_culling);
         core.set_tree_order_tracking(sink.needs_tree_order());
         core.set_projected_state_mounting(sink.needs_projected_states());
@@ -3005,6 +3117,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             last_gc: Instant::now(),
             gc_in_progress: false,
             last_active: Instant::now(),
+            last_display_frame: None,
             posts: posts.clone(),
             clock: config.clock.clone(),
             context: config.context.clone(),
@@ -3031,6 +3144,11 @@ impl<M: TextEngine + 'static> Driver<M> {
                         ),
                         app_url: app_url.clone(),
                         data_dir: data_dir(&config),
+                        // Nowhere on the web, where no file runs.
+                        #[cfg(not(target_arch = "wasm32"))]
+                        asset_base: config.assets.as_ref().and_then(|a| a.base()),
+                        #[cfg(target_arch = "wasm32")]
+                        asset_base: None,
                         paths: bundle_system_paths(bundle),
                         wake: Arc::new(move || {
                             let _ = system_tx.send(Message::Wake);
@@ -3206,6 +3324,9 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// Handles one message; false on shutdown.
     fn handle(&mut self, message: Message, rx: &Receiver<Message>) -> bool {
         self.last_active = Instant::now();
+        if matches!(message, Message::Frame(_)) {
+            self.last_display_frame = Some(self.last_active);
+        }
         match message {
             Message::Advance(by, done) => {
                 let running = self.advance(by, rx, self.clock.moves_with_frames());
@@ -3268,7 +3389,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     fn advance(&mut self, by: std::time::Duration, rx: &Receiver<Message>, frames: bool) -> bool {
         if !self.clock.is_manual() {
             // What the messages before it did is submitted before `done`.
-            self.turn();
+            with_autorelease_pool(|| self.turn());
             return true;
         }
         let to = self.clock.now() + by;
@@ -3276,7 +3397,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             // A timer that keeps scheduling itself at once (`setTimeout(f,
             // 0)` in `f`) would hold the clock at one time for good.
             let frame = (frames && self.state.frame_requested).then(|| self.next_frame());
-            let next = [self.due(), self.clock.next_alarm(), frame]
+            // What the last round queued (a task an answer of its commit
+            // woke) runs at the time it came, before the clock moves on:
+            // what it schedules counts from there.
+            let queued = (round > 0 && !rx.is_empty()).then(|| self.clock.now());
+            let next = [self.due(), self.clock.next_alarm(), frame, queued]
                 .into_iter()
                 .flatten()
                 .min()
@@ -3289,18 +3414,24 @@ impl<M: TextEngine + 'static> Driver<M> {
             }
             let at = next.unwrap_or(to);
             self.clock.advance_to(at);
-            while let Ok(message) = rx.try_recv() {
-                if !self.handle(message, rx) {
-                    return false;
+            let running = with_autorelease_pool(|| {
+                while let Ok(message) = rx.try_recv() {
+                    if !self.handle(message, rx) {
+                        return false;
+                    }
                 }
+                // Once: what was handled meanwhile may have run it already.
+                if frame.is_some_and(|f| f <= at && self.last_frame.is_none_or(|last| last < f))
+                    && self.state.frame_requested
+                {
+                    self.frame();
+                }
+                self.turn();
+                true
+            });
+            if !running {
+                return false;
             }
-            // Once: what was handled meanwhile may have run it already.
-            if frame.is_some_and(|f| f <= at && self.last_frame.is_none_or(|last| last < f))
-                && self.state.frame_requested
-            {
-                self.frame();
-            }
-            self.turn();
             if next.is_none() {
                 break;
             }
@@ -3334,11 +3465,13 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     /// Whether nothing is left to run: no message queued, nothing due at
     /// the clock's time (a timer that keeps scheduling another at once
-    /// outlasts a flush's rounds) and no request in flight.
+    /// outlasts a flush's rounds), no request in flight and no `async fn`
+    /// call into Rust waiting for its answer.
     fn idle(&self, rx: &Receiver<Message>) -> bool {
         let now = self.clock.now();
         rx.is_empty()
             && self.state.net.idle()
+            && !self.state.core.async_calls_pending()
             && [self.due(), self.clock.next_alarm()]
                 .into_iter()
                 .flatten()
@@ -3483,11 +3616,14 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
         let deadline = Instant::now() + QUIT_TIMEOUT;
         self.quitting = true;
-        self.state.core.start_quit();
+        with_autorelease_pool(|| self.state.core.start_quit());
         let mut kept = Vec::new();
         loop {
-            self.turn();
-            if !self.state.core.quit_pending() || self.stopped {
+            let done = with_autorelease_pool(|| {
+                self.turn();
+                !self.state.core.quit_pending() || self.stopped
+            });
+            if done {
                 break;
             }
             let wake = self.deadline().map_or(deadline, |at| at.min(deadline));
@@ -3495,7 +3631,9 @@ impl<M: TextEngine + 'static> Driver<M> {
                 Ok(Message::Shutdown) => {}
                 Ok(message @ Message::HostEvent(..)) => kept.push(message),
                 Ok(message) => {
-                    self.handle(message, rx);
+                    with_autorelease_pool(|| {
+                        self.handle(message, rx);
+                    });
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
@@ -3515,14 +3653,23 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     /// When the next idle collection may run: a second after the last, once
     /// the engine has been quiet for [`IDLE_GC_QUIET`] (or at the latest
-    /// [`IDLE_GC_LONGEST`] after the last).
+    /// [`IDLE_GC_LONGEST`] after the last, [`IDLE_GC_LONGEST_ANIMATING`]
+    /// while display frames come one after another).
     fn next_gc(&self) -> Instant {
         let interval = if self.gc_in_progress {
             IDLE_GC_STEP
         } else {
             IDLE_GC_INTERVAL
         };
-        let quiet = (self.last_active + IDLE_GC_QUIET).min(self.last_gc + IDLE_GC_LONGEST);
+        let animating = self
+            .last_display_frame
+            .is_some_and(|at| at.elapsed() < ANIMATING_GAP);
+        let longest = if animating {
+            IDLE_GC_LONGEST_ANIMATING
+        } else {
+            IDLE_GC_LONGEST
+        };
+        let quiet = (self.last_active + IDLE_GC_QUIET).min(self.last_gc + longest);
         (self.last_gc + interval).max(quiet)
     }
 
@@ -3533,7 +3680,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         let plugins_dirty = self.state.plugins.has_dirty_gc();
         if (shell_dirty || plugins_dirty) && Instant::now() >= self.next_gc() {
             let slow = slow_turn_threshold();
-            let start = (self.state.trace || slow.is_some()).then(Instant::now);
+            let start = (self.state.trace || slow.is_some() || self.state.perf.is_some())
+                .then(Instant::now);
             let mut gc_target: Option<String> = None;
             if shell_dirty && let Some(script) = &self.script {
                 script.collect_garbage();
@@ -3543,6 +3691,9 @@ impl<M: TextEngine + 'static> Driver<M> {
                 // What the app holds, for the performance monitor: read here,
                 // when the heap was just walked and nothing waits.
                 if let Some(monitor) = &self.state.perf {
+                    if let Some(start) = start {
+                        monitor.record_gc(start.elapsed());
+                    }
                     let (js_heap, js_objects) = script.heap_usage();
                     monitor.set_memory(perf::MemorySample {
                         js_heap,
@@ -4089,6 +4240,19 @@ impl<M: TextEngine> State<M> {
         let mut commit = std::mem::take(&mut self.perf_commit);
         if commit.ops > 0 || commit.items > 0 {
             commit.js = busy.saturating_sub(commit.layout);
+            // Each record as the monitor takes it. Its percentiles span the
+            // last few seconds (`perf::COMMIT_WINDOW`): with this a trace
+            // can give them for a stretch of its own.
+            if self.trace {
+                log::info!(
+                    target: "nsh::perf",
+                    "record: js {}µs, layout {}µs, {} ops, {} items",
+                    commit.js.as_micros(),
+                    commit.layout.as_micros(),
+                    commit.ops,
+                    commit.items,
+                );
+            }
             monitor.record_commit(commit);
         }
     }
@@ -4530,6 +4694,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         horizontal_size_class: env.horizontal_size_class,
         vertical_size_class: env.vertical_size_class,
         safe_area: insets(env),
+        reserved_regions: env.reserved_regions,
         title_bar: env.title_bar,
         window_state: env.window_state,
         keyboard_height: env.keyboard_height,
@@ -4556,9 +4721,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         screen_color: env.screen_color,
         clipboard_write_result: env.clipboard_write_result,
         canvas_render: env.canvas_render,
-        share: env.share,
         app_settings: env.app_settings,
-        auth_session: env.auth_session,
         scheme_links: env.scheme_links(),
         file_requests: env.file_requests,
         notifications: env.notifications,
@@ -4769,8 +4932,16 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             if event == EventKind::CaretMove {
                 state.core.locate_caret(id, &mut payload);
             }
+            // The core knows the list rows the selection's ends are in,
+            // the runtime the keys of its lists' items; rows of other
+            // lists go by their index.
             if event == EventKind::SelectionChange {
                 state.core.locate_selection(id, &mut payload);
+                state.core.name_selection_ends(&mut payload, |list, index| {
+                    script.map_or(nsh_core::selection::ListItemKey::NotMine, |s| {
+                        s.list_item_key(list, index)
+                    })
+                });
             }
             if event == EventKind::Paste {
                 payload = payload.into_paste();
@@ -5014,7 +5185,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             }
         }
         // The components' listeners hear it, then JS's.
-        Message::HostEvent(name, data) => {
+        Message::HostEvent(name, data) | Message::CallerEvent(name, data) => {
             state.core.host_event(&name, &data);
             if let Some(script) = script {
                 script.host_event(&name, data);
@@ -5309,8 +5480,13 @@ mod tests {
         let root = std::env::var_os("TMPDIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-                    .join(".cache/nsh-benchs-test-tmp")
+                // Windows names the home `USERPROFILE`.
+                std::path::PathBuf::from(
+                    std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .expect("HOME or USERPROFILE"),
+                )
+                .join(".cache/nsh-benchs-test-tmp")
             });
         assert!(root.is_absolute() && !root.starts_with("/tmp"));
         let directory = root.join(format!("nsh-bundle-anchors-{}", std::process::id()));
@@ -5565,6 +5741,37 @@ mod updater_range_tests {
         assert!(!is_updater_url("file:///etc/passwd"));
     }
 
+    #[test]
+    fn plain_http_redirects_stay_on_the_feed_origin() {
+        let feed = "http://10.0.0.2:8080/updates/latest.json";
+        assert!(updater_redirect_allowed(
+            feed,
+            "http://10.0.0.2:8080/other/latest.json"
+        ));
+        assert!(updater_redirect_allowed(
+            feed,
+            "https://cdn.example/latest.json"
+        ));
+        assert!(updater_redirect_allowed(
+            "http://10.0.0.2/a",
+            "http://10.0.0.2:80/b"
+        ));
+        assert!(!updater_redirect_allowed(
+            feed,
+            "http://10.0.0.2/latest.json"
+        ));
+        assert!(!updater_redirect_allowed(
+            feed,
+            "http://10.0.0.3:8080/latest.json"
+        ));
+        assert!(!updater_redirect_allowed(feed, "file:///etc/passwd"));
+        // Never from HTTPS down to plain HTTP, even on the same host.
+        assert!(!updater_redirect_allowed(
+            "https://10.0.0.2/latest.json",
+            "http://10.0.0.2/latest.json"
+        ));
+    }
+
     struct NoopTask;
     impl FetchTask for NoopTask {
         fn send(&mut self, _: Vec<u8>) {}
@@ -5630,6 +5837,39 @@ mod updater_range_tests {
             events.push("unsatisfiable".into());
         }
         Ok((events, body))
+    }
+
+    #[test]
+    fn updater_over_network_fails_a_stalled_body() {
+        /// Sends headers and a first piece, then keeps the stream open silently.
+        struct Silent(Mutex<Vec<FetchEvents>>);
+        impl Network for Silent {
+            fn fetch(&self, _: HttpRequest, mut events: FetchEvents) -> Box<dyn FetchTask> {
+                events(FetchEvent::Head(HttpHead {
+                    status: 200,
+                    headers: vec![("Content-Length".into(), "10".into())],
+                    ..Default::default()
+                }));
+                events(FetchEvent::Data(b"0123".to_vec()));
+                self.0.lock().unwrap().push(events);
+                Box::new(NoopTask)
+            }
+        }
+        let host = UpdaterOverNetwork {
+            network: Arc::new(Silent(Mutex::new(Vec::new()))),
+            assets: None,
+            config: None,
+            running: None,
+        };
+        let mut body = Vec::new();
+        let err = host
+            .get("https://x.dev/a.tar.gz", 0, &mut |_, bytes, _| {
+                body.extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(err.starts_with("download stalled"), "{err}");
+        assert_eq!(body, b"0123");
     }
 
     #[test]
@@ -5900,5 +6140,290 @@ mod updater_range_tests {
         let (events, body) = collect(&host, &url, payload.len() as u64).unwrap();
         assert_eq!(events, ["unsatisfiable"]);
         assert!(body.is_empty());
+    }
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod autorelease_pool_tests {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    use crossbeam_channel::Sender;
+    use nsh_core::{
+        ApproxTextEngine, AttributedText, MountBatch, MountItem, Points, Size, TextEngine,
+        TextLayout, prelude::*,
+    };
+    use objc2::{AnyThread, define_class, msg_send, rc::Retained, runtime::NSObject};
+
+    use super::*;
+
+    struct ProbeGuard(Arc<AtomicUsize>);
+
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "NshEngineAutoreleaseProbe"]
+        #[ivars = ProbeGuard]
+        struct AutoreleaseProbe;
+    );
+
+    impl AutoreleaseProbe {
+        fn autorelease(
+            created: &AtomicUsize,
+            live: &Arc<AtomicUsize>,
+            peak_live: Option<&AtomicUsize>,
+        ) {
+            created.fetch_add(1, Ordering::SeqCst);
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(peak) = peak_live {
+                peak.fetch_max(now, Ordering::SeqCst);
+            }
+            let this = Self::alloc().set_ivars(ProbeGuard(live.clone()));
+            // SAFETY: NSObject's designated initializer.
+            let object: Retained<Self> = unsafe { msg_send![super(this), init] };
+            let _ = Retained::autorelease_ptr(object);
+        }
+    }
+
+    struct AutoreleasingTextEngine {
+        inner: ApproxTextEngine,
+        created: Arc<AtomicUsize>,
+        live: Arc<AtomicUsize>,
+        peak_live: Option<Arc<AtomicUsize>>,
+    }
+
+    impl TextEngine for AutoreleasingTextEngine {
+        type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+        fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+            AutoreleaseProbe::autorelease(&self.created, &self.live, self.peak_live.as_deref());
+            self.inner.prepare(text)
+        }
+
+        fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+            AutoreleaseProbe::autorelease(&self.created, &self.live, self.peak_live.as_deref());
+            self.inner.measure(prepared, max_width)
+        }
+
+        fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+            self.inner.layout(prepared, size)
+        }
+    }
+
+    struct BatchSink(Sender<MountBatch>);
+
+    impl MountSink for BatchSink {
+        fn submit(&self, batch: MountBatch) {
+            let _ = self.0.send(batch);
+        }
+    }
+
+    #[component]
+    fn Counter() -> impl IntoElement {
+        let count = signal(0u32);
+        view()
+            .on_press(move |_: &()| count.update(|c| *c += 1))
+            .child(text(move || format!("round {}", count.get())))
+    }
+
+    #[component]
+    fn Ticker() -> impl IntoElement {
+        let tick = signal(0u32);
+        set_interval(Duration::from_millis(10), move || tick.update(|t| *t += 1));
+        view().child(text(move || format!("tick {}", tick.get())))
+    }
+
+    fn flush_sync(control: &EngineControl) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        control.flush(move |_| {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("engine flush");
+    }
+
+    #[test]
+    fn engine_thread_drains_autorelease_pool_on_startup_and_each_turn() {
+        let (batch_tx, batch_rx) = crossbeam_channel::unbounded();
+        let created = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
+        let engine_created = created.clone();
+        let engine_live = live.clone();
+        let engine = Engine::start(
+            EngineConfig::new(App::Rust(Root::of::<Counter>())),
+            move || {
+                AutoreleaseProbe::autorelease(&engine_created, &engine_live, None);
+                AutoreleasingTextEngine {
+                    inner: ApproxTextEngine,
+                    created: engine_created,
+                    live: engine_live,
+                    peak_live: None,
+                }
+            },
+            BatchSink(batch_tx),
+        )
+        .unwrap();
+
+        let first = batch_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let button = first
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Events { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("counter button id");
+
+        // Flush runs on the next drive() iteration, after startup's pool has popped.
+        flush_sync(&engine.control());
+        let after_start = created.load(Ordering::SeqCst);
+        assert!(after_start > 0, "expected startup probes");
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            0,
+            "startup autoreleased objects leaked while engine thread stayed alive"
+        );
+
+        let mut prev_created = after_start;
+        for round in 1..=5 {
+            engine
+                .control()
+                .dispatch_event(button, EventKind::Press, EventPayload::None);
+            let batch = batch_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                batch.items.iter().any(|item| matches!(
+                    item,
+                    MountItem::Text { text, .. } if text.text == format!("round {round}")
+                )),
+                "round {round} batch did not update text"
+            );
+            // The batch was submitted inside turn(); this flush runs on the next
+            // iteration, after that turn's pool has popped.
+            flush_sync(&engine.control());
+            let now_created = created.load(Ordering::SeqCst);
+            assert!(
+                now_created > prev_created,
+                "expected probes in round {round}"
+            );
+            assert_eq!(
+                live.load(Ordering::SeqCst),
+                0,
+                "round {round} autoreleased objects leaked while engine thread stayed alive"
+            );
+            prev_created = now_created;
+        }
+
+        drop(engine);
+    }
+
+    #[test]
+    fn advance_clock_drains_autorelease_pool_each_round() {
+        let (batch_tx, batch_rx) = crossbeam_channel::unbounded();
+        let created = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak_live = Arc::new(AtomicUsize::new(0));
+        let mut config = EngineConfig::new(App::Rust(Root::of::<Ticker>()));
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let engine_created = created.clone();
+        let engine_live = live.clone();
+        let engine_peak = peak_live.clone();
+        let engine = Engine::start(
+            config,
+            move || AutoreleasingTextEngine {
+                inner: ApproxTextEngine,
+                created: engine_created,
+                live: engine_live,
+                peak_live: Some(engine_peak),
+            },
+            BatchSink(batch_tx),
+        )
+        .unwrap();
+
+        let _ = batch_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        flush_sync(&engine.control());
+        let before = created.load(Ordering::SeqCst);
+        peak_live.store(0, Ordering::SeqCst);
+
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let done_live = live.clone();
+        engine
+            .control()
+            .advance_clock(Duration::from_millis(50), move || {
+                // Runs before drive()'s outer pool pops: advance must already
+                // have drained each round's inner pool.
+                let _ = done_tx.send(done_live.load(Ordering::SeqCst));
+            });
+        let live_on_done = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(live_on_done, 0, "advance_clock left objects live on return");
+
+        let added = created.load(Ordering::SeqCst) - before;
+        let peak = peak_live.load(Ordering::SeqCst);
+        assert!(
+            added >= 10,
+            "expected probes across 5 timer rounds, got {added}"
+        );
+        assert!(
+            peak < added,
+            "advance_clock accumulated all {added} probes across rounds (peak {peak})"
+        );
+        drop(engine);
+    }
+
+    #[test]
+    fn local_engine_drains_autorelease_pool_on_startup_and_pump() {
+        // Run on a plain thread with no outer autorelease pool.
+        std::thread::spawn(|| {
+            let (batch_tx, batch_rx) = crossbeam_channel::unbounded();
+            let created = Arc::new(AtomicUsize::new(0));
+            let live = Arc::new(AtomicUsize::new(0));
+            let mut engine = LocalEngine::start(
+                EngineConfig::new(App::Rust(Root::of::<Counter>())),
+                AutoreleasingTextEngine {
+                    inner: ApproxTextEngine,
+                    created: created.clone(),
+                    live: live.clone(),
+                    peak_live: None,
+                },
+                BatchSink(batch_tx),
+            )
+            .expect("local engine");
+
+            let first = batch_rx.try_recv().expect("first batch");
+            let button = first
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    MountItem::Events { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .expect("counter button id");
+            let after_start = created.load(Ordering::SeqCst);
+            assert!(after_start > 0);
+            assert_eq!(
+                live.load(Ordering::SeqCst),
+                0,
+                "LocalEngine::start leaked autoreleased objects"
+            );
+
+            engine
+                .control()
+                .dispatch_event(button, EventKind::Press, EventPayload::None);
+            engine.pump();
+            assert!(created.load(Ordering::SeqCst) > after_start);
+            assert_eq!(
+                live.load(Ordering::SeqCst),
+                0,
+                "LocalEngine::pump leaked autoreleased objects"
+            );
+        })
+        .join()
+        .unwrap();
     }
 }

@@ -87,6 +87,10 @@ pub struct ComboboxProps {
     pub disabled: Prop<bool>,
     /// What screen readers call it: what the choice is about.
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes the field for screen readers (its
+    /// error or help line), read after its name each time it is focused, as
+    /// a view's `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     /// Desktops: the side of the trigger the list goes on (default
     /// `"bottom"`); the other side when only that one has room.
     #[prop(default)]
@@ -336,8 +340,6 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     let width = signal(None::<Points>);
     let focused = signal(false);
     let opening = stored(Opening::Press);
-    // Why it closed last: a press outside leaves the focus where it went.
-    let closed_by = stored(None::<OpenChangeReason>);
     let change: Rc<dyn Fn(bool, OpenChangeReason)> = Rc::new(move |next, reason| {
         if next && props.disabled.get_untracked() {
             return;
@@ -345,10 +347,8 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         if open.get_untracked() == next {
             return;
         }
-        if !next {
-            closed_by.replace(Some(reason));
-        }
-        open.request(next, || {
+        // The reason a close keeps says where the keyboard goes (`back`).
+        open.request_for(next, reason, || {
             cx.emit(ComboboxEvent::OpenChange(next, reason));
         });
     });
@@ -505,9 +505,8 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         // Back to the input, unless a press outside, Tab or the app's
         // `onChange` took the keyboard somewhere else.
         back: Rc::new(move |popup| {
-            let by = closed_by.replace(None);
             if !matches!(
-                by,
+                open.take_closed_by(),
                 Some(OpenChangeReason::PressOutside | OpenChangeReason::Focus)
             ) {
                 field.focus_back(popup);
@@ -587,6 +586,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         .disabled(props.disabled)
         .role(AccessibilityRole::Combobox)
         .optional_label(props.accessibility_label)
+        .accessibility_described_by_target(props.accessibility_described_by)
         // The input keeps the keyboard focus while the list is open: the
         // highlighted row is its active descendant.
         .accessibility_active_descendant(move || if open.get() { lb.active_row() } else { None })
@@ -629,7 +629,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         })
         // A press on the input opens and closes the list in every idiom,
         // as `gpui-component`'s trigger does (after the focus it gave,
-        // which the platforms report first).
+        // which every platform reports first).
         .on_press(move || {
             if focus_opened.replace(false) || props.disabled.get_untracked() {
                 return;

@@ -88,7 +88,7 @@ fn release_notes() -> impl IntoElement {
 ```
 
 In Rust, `text_view()` makes one as `view()` makes a view: a setter per prop (`.markdown(..)`, `.options(..)`,
-`.selectable(..)`), a closure per render function (`.render_image(|image| ..)`), a listener per event
+`.selectable(..)`), a closure per render function (`.render_code_block(|code| ..)`), a listener per event
 (`.on_link_press(..)`) and the typed style methods for its root (`.p_5()`, `.text_color(..)`), whose text styles pass
 to every part.
 
@@ -126,7 +126,10 @@ The content is one of three props, read in this order:
   A tag that names no HTML element and no `tag` extension (`<US tech>`, `<公司名>`) shows as written.
 - **`html`**: HTML as a reader shows it. Text, structure and inline formatting come through, text colors too (a
   `<span style="color: …">` or a `<font color="…">` is a `textStyle` in its color); scripts, styles, form
-  controls and hidden elements stay out. A fragment or a whole page both work (a page shows its body).
+  controls and hidden elements stay out. A fragment or a whole page both work (a page shows its body). A table has
+  a header row only when it marks one (`<thead>`, or a first row of `<th>` cells): the `<td>` tables emails lay out
+  show none. An image that cannot load (a `cid:` part of an email, a failed download) shows its alt text in its
+  place, not an empty box its size.
 - **`document`**: blocks the app builds or keeps: plain objects in TSX, `nsh_base::text_view::Document` in Rust
   ([The document model](#the-document-model)).
 
@@ -169,7 +172,9 @@ view's), and `classes.root` classes. `classes` takes Tailwind classes by part an
 default styles, so they win; its `styles` win over its classes. In Rust, the parts take typed styles: `TextViewParts`
 gives each `TextViewPart` a function refining its style, for every `TextView` below the view that provides it
 ([Typed part styles](#typed-part-styles)), and the root takes the style methods. Line heights in the defaults are set in points: a
-class that changes a part's size sets its line height too (Tailwind's `text-*` classes do).
+class that changes a part's size sets its line height too (Tailwind's `text-*` classes do). A block's position variants
+(`first:`, `last:`, `odd:`, `even:`, `only:`) read its place among the blocks around it: `heading: "mt-6 first:mt-0"`
+leaves no room above a heading that opens the document, or a quote.
 
 ```tsx tabs
 <TextView
@@ -291,6 +296,9 @@ stays as written. Once the reply ends (`streaming` off), the text is read as wri
 blocks that are complete are read once and keep their views, and each update reads and makes again only the block
 being written, so a long reply stays cheap to update.
 
+When a reply appends rows to a regular Markdown table, the default graphical view keeps the
+completed cells mounted. Column widths adjust as the current row grows or is edited.
+
 `streamingCaret` follows the end of the document: inline at the end of the last text, wherever the last block ends (a
 paragraph, a list item, a code block, a table's last cell), else on a line of its own after the last block (a rule,
 content of a render function). Remove it when the reply is done.
@@ -402,6 +410,57 @@ the app's, reported by `onLinkPress`. A path goes under the site's base, as a `L
 document (`#…`) and links to the app's own routes (a scheme of the app's, such as `myapp:`) are pressable text,
 reported on every click with its modifier keys.
 
+## Context menu
+
+On the desktops, a right click on a link opens a menu to open it or copy its URL: **Open Link** does what a press on
+the link does (`onLinkPress`, and opening it with `links="open"`), **Copy Link** puts its URL on the clipboard.
+`contextMenu` lists the menu's items, in order, and takes the app's own: an item of the app's shows on every right click
+in the view, over a link and outside, and a choice of any item reports its `id` and, when the menu was opened on a
+link, its `url` (`onContextMenuSelect`). The built-in items are `openLink`, `copyLink` (shown over links) and
+`copy`, the platform's Copy of the selection; a `label` replaces their own.
+
+```tsx tabs
+<TextView
+  markdown={reply}
+  selectable
+  contextMenu={[
+    { id: "openLink" },
+    { id: "copyLink" },
+    { id: "copy" },
+    { id: "quote", label: "Quote in Reply" },
+  ]}
+  onContextMenuSelect={({ id, url }) => {
+    if (id === "quote") quoteSelection(url);
+  }}
+/>
+```
+
+```rust tabs
+use nsh_base::{TextViewContextMenuSelectEvent, TextViewMenuItem, text_view};
+
+text_view()
+    .markdown(reply)
+    .selectable(true)
+    .context_menu(vec![
+        TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK),
+        TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
+        TextViewMenuItem::new(TextViewMenuItem::COPY),
+        TextViewMenuItem::new("quote").with_label("Quote in Reply"),
+    ])
+    .on_context_menu_select(|e: &TextViewContextMenuSelectEvent| {
+        if e.id == "quote" {
+            quote_selection(e.url.clone());
+        }
+    })
+```
+
+The default is the link's two items, so a right click outside links keeps the platform's own menu (Copy and Select
+All over a selection). `contextMenu={[]}` leaves every right click to the platform. Whether the text outside links
+listens, which an item of the app's or `copy` asks for, is read when the view is made; the items themselves follow
+changes. The menu is the system's (`Menu.popup` of `nsh/desktop`), so it looks as each desktop's menus do. On the web,
+a link to a page is an `<a href>` and the browser shows its own menu for links. On iOS and Android a held finger keeps
+the platform's own text gestures.
+
 ## Render functions
 
 Render functions put the app's own content into the document. Each one takes the value of a part and returns its content (JSX in TSX, an element in Rust); a
@@ -414,7 +473,7 @@ rendered again.
 | `renderCodeBlockAction` | `.render_code_block_action(\|action\| ..)` | `TextViewCodeAction` | The icon of a code block action of the app's (`codeBlockActions`); the button around it is `TextView`'s. |
 | `renderTableActions` | `.render_table_actions(\|table\| ..)` | `TextViewTable` (`Table`) | Adds content above a table (copy, export). |
 | `renderMath` | `.render_math(\|math\| ..)` | `TextViewMath` | Replaces a formula: `{ tex, display }`, `display` for a `$$…$$` block. |
-| `renderImage` | `.render_image(\|image\| ..)` | `TextViewImage` (`Image`) | Replaces an image (`{ src, alt, title }`): your own loading, sizing, a viewer on press. |
+| `renderImage` | `.render_image(\|InContext(image, context)\| ..)` | `TextViewImage` (`Image`), then `TextViewImageContext` | Replaces an image (`{ src, alt, title }`): your own loading, sizing, a viewer on press. The second argument says what surrounds the image: `context.link` (`{ url, title }`) is the link it is in. |
 | `renderCustom` | `.render_custom(\|node\| ..)` | `TextViewCustomNode` (`CustomNode`) | Shows a custom node, by its `name` ([Markdown extensions](#markdown-extensions)). |
 
 Code blocks carry actions over their top right corner, all drawn alike: ghost buttons whose background shows while
@@ -481,14 +540,14 @@ import { Image, View } from "nsh";
 ```rust tabs
 use nsh_base::text_view;
 use nsh_base::text_view::{CodeBlock, Image};
-use nsh_base::TextViewMath;
+use nsh_base::{TextViewImageContext, TextViewMath};
 use nsh_core::prelude::*;
 
 fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
     text_view()
         .markdown(move || markdown.get())
         .render_code_block(|code: &CodeBlock| highlighted(code.language.clone(), code.code.clone()))
-        .render_image(|img: &Image| {
+        .render_image(|InContext(img, _): &InContext<Image, TextViewImageContext>| {
             image(img.src.clone())
                 .label(img.alt.clone())
                 .aspect_ratio(16.0 / 9.0)
@@ -834,6 +893,48 @@ markdown-rs's syntax, and `ParseContext` reads a node's children as the parser d
 read a part at a time. Long documents stay fast with plugins; a plugin whose `configure` turns a construct on or off
 has each text parsed in one go.
 
+`ParseContext::conversion_id` tells conversions apart. Every callback of one conversion (a `Parser::markdown` call, or
+a text a `TextView` reads) gets the same `ConversionId`: the nodes read with `ParseContext::blocks` and `inlines`, the
+parts of a long text, a container's content and footnotes. Each conversion gets a new one, even of the same text, in
+views that share their plugins, and in a `Parser::markdown` called inside a callback. A plugin that works something out
+from the whole source does it once per conversion and keeps it under the id; the id says nothing about how many times
+or in what order nodes are offered.
+
+```rust
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use nsh_base::text_view::{ConversionId, ParseContext};
+
+/// Abbreviations and their titles.
+type Terms = Rc<HashMap<String, String>>;
+
+/// `*[HTML]: HyperText Markup Language` lines anywhere in the text, read once
+/// per conversion and consulted by the plugin's `inline`.
+#[derive(Default)]
+struct Abbreviations {
+    last: RefCell<Option<(ConversionId, Terms)>>,
+}
+
+impl Abbreviations {
+    fn of(&self, cx: &ParseContext<'_>) -> Terms {
+        let mut last = self.last.borrow_mut();
+        if let Some((id, terms)) = &*last
+            && *id == cx.conversion_id()
+        {
+            return terms.clone();
+        }
+        let terms: Terms = Rc::new(
+            cx.source()
+                .lines()
+                .filter_map(|line| line.strip_prefix("*[")?.split_once("]: "))
+                .map(|(term, title)| (term.to_owned(), title.to_owned()))
+                .collect(),
+        );
+        *last = Some((cx.conversion_id(), terms.clone()));
+        terms
+    }
+}
+```
+
 ## Props
 
 | Prop | Rust | Type | Default | Description |
@@ -848,7 +949,9 @@ has each text parsed in one go.
 | `styles` | `.styles(..)` | `TextViewStyles` | `{}` | Inline styles by part (each a `StyleProp<TextStyle>`), over the classes. |
 | `selectable` | `.selectable(..)` | `boolean` | `false` | The document is selectable as one: a selection runs across its paragraphs, headings, cells and code blocks ([Text selection](./text-selection.md)). |
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | What a press on a link does: reports it (`onLinkPress`), and with `"open"` also opens a link to another site or app outside the app ([Links](#links)). |
+| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]` (`{ id, label? }`) | `[{ id: "openLink" }, { id: "copyLink" }]` | The items of the menu a right click opens on the desktops: the built-in `openLink`, `copyLink` (over links) and `copy`, and the app's ([Context menu](#context-menu)). |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | Code blocks show their horizontal scroll indicator. |
+| `codeBlockLanguageLabel` | `.code_block_language_label(..)` | `boolean` | `true` | Code blocks name their language above the code in a terminal. Turn it off when the app shows the language itself, in a header of its own around the view; the code is still highlighted by its language. |
 | `tableScrollbar` | `.table_scrollbar(..)` | `boolean` | `true` | Tables show their horizontal scroll indicator. |
 | `streamingCaret` | `.streaming_caret(..)` | `JSX.Element` | | Shown at the end of the document: inline after the last text, else on its own line. |
 | `renderCustom` | `.render_custom(\|node\| ..)` | `(node: TextViewCustomNode) => JSX.Element` | | Shows custom nodes. |
@@ -857,7 +960,7 @@ has each text parsed in one go.
 | `renderCodeBlockAction` | `.render_code_block_action(\|action\| ..)` | `(action: TextViewCodeAction) => JSX.Element` | | The icon of an action of the app's. |
 | `renderTableActions` | `.render_table_actions(\|table\| ..)` | `(table: TextViewTable) => JSX.Element` | | Content above each table. |
 | `renderMath` | `.render_math(\|math\| ..)` | `(math: TextViewMath) => JSX.Element` | | Shows formulas. |
-| `renderImage` | `.render_image(\|image\| ..)` | `(image: TextViewImage) => JSX.Element` | | Shows images. |
+| `renderImage` | `.render_image(\|InContext(image, context)\| ..)` | `(image: TextViewImage, context: TextViewImageContext) => JSX.Element` | | Shows images; `context.link` is the link around the image, if any. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | | The root, a column of the blocks; its text styles pass to every part (typed text styles: `styles.root`). |
 
 In Rust the classes and styles by part are `TextViewClasses` and `TextViewStyles`; a Rust view usually styles the
@@ -868,6 +971,7 @@ parts with [`TextViewParts`](#typed-part-styles).
 | Event | Rust | Description |
 |---|---|---|
 | `onLinkPress` | `.on_link_press(\|event: &TextViewLinkPressEvent\| ..)` | A link was pressed: `{ url, modifiers }`: its URL, `#anchor` for a heading, `#footnote-<label>` for a footnote, and the modifier keys held. |
+| `onContextMenuSelect` | `.on_context_menu_select(\|event: &TextViewContextMenuSelectEvent\| ..)` | An item of the context menu was chosen, after a built-in one did its part: `{ id, url? }`, the link's URL when the menu was opened on one. |
 | `onCodeBlockAction` | `.on_code_block_action(\|event: &TextViewCodeActionEvent\| ..)` | A code block's action was pressed (after `copy` copied). |
 | `onSelectionChange` | `.on_selection_change(\|event: &TextViewSelectionEvent\| ..)` | The selection of a `selectable` `TextView` changed: `{ text, start, bounds, pageBounds }`, the selected text as Copy takes it and its box, `""` once nothing is selected ([Reading the selection](./text-selection.md#reading-the-selection)). Inside a selectable view the outer view reports instead. |
 

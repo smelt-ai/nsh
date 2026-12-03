@@ -24,7 +24,7 @@ use rustc_hash::FxHashMap;
 use tokio::runtime::Handle;
 
 use crate::{
-    Command, Dialog, NodeId, ROOT_ID, StatusBarSetting,
+    AlertDialogRequest, Command, NodeId, ROOT_ID, StatusBarSetting,
     geometry::{DevicePixels, Size},
     time::Instant,
 };
@@ -77,7 +77,7 @@ pub(crate) enum Action {
         to: NodeId,
     },
     /// A dialog; its answer resolves the slot.
-    Dialog(Dialog, Rc<RefCell<Output<DialogReply>>>),
+    Dialog(AlertDialogRequest, Rc<RefCell<Output<DialogReply>>>),
     /// Close the dialog whose answer resolves the slot, answering it as
     /// dismissed ([`DialogCloser::close`]).
     CloseDialog(Rc<RefCell<Output<DialogReply>>>),
@@ -146,26 +146,6 @@ pub(crate) enum Action {
     /// Lets the user pick a color on the screen; the color (none when
     /// cancelled or not supported) resolves the slot.
     PickScreenColor(AnswerSlot<Option<crate::Hsla>>),
-    /// Shows the system's share sheet ([`crate::share`]); how it ended, or
-    /// why it could not share, resolves the slot.
-    Share(
-        crate::share::ShareRequest,
-        AnswerSlot<Result<crate::share::ShareOutcome, crate::share::ShareError>>,
-    ),
-    /// Whether the platform shows a share sheet and the app's capabilities
-    /// grant `share`.
-    ShareAvailable(AnswerSlot<bool>),
-    /// Opens a web sign-in session ([`crate::auth_session`]); how it ended,
-    /// or why it could not run, resolves the slot.
-    AuthSession(
-        crate::auth_session::AuthSessionRequest,
-        AnswerSlot<
-            Result<crate::auth_session::AuthSessionOutcome, crate::auth_session::AuthSessionError>,
-        >,
-    ),
-    /// Closes the app's waiting web sign-in session, answering it as
-    /// cancelled ([`crate::element::close_auth_session`]).
-    CloseAuthSession,
     /// Renders a drawing offscreen into an image
     /// ([`crate::canvas::render`]); the image's bytes, or why not, resolve
     /// the slot.
@@ -182,9 +162,20 @@ pub(crate) enum Action {
         Option<bool>,
         AnswerSlot<Result<bool, crate::desktop::LaunchAtLoginError>>,
     ),
+    /// The distance overlays without a `margin` keep from the window's
+    /// edges ([`crate::element::set_snap_to_window_margin`]).
+    SnapToWindowMargin(crate::geometry::Points),
+    /// Chooses the application menu's item `id`, as the platform reports
+    /// a choice of its menu bar ([`super::desktop::choose_application_menu_item`]).
+    ChooseMenuItem(u32),
     /// The next link the system hands the app ([`crate::url_scheme`])
-    /// resolves the slot, those that came before first.
-    NextUrlSchemeOpen(AnswerSlot<String>),
+    /// resolves the slot, those that came before first; every slot waiting
+    /// then gets it. The task that asks, if any, is the listener: one that
+    /// asked before gets first the links that came since its last one.
+    NextUrlSchemeOpen(Option<u64>, AnswerSlot<String>),
+    /// The next link of the scheme (lowered) that comes while the slot
+    /// waits resolves it, and no other listener gets that link.
+    NextUrlSchemeOpenFor(String, AnswerSlot<String>),
     /// The next files the system opens the app with
     /// ([`crate::file_type`]) resolve the slot, all that came before at
     /// once.
@@ -519,6 +510,8 @@ struct Inner {
 pub(crate) struct Executor {
     inner: RefCell<Inner>,
     ready: Arc<Ready>,
+    /// The task being polled.
+    current: std::cell::Cell<Option<u64>>,
     /// The runtime tasks are polled in the context of.
     runtime: RefCell<Option<Handle>>,
     /// Native animation nodes and animations made so far (their ids are
@@ -538,6 +531,9 @@ pub(crate) struct Executor {
     pub(crate) quit: Rc<RefCell<super::quit::QuitListeners>>,
     /// The quit listeners' work still running ([`crate::Core::start_quit`]).
     pub(crate) quitting: Rc<std::cell::Cell<usize>>,
+    /// The JS calls of an `async fn` into Rust still running (a native
+    /// module's or a class's): what they wait on answers from elsewhere.
+    pub(crate) calls: Rc<std::cell::Cell<usize>>,
     /// What hears the user ask to quit ([`super::desktop::on_quit_request`]).
     pub(crate) quit_requests: Rc<RefCell<super::quit::QuitRequestListeners>>,
     /// What hears the OS ask the app to show itself
@@ -758,12 +754,15 @@ impl Executor {
                 id,
                 ready: self.ready.clone(),
             }));
-            let done = match super::component::caught(|| {
+            let outer = self.current.replace(Some(id));
+            let polled = super::component::caught(|| {
                 future
                     .as_mut()
                     .poll(&mut TaskContext::from_waker(&waker))
                     .is_ready()
-            }) {
+            });
+            self.current.set(outer);
+            let done = match polled {
                 Ok(done) => done,
                 // A task that panicked ends; its component failed.
                 Err(message) => {
@@ -783,6 +782,16 @@ impl Executor {
             }
         }
         true
+    }
+
+    /// The task being polled, if code runs in one.
+    pub(crate) fn current_task(&self) -> Option<u64> {
+        self.current.get()
+    }
+
+    /// Whether task `id` still runs.
+    pub(crate) fn has_task(&self, id: u64) -> bool {
+        self.inner.borrow().tasks.contains_key(&id)
     }
 
     #[cfg(test)]
@@ -871,6 +880,13 @@ pub(crate) struct Output<T> {
 
 /// Where an [`Answer`] comes from.
 pub(crate) type AnswerSlot<T> = Rc<RefCell<Output<T>>>;
+
+/// Whether the [`Answer`] of `slot` is still there to take a value: a
+/// task cancelled, or the losing branch of a `select!`, dropped it, and
+/// what is delivered to its slot then goes nowhere.
+pub(crate) fn awaited<T>(slot: &AnswerSlot<T>) -> bool {
+    Rc::strong_count(slot) > 1
+}
 
 impl<T> Default for Output<T> {
     fn default() -> Self {

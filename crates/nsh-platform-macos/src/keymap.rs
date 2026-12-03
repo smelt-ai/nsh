@@ -189,7 +189,7 @@ pub(crate) fn keystroke(event: &NSEvent) -> Option<Keystroke> {
         121 => Key::PageDown,
         _ => match function_key(code) {
             Some(n) => Key::F(n),
-            None => Key::Char(character(event, modifiers.shift)?),
+            None => Key::Char(character(event, modifiers)?),
         },
     };
     Some(Keystroke { modifiers, key })
@@ -203,8 +203,24 @@ pub(crate) fn reloads(event: &NSEvent) -> bool {
 
 /// The character `event`'s key types without modifiers (Shift included:
 /// Shift+/ is `shift+/`), in lower case; on a layout that types no ASCII
-/// there, the US layout's character of the key, as menus match it.
-fn character(event: &NSEvent, shift: bool) -> Option<char> {
+/// there, the US layout's character of the key, as menus match it. With
+/// Command or Control, a number row key is its US digit, as menus match it
+/// too: Czech types `+` on the 1 key and AZERTY `&` (#3859).
+fn character(event: &NSEvent, modifiers: Modifiers) -> Option<char> {
+    if let Some(digit) = shortcut_digit(event.keyCode(), modifiers) {
+        return Some(digit);
+    }
+    let shift = modifiers.shift;
+    // A letter is the same key with Shift or without: the event's own
+    // letter, as without Shift. Applying no modifiers translates the key
+    // code again through the current layout, which for a key code from
+    // another layout (QWERTZ swaps Z and Y) is another letter.
+    if let Some(c) = event
+        .charactersIgnoringModifiers()
+        .and_then(|s| letter(&s.to_string()))
+    {
+        return Some(c);
+    }
     let typed = if shift {
         event.charactersByApplyingModifiers(NSEventModifierFlags::empty())
     } else {
@@ -214,6 +230,25 @@ fn character(event: &NSEvent, shift: bool) -> Option<char> {
         Some(c) if c.is_ascii_graphic() => Some(c.to_ascii_lowercase()),
         _ => crate::input::us_key(event.keyCode()),
     }
+}
+
+/// The US digit of the number row key `code` when `modifiers` make the key
+/// a shortcut (Command or Control): none for another key or without them.
+fn shortcut_digit(code: u16, modifiers: Modifiers) -> Option<char> {
+    if !(modifiers.cmd || modifiers.ctrl) {
+        return None;
+    }
+    crate::input::us_key(code).filter(char::is_ascii_digit)
+}
+
+/// The letter, in lower case, that `typed` (an event's characters) starts
+/// with: none for any other character.
+fn letter(typed: &str) -> Option<char> {
+    typed
+        .chars()
+        .next()
+        .filter(char::is_ascii_alphabetic)
+        .map(|c| c.to_ascii_lowercase())
 }
 
 /// The virtual key codes of F1 to F20.
@@ -246,5 +281,52 @@ mod tests {
         assert_eq!(super::function_key_code(20), Some(90));
         assert_eq!(super::function_key_code(0), None);
         assert_eq!(super::function_key_code(21), None);
+    }
+
+    /// A key event's letter is its own, with Shift as without: not the
+    /// letter its key code types on the current layout (QWERTZ's Z is the
+    /// US layout's Y, #3245).
+    #[test]
+    fn a_letter_is_the_events_own_with_shift() {
+        assert_eq!(super::letter("Z"), Some('z'));
+        assert_eq!(super::letter("z"), Some('z'));
+        assert_eq!(super::letter("Y"), Some('y'));
+        // Not a letter: the key's character without Shift decides.
+        assert_eq!(super::letter("?"), None);
+        assert_eq!(super::letter("1"), None);
+        assert_eq!(super::letter("é"), None);
+        assert_eq!(super::letter(""), None);
+    }
+
+    /// With Command or Control, a number row key is its US digit whatever
+    /// the layout types there (Czech `+` on 1, #3859); without them, the
+    /// layout's own character decides.
+    #[test]
+    fn a_number_row_shortcut_is_its_us_digit() {
+        use nsh_core::keymap::Modifiers;
+        let cmd = Modifiers {
+            cmd: true,
+            ..Modifiers::default()
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let cmd_shift = Modifiers { shift: true, ..cmd };
+        // kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_0.
+        assert_eq!(super::shortcut_digit(18, cmd), Some('1'));
+        assert_eq!(super::shortcut_digit(19, ctrl), Some('2'));
+        assert_eq!(super::shortcut_digit(29, cmd_shift), Some('0'));
+        // Not the number row: kVK_ANSI_A, kVK_ANSI_Equal.
+        assert_eq!(super::shortcut_digit(0, cmd), None);
+        assert_eq!(super::shortcut_digit(24, cmd), None);
+        // No shortcut modifier.
+        assert_eq!(super::shortcut_digit(18, Modifiers::default()), None);
+        let alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(super::shortcut_digit(18, alt_shift), None);
     }
 }

@@ -10,18 +10,24 @@
 //! window server shows as it is. The page's first frame shows its text,
 //! and the commit only carries the surfaces.
 //!
-//! A raster is a picture of one `MountItem::Text` at the size its view's
-//! `MountItem::Frame` in the same batch gives it, at the window's backing
-//! scale. Whatever it cannot know draws on the main thread as before: a
-//! layer of another size or density (a view still waiting to be placed, a
-//! scaled ancestor), a selection, an animated or transitioning color. A
-//! raster is shown once, when its view is first drawn; every later redraw
+//! A raster is a picture of one `MountItem::Text` at its view's known
+//! `MountItem::Frame` size (remembered across batches in [`State`], so an
+//! updated text whose frame did not change—such as a recycled list
+//! cell—still paints off the main thread), at the window's backing scale.
+//! Whatever it cannot know draws on the main thread as before: a layer of
+//! another size or density (a view still waiting to be placed, a scaled
+//! ancestor), a selection, an animated or transitioning color, or a
+//! colors-only re-paint keeping the same layout (`super::damage` partial
+//! redraw). A raster is shown once when its text draws; every later redraw
 //! (selection, colors, density) is Core Animation's again, and a text out
 //! of sight when its batch is applied drops its raster
 //! ([`super::drop_raster`]), so no picture waits for a view that may never
 //! show.
 
-use std::sync::Arc;
+use std::{
+    any::Any,
+    sync::{Arc, Weak},
+};
 
 use nsh_core::{AttributedText, MountBatch, MountItem, NodeId, Points, Size, TextLayout};
 use objc2::rc::Retained;
@@ -37,7 +43,7 @@ use objc2_io_surface::{
     kIOSurfaceColorSpace, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
 };
 use objc2_quartz_core::CALayer;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::CoreTextLayout;
 
@@ -100,29 +106,55 @@ impl Rasters {
     }
 }
 
-/// Paints the texts of `batch` whose view gets a frame in it (new views,
-/// resized ones) at the backing `scale`, on the engine thread and as many
-/// others as there are texts to share (up to [`MAX_THREADS`]). Each view's
-/// last text item counts: the earlier are replaced before anything draws.
-pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat) -> Rasters {
-    if !(scale.is_finite() && scale > 0.0) {
-        return Rasters::default();
-    }
-    let mut sizes: FxHashMap<NodeId, Size<Points>> = FxHashMap::default();
+/// What [`prerender`] remembers across a surface's batches so a text
+/// updated without a new `MountItem::Frame` (such as a recycled `<List>`
+/// cell whose relative frame did not change) still paints off the main
+/// thread at its known view size.
+#[derive(Default)]
+pub(crate) struct State {
+    /// Last known `MountItem::Frame` size of each live node.
+    sizes: FxHashMap<NodeId, Size<Points>>,
+    /// Weak handle to the last pre-rendered `TextLayout` of each live text
+    /// node, so colors-only updates that keep the same layout
+    /// (`super::damage` partial redraws) do not re-rasterize the whole text
+    /// into a new surface.
+    layouts: FxHashMap<NodeId, Weak<dyn Any + Send + Sync>>,
+}
+
+/// Paints the texts of `batch` that are new, re-laid out, or resized at
+/// the backing `scale` using each view's latest `MountItem::Frame` size in
+/// `state`, on the engine thread and as many others as there are texts to
+/// share (up to [`MAX_THREADS`]). Each view's last text item counts: the
+/// earlier are replaced before anything draws. Same-layout updates at the
+/// same view size are skipped so partial color redraws keep their backing
+/// store.
+pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters {
+    let mut resized: FxHashSet<NodeId> = FxHashSet::default();
     let mut texts: FxHashMap<NodeId, usize> = FxHashMap::default();
     for (i, item) in batch.items.iter().enumerate() {
         match item {
+            MountItem::Create { id, .. } => {
+                state.sizes.remove(id);
+                state.layouts.remove(id);
+            }
             MountItem::Frame { id, frame } => {
-                sizes.insert(*id, frame.size);
+                if state.sizes.insert(*id, frame.size) != Some(frame.size) {
+                    resized.insert(*id);
+                }
             }
             MountItem::Text { id, .. } => {
                 texts.insert(*id, i);
             }
             MountItem::Delete { id } => {
+                state.sizes.remove(id);
+                state.layouts.remove(id);
                 texts.remove(id);
             }
             _ => {}
         }
+    }
+    if !(scale.is_finite() && scale > 0.0) {
+        return Rasters::default();
     }
     let mut jobs: Vec<Job<'_>> = texts
         .into_iter()
@@ -136,7 +168,16 @@ pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat) -> Rasters {
             else {
                 return None;
             };
-            let size = sizes.get(&id)?;
+            let size = state.sizes.get(&id)?;
+            let same_layout = state
+                .layouts
+                .get(&id)
+                .and_then(Weak::upgrade)
+                .is_some_and(|prev| Arc::ptr_eq(&prev, &layout.0));
+            state.layouts.insert(id, Arc::downgrade(&layout.0));
+            if same_layout && !resized.contains(&id) {
+                return None;
+            }
             Some(Job {
                 id,
                 text,
@@ -223,8 +264,9 @@ impl Job<'_> {
             return None;
         }
         let (w, h) = (w as usize, h as usize);
-        let surface = surface(w, h)?;
-        // SAFETY: the surface is new and this thread's alone: locked for
+        let surface = POOL.take(w, h)?;
+        // SAFETY: the surface is this thread's alone (new, or a pooled one
+        // nothing else holds or shows, see [`Pool::take`]): locked for
         // writing while the context draws into its memory, `h` rows of
         // `bytes_per_row` bytes, and unlocked before anyone else sees it.
         unsafe {
@@ -329,6 +371,145 @@ fn surface(w: usize, h: usize) -> Option<CFRetained<IOSurfaceRef>> {
     Some(surface)
 }
 
+/// The surfaces of the rasters painted, by pixel size, to paint again
+/// once nothing shows them: a recycled list cell paints a text of the same
+/// size as the one it showed, and making an IOSurface is a call into the
+/// kernel that costs more than painting a short text into it.
+static POOL: Pool = Pool::new();
+
+/// At most this many surfaces of one size are kept to be reused.
+const POOL_PER_SIZE: usize = 64;
+
+/// At most this many bytes of surfaces are kept to be reused; past it, the
+/// least recently used free ones are let go.
+const POOL_BYTES: usize = 64 << 20;
+
+struct Pool(std::sync::Mutex<PoolState>);
+
+#[derive(Default)]
+struct PoolState {
+    sizes: FxHashMap<(usize, usize), Vec<Pooled>>,
+    bytes: usize,
+    /// Counts the surfaces taken, to tell the least recently used.
+    clock: u64,
+}
+
+struct Pooled {
+    surface: CFRetained<IOSurfaceRef>,
+    used: u64,
+}
+
+// SAFETY: IOSurfaces are shared between threads (and processes); the pool
+// hands one out only while nothing else holds it.
+unsafe impl Send for Pooled {}
+
+impl Pooled {
+    /// Whether nothing but the pool holds it, in this process (a layer's
+    /// `contents`, a raster) or out of it (the window server showing it).
+    fn free(&self) -> bool {
+        self.surface.retain_count() == 1 && !self.surface.is_in_use()
+    }
+
+    fn bytes(&self) -> usize {
+        self.surface.bytes_per_row() * self.surface.height()
+    }
+}
+
+impl Pool {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(PoolState {
+            sizes: FxHashMap::with_hasher(rustc_hash::FxBuildHasher),
+            bytes: 0,
+            clock: 0,
+        }))
+    }
+
+    /// A surface of `w` × `h` pixels to paint into: a free pooled one, or a
+    /// new one, kept to be reused once nothing shows it.
+    ///
+    /// The pool is locked only to look a surface up and to keep a new one:
+    /// making an IOSurface is a call into the kernel, and a batch's paint
+    /// threads all take surfaces at once. While a window is resized every
+    /// text's size is new, so each take makes one: made under the lock,
+    /// the threads would wait on each other's and paint in turn.
+    fn take(&self, w: usize, h: usize) -> Option<CFRetained<IOSurfaceRef>> {
+        let Ok(mut pool) = self.0.lock() else {
+            return surface(w, h);
+        };
+        pool.clock += 1;
+        let clock = pool.clock;
+        if let Some(pooled) = pool
+            .sizes
+            .get_mut(&(w, h))
+            .and_then(|list| list.iter_mut().find(|p| p.free()))
+        {
+            pooled.used = clock;
+            return Some(pooled.surface.clone());
+        }
+        drop(pool);
+        let surface = surface(w, h)?;
+        let Ok(mut pool) = self.0.lock() else {
+            return Some(surface);
+        };
+        let list = pool.sizes.entry((w, h)).or_default();
+        if list.len() >= POOL_PER_SIZE {
+            return Some(surface);
+        }
+        list.push(Pooled {
+            surface: surface.clone(),
+            used: clock,
+        });
+        pool.bytes += surface.bytes_per_row() * surface.height();
+        let freed = if pool.bytes > POOL_BYTES {
+            pool.trim()
+        } else {
+            Vec::new()
+        };
+        drop(pool);
+        // Let go with the pool unlocked: freeing a surface is a call into
+        // the kernel too.
+        drop(freed);
+        Some(surface)
+    }
+}
+
+impl PoolState {
+    /// Takes out the least recently used free surfaces until the pool is
+    /// within [`POOL_BYTES`] (or none is free), for the caller to let go
+    /// once the pool is unlocked.
+    #[must_use]
+    fn trim(&mut self) -> Vec<Pooled> {
+        let mut out = Vec::new();
+        let mut free: Vec<(u64, (usize, usize))> = self
+            .sizes
+            .iter()
+            .flat_map(|(size, list)| {
+                list.iter()
+                    .filter(|p| p.free())
+                    .map(move |p| (p.used, *size))
+            })
+            .collect();
+        free.sort_unstable();
+        for (used, size) in free {
+            if self.bytes <= POOL_BYTES * 3 / 4 {
+                break;
+            }
+            let Some(list) = self.sizes.get_mut(&size) else {
+                continue;
+            };
+            if let Some(i) = list.iter().position(|p| p.used == used && p.free()) {
+                let pooled = list.swap_remove(i);
+                self.bytes -= pooled.bytes();
+                out.push(pooled);
+            }
+            if list.is_empty() {
+                self.sizes.remove(&size);
+            }
+        }
+        out
+    }
+}
+
 /// Shows `raster` in `layer`, the content layer of a text drawn with
 /// nothing the raster leaves out; whether it could (the layer's size and
 /// density are those it was painted for).
@@ -362,10 +543,10 @@ mod tests {
         CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGBitmapContextGetHeight,
         CGBitmapContextGetWidth, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
     };
-    use objc2_io_surface::IOSurfaceLockOptions;
+    use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef};
     use objc2_quartz_core::CALayer;
 
-    use super::{super::CoreTextEngine, prerender};
+    use super::{super::CoreTextEngine, POOL, Rasters, State, prerender};
 
     /// What the probe layer paints.
     type Paint = Box<dyn Fn(&CGContext)>;
@@ -531,7 +712,7 @@ mod tests {
             ],
         };
         let scale: CGFloat = 2.0;
-        let mut rasters = prerender(&batch, scale);
+        let mut rasters = prerender(&batch, scale, &mut State::default());
         let MountItem::Text {
             text,
             layout,
@@ -599,5 +780,178 @@ mod tests {
             worst <= 2,
             "colors differ by up to {worst} in {differing} pixels"
         );
+    }
+
+    #[test]
+    fn updated_text_reuses_remembered_frame_size_until_deleted() {
+        let engine = CoreTextEngine::default();
+        let mut state = State::default();
+        let scale: CGFloat = 2.0;
+
+        // Batch 1: initial frame + text yields a raster and remembers the size.
+        let (first, size) = text_item(&engine, 2);
+        let view = Size::new(size.width + Points(8.0), size.height + Points(6.0));
+        let mut rasters = prerender(
+            &MountBatch {
+                items: vec![
+                    MountItem::Frame {
+                        id: 2,
+                        frame: Bounds::new(Point::default(), view),
+                    },
+                    first.clone(),
+                ],
+            },
+            scale,
+            &mut state,
+        );
+        let MountItem::Text {
+            text: first_text,
+            layout: first_layout,
+            content,
+            ..
+        } = &first
+        else {
+            unreachable!()
+        };
+        assert!(rasters.take(2, first_text, first_layout).is_some());
+
+        // Batch 2: updated text with a new layout (e.g. a recycled List cell)
+        // and no MountItem::Frame reuses the remembered view size.
+        let (second, _) = text_item(&engine, 2);
+        let MountItem::Text {
+            text: second_text,
+            layout: second_layout,
+            ..
+        } = &second
+        else {
+            unreachable!()
+        };
+        let mut rasters = prerender(
+            &MountBatch {
+                items: vec![second.clone()],
+            },
+            scale,
+            &mut state,
+        );
+        assert!(rasters.take(2, second_text, second_layout).is_some());
+
+        // Batch 3: same layout at the same size (e.g. partial color redraw)
+        // skips pre-rendering so partial invalidation keeps its backing store.
+        let recolored_text = second_text.clone();
+        let mut rasters = prerender(
+            &MountBatch {
+                items: vec![MountItem::Text {
+                    id: 2,
+                    text: recolored_text.clone(),
+                    layout: second_layout.clone(),
+                    content: *content,
+                }],
+            },
+            scale,
+            &mut state,
+        );
+        assert!(rasters.take(2, &recolored_text, second_layout).is_none());
+
+        // Batch 4 & 5: deleting the node forgets its frame size.
+        let _ = prerender(
+            &MountBatch {
+                items: vec![MountItem::Delete { id: 2 }],
+            },
+            scale,
+            &mut state,
+        );
+        let (after_delete, _) = text_item(&engine, 2);
+        let MountItem::Text {
+            text: after_text,
+            layout: after_layout,
+            ..
+        } = &after_delete
+        else {
+            unreachable!()
+        };
+        let mut rasters = prerender(
+            &MountBatch {
+                items: vec![after_delete.clone()],
+            },
+            scale,
+            &mut state,
+        );
+        assert!(rasters.take(2, after_text, after_layout).is_none());
+    }
+
+    /// Live resize: every text's view changes size each frame, so no pooled
+    /// surface fits and each is new; the frame before stays shown (held)
+    /// until the next is painted. `cargo test -p nsh-platform-macos --lib
+    /// --release resize_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "live-resize timing benchmark"]
+    fn resize_bench() {
+        let engine = CoreTextEngine::default();
+        let n: u32 = std::env::var("BENCH_TEXTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120);
+        let frames: usize = std::env::var("BENCH_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60);
+        let items: Vec<(MountItem, Size<Points>)> =
+            (0..n).map(|i| text_item(&engine, 10_000 + i)).collect();
+        let mut state = State::default();
+        let mut shown: Option<Rasters> = None;
+        let mut times = Vec::new();
+        for f in 0..frames {
+            let mut batch = MountBatch { items: Vec::new() };
+            for (item, size) in &items {
+                let MountItem::Text { id, .. } = item else {
+                    unreachable!()
+                };
+                let view = Size::new(
+                    size.width + Points(8.0 + f as f32),
+                    size.height + Points(6.0),
+                );
+                batch.items.push(MountItem::Frame {
+                    id: *id,
+                    frame: Bounds::new(Point::default(), view),
+                });
+                batch.items.push(item.clone());
+            }
+            let t = std::time::Instant::now();
+            let rasters = prerender(&batch, 2.0, &mut state);
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(rasters.0.len(), n as usize);
+            shown = Some(rasters);
+        }
+        drop(shown);
+        let warm = &mut times[5..];
+        warm.sort_by(f64::total_cmp);
+        let at = |q: f64| warm[((warm.len() - 1) as f64 * q).round() as usize];
+        println!(
+            "prerender {n} texts x {} frames: p50 {:.2}ms p95 {:.2}ms max {:.2}ms",
+            warm.len(),
+            at(0.5),
+            at(0.95),
+            at(1.0)
+        );
+    }
+
+    #[test]
+    fn a_surface_nothing_holds_is_painted_again() {
+        // Sizes no other test uses, so the shared pool is this test's.
+        let (w, h) = (37, 23);
+        let first = POOL.take(w, h).unwrap();
+        let held = POOL.take(w, h).unwrap();
+        // One still held (as by a raster or a layer's contents) is not
+        // handed out again.
+        assert!(!std::ptr::eq(&*first, &*held));
+        let ptr: *const IOSurfaceRef = &*first;
+        drop(first);
+        let again = POOL.take(w, h).unwrap();
+        assert!(std::ptr::eq(&*again, ptr));
+        assert_eq!((again.width(), again.height()), (w, h));
+        drop(held);
+        // Another size never gets it.
+        let other = POOL.take(w + 1, h).unwrap();
+        assert!(!std::ptr::eq(&*other, ptr));
     }
 }

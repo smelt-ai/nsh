@@ -7,13 +7,14 @@
 //! trigger's again as a menu or popover closes, so Return during its exit
 //! chooses nothing in it and opens it again, its keys working as before. A tooltip's `delay` of `Infinity` never ends and
 //! one of `NaN` is none; the focus the keyboard moves to its trigger shows
-//! a tooltip in every idiom until it leaves or Escape is pressed, while a
+//! a tooltip, except on macOS and iOS, until it leaves or Escape is pressed, while a
 //! press or a tap that gives the trigger the focus leaves it to the
 //! pointer. Moving on from a trigger whose tooltip the pointer showed, the
 //! next one's shows at once within the 300 ms grace period, until a press or
 //! Escape ends it. Escape or a choice closes a menu
-//! whose `open` the app controls every time, also when the app opened it itself. On a manual clock: time moves only as the test
-//! says.
+//! whose `open` the app controls every time, also when the app opened it itself. A popover or menu the app kept
+//! open after a press outside, then closed itself, gives the trigger the keyboard back. On a manual clock: time moves
+//! only as the test says.
 
 use std::{
     collections::HashMap,
@@ -22,8 +23,8 @@ use std::{
 };
 
 use nsh_base::{
-    MenuEvent, PopoverEvent, TooltipElement, TooltipEvent, button, menu, menu_item, popover,
-    submenu, tooltip,
+    MenuEvent, OpenChangeReason, PopoverEvent, TooltipElement, TooltipEvent, button, menu,
+    menu_item, popover, submenu, tooltip,
 };
 use nsh_core::{
     MountItem, NodeId, Size,
@@ -689,6 +690,159 @@ fn a_popover_closed_with_escape_takes_no_return_on_its_way_out() {
     );
 }
 
+/// A popover whose `open` the app controls and keeps when a press outside
+/// asks to close it, a button `Apply` inside that closes it (the app
+/// setting `open`), a view `elsewhere` beside it, and the reports of
+/// `onOpenChange` on screen.
+#[component]
+fn KeptPopoverScreen() -> impl IntoElement {
+    let open = signal(false);
+    let changes = signal(Vec::<String>::new());
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            popover()
+                .open(move || Some(open.get()))
+                .on_open_change(move |e: &PopoverEvent| {
+                    if let PopoverEvent::OpenChange(next, reason) = e {
+                        changes.update(|c| c.push(format!("{next}:{reason:?}")));
+                        if *reason != OpenChangeReason::PressOutside {
+                            open.set(*next);
+                        }
+                    }
+                })
+                .trigger(
+                    view()
+                        .test_id("trigger")
+                        .w(px(100.0))
+                        .h(px(30.0))
+                        .child(text("Details")),
+                )
+                .child(
+                    view()
+                        .test_id("apply")
+                        .h(px(30.0))
+                        .on_press(move || open.set(false))
+                        .child(text("Apply")),
+                ),
+        )
+        .child(
+            view()
+                .test_id("elsewhere")
+                .w(px(40.0))
+                .h(px(40.0))
+                .on_press(|| {}),
+        )
+        .child(text(move || format!("changes:{}", changes.get().join(" "))))
+}
+
+#[test]
+fn a_popover_the_app_closes_after_keeping_it_open_gives_the_trigger_the_keyboard_back() {
+    let mut app = start(nsh_testing::windowed_root::<KeptPopoverScreen>(), false);
+    app.app.press_key("tab").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app.wait_for("Apply").unwrap();
+    // A press outside asks to close it (the focus leaves the popup); the
+    // app keeps it open.
+    app.app.press("id:elsewhere").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app
+        .wait_for("text:changes:true:TriggerPress false:PressOutside")
+        .unwrap();
+    assert!(app.app.shows("Apply"), "kept open");
+    // Tab comes back to the trigger, then to Apply in the popup.
+    app.app.press_key("tab").unwrap();
+    app.app.press_key("tab").unwrap();
+    // Return on Apply: the app closes it, and the keyboard goes back to
+    // the trigger, where Return opens it again.
+    app.app.press_key("enter").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    assert!(!app.app.shows("Apply"), "closed by the app");
+    app.app.press_key("enter").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    assert!(
+        app.app.shows("Apply"),
+        "opened again from the trigger: {:?}",
+        app.app.screen().texts()
+    );
+}
+
+/// A desktop menu whose `open` the app controls and keeps when a press
+/// outside asks to close it, F9 closing it as the app (setting `open`), a
+/// view `elsewhere` beside it, and the reports of `onOpenChange` on screen.
+#[component]
+fn KeptMenuScreen() -> impl IntoElement {
+    let open = signal(false);
+    let changes = signal(Vec::<String>::new());
+    on_key("f9", move |_| open.set(false));
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .open(move || Some(open.get()))
+                .on_open_change(move |e: &MenuEvent| {
+                    if let MenuEvent::OpenChange(next, reason) = e {
+                        changes.update(|c| c.push(format!("{next}:{reason:?}")));
+                        if *reason != OpenChangeReason::PressOutside {
+                            open.set(*next);
+                        }
+                    }
+                })
+                .trigger(
+                    view()
+                        .test_id("file")
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .child(text("File")),
+                )
+                .child(menu_item().accessibility_label("Open").child(text("Open")))
+                .child(menu_item().accessibility_label("Save").child(text("Save"))),
+        )
+        .child(
+            view()
+                .test_id("elsewhere")
+                .w(px(40.0))
+                .h(px(40.0))
+                .on_press(|| {}),
+        )
+        .child(text(move || format!("changes:{}", changes.get().join(" "))))
+}
+
+#[test]
+fn a_menu_the_app_closes_after_keeping_it_open_gives_the_trigger_the_keyboard_back() {
+    let mut app = start(nsh_testing::windowed_root::<KeptMenuScreen>(), false);
+    // Opened from the keyboard: the focus on Open.
+    app.app.press_key("tab").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app.wait_for("Save").unwrap();
+    // A press outside asks to close it (the focus leaves the popup); the
+    // app keeps it open.
+    app.app.press("id:elsewhere").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app
+        .wait_for("text:changes:true:TriggerPress false:PressOutside")
+        .unwrap();
+    assert!(app.app.shows("Save"), "kept open");
+    // The pointer moving over Save gives it the keyboard focus again.
+    app.app.hover("Save").unwrap();
+    // The app closes it itself: the keyboard goes back to the trigger,
+    // where Return opens it again.
+    app.app.press_key("f9").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    assert!(!app.app.shows("Save"), "closed by the app");
+    app.app.press_key("enter").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    assert!(
+        app.app.shows("Save"),
+        "opened again from the trigger: {:?}",
+        app.app.screen().texts()
+    );
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct TooltipProps {}
 
@@ -911,7 +1065,22 @@ fn the_focus_shows_a_tooltip_in(os: Os, idiom: Idiom) {
 
 #[test]
 fn the_keyboard_focus_shows_a_tooltip_on_a_desktop() {
-    the_focus_shows_a_tooltip_in(Os::MacOs, Idiom::Desktop);
+    the_focus_shows_a_tooltip_in(Os::Windows, Idiom::Desktop);
+}
+
+/// On macOS a tooltip shows only for the pointer, as AppKit's `toolTip`
+/// does: Tab onto its trigger shows the focus, not the tooltip.
+#[test]
+fn the_keyboard_focus_shows_no_tooltip_on_a_mac() {
+    let root = nsh_testing::windowed_root_with::<FocusScreen>(|| FocusProps { fields: false });
+    let mut app = start_on(root, false, Os::MacOs, Idiom::Desktop).app;
+    app.press_key("tab").unwrap();
+    app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(!app.shows("Tip"), "the keyboard's focus showed it");
+    assert!(app.shows("Changes:"), "nothing asked");
+    app.hover("id:trigger").unwrap();
+    app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(app.shows("Tip"), "the pointer still shows it");
 }
 
 /// A click that gives the trigger the focus shows no tooltip for that
@@ -920,7 +1089,7 @@ fn the_keyboard_focus_shows_a_tooltip_on_a_desktop() {
 #[test]
 fn a_click_that_focuses_the_trigger_leaves_its_tooltip_to_the_pointer() {
     let root = nsh_testing::windowed_root_with::<FocusScreen>(|| FocusProps { fields: false });
-    let mut app = start(root, false).app;
+    let mut app = start_on(root, false, Os::Windows, Idiom::Desktop).app;
     app.hover("id:trigger").unwrap();
     app.run_for(Duration::from_millis(600)).unwrap();
     assert!(app.shows("Tip"), "the pointer rested on it");
@@ -944,7 +1113,7 @@ fn a_click_that_focuses_the_trigger_leaves_its_tooltip_to_the_pointer() {
 #[test]
 fn the_keyboard_focus_shows_a_tooltip_on_a_phone() {
     let root = nsh_testing::windowed_root_with::<FocusScreen>(|| FocusProps { fields: true });
-    let mut app = start_on(root, false, Os::Ios, Idiom::Phone).app;
+    let mut app = start_on(root, false, Os::Android, Idiom::Phone).app;
     // A tap focusing the field (the app's `focus()` after it) shows none.
     app.press("id:focus").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
@@ -1124,7 +1293,7 @@ fn a_press_or_escape_ends_the_tooltips_grace_period() {
 
 #[test]
 fn a_tooltip_the_keyboard_focus_shows_starts_no_grace_period() {
-    let mut app = toolbar_app(500.0);
+    let mut app = toolbar_app_on(500.0, Os::Windows, Idiom::Desktop);
     // Tab to the first tool: its tooltip shows at once, for the focus.
     app.press_key("tab").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();

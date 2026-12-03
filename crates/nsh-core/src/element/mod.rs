@@ -30,6 +30,7 @@
 //! expands, so both stay dense. How the core runs components:
 //! `docs/dev/components.md`.
 
+mod accessor;
 mod ambient;
 pub(crate) mod animated;
 mod asset;
@@ -84,7 +85,8 @@ pub(crate) use events::download_target;
 /// turn on). Apps and the WebAssembly runtime, which write no declarations,
 /// go without ([`decl!`](crate::decl)): building the text took a native app
 /// about a megabyte at startup. The specs keep their shape (names, kinds,
-/// whether a method returns).
+/// whether a method returns). The feature also keeps the paths of the files
+/// of `assets!()` ([`AssetFile::source`]) in a release build.
 pub const DECLARATIONS: bool = cfg!(any(test, feature = "declarations"));
 
 /// Declaration text: `$text` where the build carries it
@@ -106,6 +108,8 @@ pub use nsh_macros::{
 };
 
 // The core's parts of `nsh_base`'s navigation and dialogs.
+#[allow(deprecated)]
+pub use self::host::{Modal, Screen, Stack};
 #[doc(hidden)]
 pub use self::host::{modal, screen, stack};
 pub(crate) use self::{
@@ -164,15 +168,15 @@ pub use self::{
     events::{
         CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, HintReason,
         ImageProgress, NativeEvent, OverlayPosition, PanEvent, ScrollEvent, Selection,
-        TextSelectionEvent, VideoInfo, VideoProgress, WebNavigation,
+        TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress, WebNavigation,
     },
     flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, when},
     host::{
-        CanvasArg, CanvasPaint, CanvasView, Input, InputAccessoryView, IntoUniform, Modal,
-        NativeView, Orientation, Overlay, Painter, Screen, Scroll, ShaderView, Stack, Svg, Uniform,
-        Video, WebView, canvas, input, input_accessory_view, native, overlay, screen_effect,
-        screen_transition, scroll, shader, shader_effect, shader_transition, svg, video, web_view,
-        web_view_html,
+        CanvasArg, CanvasPaint, CanvasView, Dialog, GpuView, Input, InputAccessoryView,
+        IntoUniform, NativeView, NavPage, NavStack, Orientation, Overlay, Painter, Scroll,
+        ShaderView, Svg, Uniform, Video, WebView, canvas, gpu_view, input, input_accessory_view,
+        native, overlay, screen_effect, screen_transition, scroll, shader, shader_effect,
+        shader_transition, svg, video, web_view, web_view_html,
     },
     js::{JsClass, JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsRaw},
     json_host::from_json,
@@ -207,7 +211,10 @@ pub use self::{
         DialogReply, ImageSize, Task,
     },
     tokens::{AdaptiveShadow, FONT_MONO, FONT_SANS, ThemeTokens, Token, TokenSource, Tokens},
-    value::{JsValue, NodeRef, PropEnum, PropError, SharedString, TsType, TsTypes, ts_of},
+    value::{
+        InContext, JsValue, NodeRef, PropEnum, PropError, SharedString, TsType, TsTypes,
+        render_params_of, ts_of,
+    },
     virtual_list::{ListLayout, ViewableItems, VirtualList, virtual_list},
     watch::OrderWatch,
 };
@@ -218,8 +225,8 @@ pub use crate::geometry::{
     relative, rems, size,
 };
 pub use crate::{
-    AccessibilityRole, AccessibilityState, AutoCapitalize, AutoFill, BackPhase, BackProgressEvent,
-    BackdropMaterial, BlendMode, BoxShadow, ColorStop, ContextMenuEvent, Cursor, Dialog,
+    AccessibilityRole, AccessibilityState, AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase,
+    BackProgressEvent, BackdropMaterial, BlendMode, BoxShadow, ColorStop, ContextMenuEvent, Cursor,
     DialogButton, DialogButtonStyle, DialogInput, EdgeInsets, EllipsizeMode, EventKind,
     EventPayload, FpsMode, Haptic, HapticImpact, HapticNotification, HeaderSystemItem,
     HeaderTitleAlign, KeyCapture, KeyEvent, KeyboardAppearance, KeyboardDismissMode, KeyboardTaps,
@@ -246,7 +253,8 @@ pub use crate::{
     platform::{
         Appearance, CellularData, HourCycle, HttpBody, HttpHead, HttpRequest, Idiom, Languages,
         Lifecycle, Locale, LocaleSettings, MeasurementSystem, Network, NetworkKind, Os, PerfStats,
-        SizeClass, TemperatureUnit, TimeZone, Weekday,
+        ReservedRegion, ReservedRegionKind, ReservedRegions, SizeClass, TemperatureUnit, TimeZone,
+        Weekday,
     },
     style::Color,
 };
@@ -257,6 +265,7 @@ pub mod __private {
     pub use serde_json::Map as JsonMap;
 
     pub use super::component::BY_NAME_MARKER;
+    pub use crate::shader::USE_MARKER as SHADER_USE_MARKER;
 
     /// The type of a props struct's field `I` as its setter takes it (the
     /// value of an `Option`): `#[derive(Props)]` implements it where the

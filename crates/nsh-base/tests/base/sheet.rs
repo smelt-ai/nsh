@@ -274,6 +274,104 @@ fn a_sheet_goes_once_its_motion_ends_on_a_manual_clock() {
         .unwrap();
 }
 
+/// When [`ClosingScreen`]'s sheet closes, after it opened with the app.
+const CLOSE_AT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A sheet open from the start that closes by itself at [`CLOSE_AT`]: its
+/// close needs no step, which would run its motion to the end at once.
+#[component]
+fn ClosingScreen() -> impl IntoElement {
+    let open = signal(true);
+    set_timeout(CLOSE_AT, move || open.set(false));
+    view().child(
+        sheet()
+            .open(move || Some(open.get()))
+            .child(view().h(px(200.0)).child(text("Sheet body"))),
+    )
+}
+
+/// A [`ClosingScreen`] on a manual clock, its sheet in, and the app's time
+/// when it closes.
+fn closing_app() -> (Headless, std::time::Duration) {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ClosingScreen>())
+    })
+    .unwrap();
+    let opened = app.clock().now();
+    app.first_render().unwrap();
+    assert!(app.shows("Sheet body"), "the sheet is in");
+    let elapsed = app.clock().now() - opened;
+    assert!(
+        elapsed < CLOSE_AT,
+        "it came in before it closes: {elapsed:?}"
+    );
+    (app, CLOSE_AT - elapsed)
+}
+
+/// Moves the engine's manual clock by `by` (its timers run) and applies
+/// its batches, taking no display frame: the native animations do not
+/// move, as on a platform that has not run its next frame yet.
+fn engine_time(app: &mut Headless, by: std::time::Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.engine().control().advance_clock(by, move || {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the engine moves its clock");
+    while app.next_batch(std::time::Duration::ZERO).is_some() {}
+}
+
+#[test]
+fn a_sheet_stays_until_its_slide_out_ends_when_the_platform_starts_it_late() {
+    use std::time::Duration;
+
+    const FRAME: Duration = Duration::from_micros(16_667);
+    // How long the slide-out takes, and how much later than the batch
+    // asking for it the platform's first frame of it comes.
+    const OUT: Duration = Duration::from_millis(200);
+    const LATE: Duration = Duration::from_millis(50);
+
+    let (mut app, until_close) = closing_app();
+    engine_time(&mut app, until_close);
+    assert!(app.shows("Sheet body"), "it slides out");
+    engine_time(&mut app, LATE);
+    // The platform's frames from here: the motion starts on the first.
+    let mut ran = Duration::ZERO;
+    app.catch_up();
+    while ran + FRAME < OUT {
+        engine_time(&mut app, FRAME);
+        app.catch_up();
+        ran += FRAME;
+        assert!(
+            app.shows("Sheet body"),
+            "still sliding out {ran:?} into its motion, {:?} after it was asked for",
+            ran + LATE
+        );
+    }
+    // Its end, reported on the frame that reaches it, takes it away.
+    for _ in 0..3 {
+        engine_time(&mut app, FRAME);
+        app.catch_up();
+    }
+    engine_time(&mut app, Duration::ZERO);
+    assert!(!app.shows("Sheet body"), "gone once its slide-out ended");
+}
+
+#[test]
+fn a_sheet_goes_even_when_the_platform_reports_no_end_for_its_slide_out() {
+    use std::time::Duration;
+
+    let (mut app, until_close) = closing_app();
+    engine_time(&mut app, until_close);
+    // No display frame ever comes: its motion neither runs nor ends.
+    engine_time(&mut app, Duration::from_millis(1000));
+    assert!(app.shows("Sheet body"), "waits for its end a while");
+    engine_time(&mut app, Duration::from_millis(1100));
+    assert!(!app.shows("Sheet body"), "and goes without one at last");
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct GrowingProps {
     swipe: bool,
@@ -654,14 +752,19 @@ fn a_web_sheet_uses_the_presented_surface_size_and_keeps_its_close_lifecycle() {
 /// A phone's surface (390 × 844, 47 points of safe area at the top and 34
 /// at the bottom) on a manual clock showing `C`.
 fn start_on_a_phone<C: Component<Props = ()>>() -> Headless {
-    use nsh_core::platform::{Idiom, Os};
+    start_on_a_phone_of::<C>(nsh_core::platform::Os::Ios)
+}
+
+/// [`start_on_a_phone`] on `os`.
+fn start_on_a_phone_of<C: Component<Props = ()>>(os: nsh_core::platform::Os) -> Headless {
+    use nsh_core::platform::Idiom;
 
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
         clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
         ..EngineConfig::new(nsh_testing::windowed_root::<C>())
     };
-    config.environment.os = Os::Ios;
+    config.environment.os = os;
     config.environment.idiom = Idiom::Phone;
     config.environment.safe_area.top = px(47.0);
     config.environment.safe_area.bottom = px(34.0);
@@ -795,6 +898,140 @@ fn a_bottom_sheet_above_the_keyboard_stays_below_the_status_bar() {
         px(47.0),
         "held below the status bar: {panel:?}"
     );
+}
+
+/// The sheets of #3288: a header with Close at the top, an input and the
+/// rows under it; tall (more rows than fit above the keyboard) with the
+/// app's `maxHeight: "92%"`, or padded by `env(keyboard-inset-height)`.
+fn form_sheet(tall: bool) -> impl IntoElement {
+    let rows = if tall { 14 } else { 2 };
+    sheet()
+        .default_open(true)
+        .popup_class(if tall {
+            ""
+        } else {
+            "pb-[env(keyboard-inset-height)]"
+        })
+        .popup_style(|s| s.max_h(relative(0.92)))
+        .child(
+            view()
+                .max_h(relative(1.0))
+                .pb_safe_area()
+                .child(view().test_id("header").h(px(56.0)).child(text("Close")))
+                .child(
+                    scroll().flex_shrink(1.0).child(
+                        view()
+                            .child(view().h(px(48.0)).child(text("Title")))
+                            .children(
+                                (0..rows)
+                                    .map(|i| view().h(px(48.0)).child(text(format!("Row {i}")))),
+                            )
+                            .child(view().test_id("submit").h(px(48.0)).child(text("Submit"))),
+                    ),
+                ),
+        )
+}
+
+#[test]
+fn a_declared_max_height_gives_way_to_the_room_above_the_keyboard() {
+    // What JS's `popupStyle={{ maxHeight: … }}` gives a sheet.
+    use nsh_core::{PropertyValue, StyleDecl, StyleKey, StyleValue, element::Style};
+
+    let declared = |value: StyleValue<'_>| {
+        Style::default().with(
+            StyleKey::MaxHeight,
+            StyleKey::MaxHeight.parse_value(value).unwrap(),
+        )
+    };
+    let max_height = |style: &Style| {
+        style.decls().iter().rev().find_map(|decl| match decl {
+            StyleDecl::Set(StyleKey::MaxHeight, PropertyValue::Lpa(v)) => Some(*v),
+            _ => None,
+        })
+    };
+    let room = px(495.0);
+    let screen = px(844.0);
+    let length = |points: f32| max_height(&declared(StyleValue::Number(points)));
+    // 92% of the screen is taller than the room: the room.
+    let tall = declared(StyleValue::Str("92%")).max_height_at_most(room, screen);
+    assert_eq!(max_height(&tall), length(495.0));
+    // A shorter one stays.
+    let short = declared(StyleValue::Number(300.0));
+    assert_eq!(
+        max_height(&short.max_height_at_most(room, screen)),
+        length(300.0)
+    );
+    // None: the room.
+    assert_eq!(
+        max_height(&Style::default().max_height_at_most(room, screen)),
+        length(495.0)
+    );
+}
+
+#[component]
+fn TallFormSheet() -> impl IntoElement {
+    form_sheet(true)
+}
+
+#[component]
+fn PaddedFormSheet() -> impl IntoElement {
+    form_sheet(false)
+}
+
+#[test]
+fn a_tall_sheet_with_the_apps_max_height_keeps_its_header_on_screen() {
+    use nsh_core::platform::Os;
+
+    for os in [Os::Ios, Os::Android] {
+        let mut app = start_on_a_phone_of::<TallFormSheet>(os);
+        app.run_for(std::time::Duration::from_millis(400)).unwrap();
+        app.wait_for("Close").unwrap();
+        let resting = bounds_of(&app, "header");
+        assert!(resting.origin.y >= px(47.0), "{os:?}: {resting:?}");
+        keyboard(&mut app, 336.0);
+        let header = bounds_of(&app, "header");
+        assert_eq!(
+            header.origin.y,
+            px(47.0),
+            "{os:?}: the header right below the status bar, not above the screen"
+        );
+        keyboard(&mut app, 0.0);
+        assert_eq!(
+            bounds_of(&app, "header"),
+            resting,
+            "{os:?}: back where it was with the keyboard gone"
+        );
+    }
+}
+
+#[test]
+fn a_sheet_padded_by_the_keyboard_inset_is_lifted_once() {
+    use nsh_core::platform::Os;
+
+    for os in [Os::Ios, Os::Android] {
+        let mut app = start_on_a_phone_of::<PaddedFormSheet>(os);
+        app.run_for(std::time::Duration::from_millis(400)).unwrap();
+        app.wait_for("Submit").unwrap();
+        let resting = bounds_of(&app, "submit");
+        assert_eq!(resting.bottom(), px(844.0 - 34.0), "{os:?}");
+        keyboard(&mut app, 336.0);
+        assert_eq!(
+            bounds_of(&app, "submit").bottom(),
+            px(844.0 - 336.0),
+            "{os:?}: right above the keyboard, not a keyboard higher"
+        );
+        keyboard(&mut app, 0.0);
+        assert_eq!(bounds_of(&app, "submit"), resting, "{os:?}");
+    }
+}
+
+#[test]
+fn a_bottom_sheet_stays_above_the_keyboard_on_android_too() {
+    let mut app = start_on_a_phone_of::<KeyboardSheet>(nsh_core::platform::Os::Android);
+    app.run_for(std::time::Duration::from_millis(400)).unwrap();
+    app.wait_for("Last").unwrap();
+    keyboard(&mut app, 336.0);
+    assert_eq!(bounds_of(&app, "last").bottom(), px(844.0 - 336.0));
 }
 
 /// A menu, which a phone shows as a sheet at the bottom, padded by the

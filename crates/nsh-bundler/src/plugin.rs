@@ -56,6 +56,9 @@ pub(crate) struct NshPlugin {
     pub(crate) preloads: Option<Arc<Mutex<std::collections::BTreeSet<String>>>>,
     /// The native modules there are.
     pub(crate) modules: Arc<NativeModules>,
+    /// The Rust modules of the app's nshm its target leaves out, by
+    /// specifier, with their package: a static import of one is refused.
+    pub(crate) left_out: Arc<std::collections::BTreeMap<String, String>>,
     /// A split bundle: dynamic imports of chunks call the runtime's chunk
     /// loader (`split.rs`).
     pub(crate) split: bool,
@@ -88,6 +91,10 @@ pub(crate) struct ThemeSetup {
 /// imported first by the entry, before the modules that may read it.
 pub(crate) const APP_MODULE: &str = "virtual:nsh-app";
 const APP_ID: &str = "\0nsh-app";
+
+/// The release apps are built for: this NSH's. The app module hands it to the
+/// runtime (`target` of `nsh:rt`), which applies the behavior of that release.
+pub(crate) const TARGET: &str = env!("CARGO_PKG_VERSION");
 
 /// The module that hands the runtime the app's translations and language
 /// data, imported first by the entry so that it runs before any other
@@ -563,6 +570,21 @@ impl Plugin for NshPlugin {
             .importer
             .map(|i| format!("{}: ", self.rel(Path::new(i))))
             .unwrap_or_default();
+        if let Some(package) = self.left_out.get(spec) {
+            // An `import()` the app makes only where the module is linked
+            // stays, as other optional native modules do.
+            if args.kind.is_dynamic() {
+                return Ok(Some(HookResolveIdOutput {
+                    external: Some(true.into()),
+                    ..HookResolveIdOutput::from_id(spec)
+                }));
+            }
+            return Err(self.refuse(format!(
+                "{from}`{spec}` is not linked for this target: nsh.json's \"dependencies\" \
+                 lists {package} for other \"targets\". Import it with `import()` where it is \
+                 linked, or give this target a stand-in with \"resolve\" \"alias\""
+            )));
+        }
         if spec == "solid-js" || spec.starts_with("solid-js/") {
             return Err(self.refuse(format!(
                 "{from}`{spec}` is not part of nsh apps: import signal, computed, effect, batch, untracked, cleanup, context and mount from \"nsh\""
@@ -627,9 +649,12 @@ impl Plugin for NshPlugin {
             }));
         }
         if args.id == APP_ID && !self.tailwind.app.is_empty() {
-            // `setup`'s fifth argument; a runtime that predates it ignores it.
+            // The release the app is built for (`target`) comes first, before
+            // any module of the app runs; `setup`'s fifth argument hands over
+            // the app's information. A runtime that predates either ignores it.
             let code = format!(
-                "import {{ setup }} from \"nsh:rt\";\nsetup(null, null, null, null, {});",
+                "import * as rt from \"nsh:rt\";\nrt.target?.({:?});\nrt.setup(null, null, null, null, {});",
+                TARGET,
                 serde_json::Value::String(self.tailwind.app.clone())
             );
             return Ok(Some(HookLoadOutput {
@@ -900,6 +925,14 @@ mod tests {
             ..Default::default()
         };
         let development = info(&bundle(&options(true)).unwrap().code);
+        // The release the app is built for comes before anything else.
+        for development in [true, false] {
+            let code = bundle(&options(development)).unwrap().code;
+            // Quoted as the minifier quotes it (`"…"` or `` `…` ``).
+            let target = code.find(".target?.(").expect(&code);
+            assert_eq!(&code[target + 11..][..TARGET.len()], TARGET, "{code}");
+            assert!(target < code.find("setup(").expect(&code), "{code}");
+        }
         assert_eq!(
             development,
             serde_json::json!({
