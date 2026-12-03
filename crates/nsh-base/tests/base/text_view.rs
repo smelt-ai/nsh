@@ -1394,6 +1394,43 @@ mod streaming_fade {
         assert!(!core.wants_frame());
         assert!(last.spans.iter().all(|s| (s.style.color.0 & 0xff) == 255));
     }
+
+    #[test]
+    fn streaming_fade_source_rewrite_mid_fade_still_settles_opaque() {
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _guard = clock.enter();
+        let (mut core, host) = mount_stream("", true);
+
+        let batch = update_stream(&mut core, host, |md, _| {
+            md.set("Streaming answer\n".into());
+        })
+        .expect("append mounts text");
+        let mut last = latest_text_from_batch(&batch).expect("mounted text");
+        assert!(last.spans.iter().any(|s| (s.style.color.0 & 0xff) < 255));
+        let _ = pump_frame(&mut core, &clock);
+
+        // Mid-fade the source is rewritten instead of appended to (here the
+        // trailing newline goes away when the reply settles); the paragraph
+        // itself parses the same.
+        let _ = update_stream(&mut core, host, |md, streaming| {
+            md.set("Streaming answer".into());
+            streaming.set(false);
+        });
+
+        let mut frames = 0;
+        while core.wants_frame() && frames < 40 {
+            frames += 1;
+            if let Some(t) = pump_frame(&mut core, &clock) {
+                last = t;
+            }
+        }
+        assert!(!core.wants_frame());
+        assert!(
+            last.spans.iter().all(|s| (s.style.color.0 & 0xff) == 255),
+            "a rewrite mid-fade must not leave the tail translucent: {:?}",
+            last.spans
+        );
+    }
 }
 
 const TASKS: &str = "- [ ] first\n- [x] second\n  - [ ] nested\n\n<details>\n<summary>More</summary>\n\n\

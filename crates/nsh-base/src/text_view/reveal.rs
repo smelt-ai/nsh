@@ -138,7 +138,8 @@ impl Reveal {
                 .fade_on_reset
                 .set(active_motion && source.len() <= INITIAL_FADE_MAX_BYTES);
             self.0.last_start.set(f32::NEG_INFINITY);
-            self.0.max_end.set(0.0);
+            // `max_end` stays: blocks that parse the same keep their elements
+            // and the fades already on them, which need frames until they end.
         }
         self.0.fade_new.set(streaming_fade);
     }
