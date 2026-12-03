@@ -84,6 +84,8 @@ pub struct BundleProblem {
     /// For a missing export: the module it was asked of (an absolute path)
     /// and the name asked for.
     pub missing_export: Option<(PathBuf, String)>,
+    /// For an import nothing resolved: its specifier, as the importer wrote it.
+    pub unresolved: Option<String>,
 }
 
 impl std::fmt::Display for BundleError {
@@ -111,10 +113,14 @@ impl BundleError {
                     matches!(d.kind(), rolldown_error::EventKind::MissingExportError)
                         .then(|| Some((PathBuf::from(d.exporter()?), quoted_name(&message)?)))
                         .flatten();
+                let unresolved = matches!(d.kind(), rolldown_error::EventKind::UnresolvedImport)
+                    .then(|| d.exporter())
+                    .flatten();
                 BundleProblem {
                     kind: d.kind().to_string(),
                     message: first_line(&message),
                     missing_export,
+                    unresolved,
                 }
             })
             .collect();
@@ -134,6 +140,7 @@ impl BundleError {
                 kind: String::new(),
                 message: strip_ansi(&refusal.summary),
                 missing_export: None,
+                unresolved: None,
             }],
         }
     }
@@ -146,6 +153,7 @@ impl BundleError {
                 kind: String::new(),
                 message: first_line(&plain),
                 missing_export: None,
+                unresolved: None,
             }],
             colored: message,
             plain,
@@ -1897,7 +1905,14 @@ mod tests {
             })
         };
         config("");
-        let error = build().unwrap_err().plain;
+        let error = build().unwrap_err();
+        let unresolved: Vec<_> = error
+            .problems
+            .iter()
+            .map(|p| p.unresolved.as_deref())
+            .collect();
+        assert_eq!(unresolved, [Some("dates")]);
+        let error = error.plain;
         assert!(
             error.contains("dates") && error.contains("\"resolve\" \"alias\""),
             "{error}"
