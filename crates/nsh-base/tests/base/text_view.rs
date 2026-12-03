@@ -1396,6 +1396,33 @@ mod streaming_fade {
     }
 
     #[test]
+    fn streaming_fade_rewrite_then_append_fades_only_the_append() {
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _guard = clock.enter();
+        let history = "Settled history paragraph repeated to exceed threshold. ".repeat(4);
+        let (mut core, host) = mount_stream(&format!("{history}\n"), true);
+        assert!(!core.wants_frame());
+
+        // A rewrite that parses the same keeps the paragraph's element.
+        let rewritten = history.clone();
+        let _ = update_stream(&mut core, host, move |md, _| md.set(rewritten));
+        while core.wants_frame() {
+            let _ = pump_frame(&mut core, &clock);
+        }
+
+        let appended = format!("{history}tail");
+        let batch = update_stream(&mut core, host, move |md, _| md.set(appended))
+            .expect("append mounts text");
+        let text = latest_text_from_batch(&batch).expect("mounted text");
+        assert_eq!(
+            text.spans[0].style.color.0 & 0xff,
+            255,
+            "text from before the rewrite must not fade again: {:?}",
+            text.spans
+        );
+    }
+
+    #[test]
     fn streaming_fade_source_rewrite_mid_fade_still_settles_opaque() {
         let clock = Clock::manual(SystemTime::UNIX_EPOCH);
         let _guard = clock.enter();

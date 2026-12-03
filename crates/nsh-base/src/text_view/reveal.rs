@@ -34,9 +34,12 @@ pub(super) struct FadeSpan {
     pub(super) begin_ms: f32,
 }
 
+/// What one paragraph has shown so far. A later text keeps the progress up to
+/// where it still reads the same, so a source rewritten around an unchanged
+/// paragraph doesn't fade that paragraph in again.
 #[derive(Default)]
 struct ParagraphReveal {
-    seen_bytes: usize,
+    seen: String,
     spans: Vec<FadeSpan>,
 }
 
@@ -132,14 +135,15 @@ impl Reveal {
         self.0.generation.set(next_gen);
 
         if !grew {
-            self.0.paragraphs.borrow_mut().clear();
+            // Paragraphs and `max_end` stay: blocks that parse the same keep
+            // their elements and the fades already on them, and each
+            // paragraph keeps what it showed up to where it still reads the
+            // same. Only text this source changed or added counts as unseen.
             self.0.reset_generation.set(next_gen);
             self.0
                 .fade_on_reset
                 .set(active_motion && source.len() <= INITIAL_FADE_MAX_BYTES);
             self.0.last_start.set(f32::NEG_INFINITY);
-            // `max_end` stays: blocks that parse the same keep their elements
-            // and the fades already on them, which need frames until they end.
         }
         self.0.fade_new.set(streaming_fade);
     }
@@ -172,25 +176,14 @@ impl Reveal {
 
         let (result, need_tick) = {
             let mut paragraphs = self.0.paragraphs.borrow_mut();
-            let entry = paragraphs.entry(key.to_owned()).or_insert_with(|| {
-                let seen_bytes = if should_fade_new { 0 } else { plain.len() };
-                ParagraphReveal {
-                    seen_bytes,
-                    spans: Vec::new(),
-                }
-            });
+            let entry = paragraphs.entry(key.to_owned()).or_default();
 
-            entry.spans.retain(|s| s.begin_ms + FADE_MS > now && s.start < plain.len());
+            // Up to `seen` the paragraph reads as it did; past it the text is
+            // new or changed, and fades on what changed are dropped.
+            let seen = common_prefix_len(&entry.seen, plain);
+            entry.spans.retain(|s| s.begin_ms + FADE_MS > now && s.start < seen);
             for span in &mut entry.spans {
-                span.end = span.end.min(plain.len());
-            }
-            entry
-                .spans
-                .retain(|s| s.start < s.end && plain.is_char_boundary(s.start) && plain.is_char_boundary(s.end));
-
-            let mut seen = entry.seen_bytes.min(plain.len());
-            while seen > 0 && !plain.is_char_boundary(seen) {
-                seen -= 1;
+                span.end = span.end.min(seen);
             }
 
             if plain.len() > seen {
@@ -223,9 +216,11 @@ impl Reveal {
                         self.0.max_end.set(max_end);
                     }
                 }
-                seen = plain.len();
             }
-            entry.seen_bytes = seen;
+            if entry.seen != plain {
+                entry.seen.clear();
+                entry.seen.push_str(plain);
+            }
             let need_tick = self.0.max_end.get() > now && !entry.spans.is_empty();
             (entry.spans.clone(), need_tick)
         };
@@ -281,6 +276,14 @@ impl Reveal {
             1.0 - (1.0 - t).powi(3)
         }
     }
+}
+
+/// Bytes `a` and `b` share from their start, at a character boundary of both.
+fn common_prefix_len(a: &str, b: &str) -> usize {
+    a.char_indices()
+        .zip(b.chars())
+        .find(|((_, x), y)| x != y)
+        .map_or(a.len().min(b.len()), |((at, _), _)| at)
 }
 
 fn is_single_unit_char(c: char) -> bool {
@@ -422,7 +425,16 @@ pub(super) fn segment_reveal_units(s: &str) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::segment_reveal_units;
+    use super::{common_prefix_len, segment_reveal_units};
+
+    #[test]
+    fn common_prefix_stops_at_a_character_boundary_of_both() {
+        assert_eq!(common_prefix_len("你好呀", "你好啊"), "你好".len());
+        assert_eq!(common_prefix_len("abc", "abcdef"), 3);
+        assert_eq!(common_prefix_len("abcdef", "abc"), 3);
+        assert_eq!(common_prefix_len("", "abc"), 0);
+        assert_eq!(common_prefix_len("*b", "b"), 0);
+    }
 
     fn slices(s: &str) -> Vec<&str> {
         segment_reveal_units(s)
