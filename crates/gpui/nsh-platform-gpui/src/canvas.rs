@@ -966,12 +966,6 @@ fn sent(surface: u64) {
     LANDINGS.with(|l| l.borrow_mut().entry(surface).or_default().inflight += 1);
 }
 
-/// Canvases of `surface` are being rasterized: their landing draws it
-/// ([`landed`]).
-pub(crate) fn rasterizing(surface: u64) -> bool {
-    LANDINGS.with(|l| l.borrow().get(&surface).is_some_and(|b| b.inflight > 0))
-}
-
 /// What a landing does next ([`Landings::land`]).
 #[derive(Debug, PartialEq)]
 enum Next {
@@ -4113,10 +4107,11 @@ mod tests {
 
         // Its surface's landings do not wait for it.
         let surface = u64::MAX;
+        let inflight = || LANDINGS.with(|l| l.borrow().get(&surface).map_or(0, |b| b.inflight));
         sent(surface);
-        assert!(rasterizing(surface));
+        assert_eq!(inflight(), 1);
         failed(surface, 1, 1);
-        assert!(!rasterizing(surface));
+        assert_eq!(inflight(), 0);
     }
 
     #[test]
