@@ -30,6 +30,14 @@
 //! band replays the whole drawing clipped to it, and a worker uploads its
 //! tiles on the same pool.
 //!
+//! On macOS a canvas of at least [`GPU_MIN_AREA`] device pixels is
+//! rendered on the GPU instead ([`draw_on_gpu`]): replayed into vello
+//! scenes and rendered into GPUI textures on GPUI's own Metal queue, again
+//! whenever it changes. What the GPU cannot draw (shadows, composite
+//! operations that change pixels outside the shape inside a clip) is
+//! rasterized on the CPU, as are smaller canvases: rendering costs about
+//! the same at any size, rasterizing grows with the pixels.
+//!
 //! The replay keeps canvas' model itself, as the Windows backend does: the
 //! current path is kept in pixmap coordinates as it is built (later
 //! transforms do not move it; arcs and ellipses become cubics), strokes
@@ -113,6 +121,17 @@ const GPU_MAX_SIDE: i32 = 8192;
 /// The most pixels of a texture a canvas is rendered into on the GPU (a
 /// 6K screen).
 const GPU_MAX_AREA: i64 = 24 << 20;
+
+/// The fewest device pixels of a canvas rendered on the GPU (its own size
+/// at the window's scale, whatever transform it is drawn under, so an
+/// animated scale does not move it between the two): a smaller one is
+/// rasterized on the CPU. A render costs about the same at any size (a
+/// run of vello's passes, encoded on the main thread), a rasterization
+/// grows with the pixels: an avatar of gradients and curves redrawn every
+/// 16 ms on an M5 took 1.1 ms of the process's CPU a drawing either way at
+/// 192 × 192 pixels; at 64 × 64 the GPU took twice the CPU time and six
+/// times the main thread's, at 768 × 768 the CPU six times the GPU's.
+const GPU_MIN_AREA: f32 = 192.0 * 192.0;
 
 /// The largest side of a pixmap, in device pixels.
 const MAX_SIDE: i32 = 4096;
@@ -838,14 +857,21 @@ struct Placed {
 }
 
 /// Draws the canvas rendered on the GPU, rendering it again when it
-/// changed; false when it is rasterized on the CPU instead (no GPU here, or
-/// one the GPU cannot draw: [`gpu::SceneTarget::fill`]).
+/// changed; false when it is rasterized on the CPU instead (no GPU here, a
+/// canvas smaller than [`GPU_MIN_AREA`], or one the GPU cannot draw:
+/// [`gpu::SceneTarget::fill`]).
 fn draw_on_gpu(
     cx: &mut DrawCx<'_>,
     canvas: &CanvasState,
     drawing: &Drawing,
     placed: Placed,
 ) -> bool {
+    let ((w, h), s) = (placed.key.size, placed.key.scale);
+    if w * h * s * s < GPU_MIN_AREA {
+        // Shrunk below it: what was rendered on the GPU is let go.
+        *canvas.rendered.borrow_mut() = None;
+        return false;
+    }
     if canvas.declined.get() == Some(canvas.version) {
         return false;
     }
