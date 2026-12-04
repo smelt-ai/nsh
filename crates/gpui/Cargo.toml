@@ -69,6 +69,13 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 x11rb = { version = "0.13", default-features = false, features = ["composite", "dri3", "present", "shape"] }
 # The canvas rasterizer (already in GPUI's tree through resvg).
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+# The canvas on the GPU: drawings encoded as vello scenes everywhere, rendered
+# with wgpu where GPUI hands out its device (`wgpu` and the Metal pieces are
+# macOS-only for now).
+vello = { version = "0.12", default-features = false }
+wgpu = { version = "30", default-features = false, features = ["std", "metal", "wgsl"] }
+gpui_apple = { package = "gpui-fast-apple", version = "0.1.19", default-features = false }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLCommandQueue", "MTLDevice", "MTLTexture", "MTLTypes"] }
 # The thread pool rasterizing large canvases in bands (already in GPUI's tree
 # through its sum tree and image).
 rayon = "1.12"
@@ -134,13 +141,13 @@ opt-level = 3
 # Use smelt-ai/gpui-fast crates workspace (`smelt/crates` branch, v0.1.19) with
 # caller-managed GPU tile-cached layers (`Window::paint_cached_layer`).
 [patch.crates-io]
-gpui-fast = { git = "https://github.com/smelt-ai/gpui-fast", rev = "1e19a6ace189bde2f8bf221415e59a4dd2588d49" }
-gpui-fast-apple = { git = "https://github.com/smelt-ai/gpui-fast", rev = "1e19a6ace189bde2f8bf221415e59a4dd2588d49" }
-gpui-fast-linux = { git = "https://github.com/smelt-ai/gpui-fast", rev = "1e19a6ace189bde2f8bf221415e59a4dd2588d49" }
-gpui-fast-macos = { git = "https://github.com/smelt-ai/gpui-fast", rev = "1e19a6ace189bde2f8bf221415e59a4dd2588d49" }
-gpui-fast-macros = { git = "https://github.com/smelt-ai/gpui-fast", rev = "1e19a6ace189bde2f8bf221415e59a4dd2588d49" }
-gpui-fast-platform = { git = "https://github.com/smelt-ai/gpui-fast", rev = "1e19a6ace189bde2f8bf221415e59a4dd2588d49" }
-gpui-fast-scheduler = { git = "https://github.com/smelt-ai/gpui-fast", rev = "1e19a6ace189bde2f8bf221415e59a4dd2588d49" }
-gpui-fast-web = { git = "https://github.com/smelt-ai/gpui-fast", rev = "1e19a6ace189bde2f8bf221415e59a4dd2588d49" }
-gpui-fast-wgpu = { git = "https://github.com/smelt-ai/gpui-fast", rev = "1e19a6ace189bde2f8bf221415e59a4dd2588d49" }
-gpui-fast-windows = { git = "https://github.com/smelt-ai/gpui-fast", rev = "1e19a6ace189bde2f8bf221415e59a4dd2588d49" }
+gpui-fast = { git = "https://github.com/smelt-ai/gpui-fast", rev = "c8f38603af133278818ccb39441fd38e60d976d6" }
+gpui-fast-apple = { git = "https://github.com/smelt-ai/gpui-fast", rev = "c8f38603af133278818ccb39441fd38e60d976d6" }
+gpui-fast-linux = { git = "https://github.com/smelt-ai/gpui-fast", rev = "c8f38603af133278818ccb39441fd38e60d976d6" }
+gpui-fast-macos = { git = "https://github.com/smelt-ai/gpui-fast", rev = "c8f38603af133278818ccb39441fd38e60d976d6" }
+gpui-fast-macros = { git = "https://github.com/smelt-ai/gpui-fast", rev = "c8f38603af133278818ccb39441fd38e60d976d6" }
+gpui-fast-platform = { git = "https://github.com/smelt-ai/gpui-fast", rev = "c8f38603af133278818ccb39441fd38e60d976d6" }
+gpui-fast-scheduler = { git = "https://github.com/smelt-ai/gpui-fast", rev = "c8f38603af133278818ccb39441fd38e60d976d6" }
+gpui-fast-web = { git = "https://github.com/smelt-ai/gpui-fast", rev = "c8f38603af133278818ccb39441fd38e60d976d6" }
+gpui-fast-wgpu = { git = "https://github.com/smelt-ai/gpui-fast", rev = "c8f38603af133278818ccb39441fd38e60d976d6" }
+gpui-fast-windows = { git = "https://github.com/smelt-ai/gpui-fast", rev = "c8f38603af133278818ccb39441fd38e60d976d6" }

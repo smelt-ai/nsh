@@ -27,7 +27,7 @@ use nsh_core::{
 use rustc_hash::FxHashMap;
 use tiny_skia as sk;
 
-use super::{IRect, Key, Replay, load_image, wait_for_fonts_here};
+use super::{IRect, Key, Output, Replay, load_image, wait_for_fonts_here};
 use crate::surface::Surface;
 
 type Images = FxHashMap<Arc<str>, Option<super::CanvasBitmap>>;
@@ -163,7 +163,15 @@ impl Job {
         let text = (&shaping, &self.system);
         // Without GPUI's glyphs, everything paints into the one pixmap the
         // replay starts with: no layer of its own per run of glyphs.
-        let mut replay = Replay::new(&[], &self.images, text, key, region, (0.0, 0.0), false);
+        let mut replay = Replay::new(
+            &[],
+            &self.images,
+            text,
+            key,
+            region,
+            (0.0, 0.0),
+            Output::Pixmap,
+        );
         for op in &self.drawing.ops {
             replay.op(op);
         }
@@ -171,8 +179,7 @@ impl Job {
             return Err(too_large());
         }
         replay
-            .pixmap
-            .take()
+            .take_pixmap()
             .ok_or_else(|| "the canvas could not be drawn".into())
     }
 }
@@ -430,7 +437,8 @@ mod tests {
         };
         for split in [5, 9] {
             let text = (&shaping, &system);
-            let mut replay = Replay::new(&[], &images, text, key, region, (0.0, 0.0), true);
+            let mut replay =
+                Replay::new(&[], &images, text, key, region, (0.0, 0.0), Output::Pixmaps);
             for (i, op) in ops.iter().enumerate() {
                 replay.op(op);
                 if i == split {
@@ -448,7 +456,7 @@ mod tests {
             replay.flush();
             let mut layers = replay.layers.into_iter().filter_map(|l| match l {
                 Layer::Pixels(p, _) => Some(p),
-                Layer::Text(_) => None,
+                Layer::Text(_) | Layer::Scene(_) => None,
             });
             let mut below = layers.next().unwrap();
             let mut count = 1;

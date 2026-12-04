@@ -71,7 +71,7 @@
 //! drawing names them and kept per canvas.
 
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     f64::consts::{PI, TAU},
     rc::Rc,
     sync::{
@@ -101,9 +101,18 @@ use crate::{
     view::{NshView, ViewState},
 };
 
+mod gpu;
 mod offscreen;
 
 pub(crate) use offscreen::render as render_offscreen;
+
+/// The largest side of a texture a canvas is rendered into on the GPU, in
+/// device pixels.
+const GPU_MAX_SIDE: i32 = 8192;
+
+/// The most pixels of a texture a canvas is rendered into on the GPU (a
+/// 6K screen).
+const GPU_MAX_AREA: i64 = 24 << 20;
 
 /// The largest side of a pixmap, in device pixels.
 const MAX_SIDE: i32 = 4096;
@@ -154,6 +163,11 @@ pub(crate) struct CanvasState {
     /// A worker panicked rasterizing this version ([`failed`]): it is not
     /// asked for again, as it would again; the next one is.
     failed: std::cell::Cell<Option<u64>>,
+    /// What was rendered on the GPU (made while drawing).
+    rendered: RefCell<Option<Rendered>>,
+    /// A version the GPU cannot draw ([`gpu::SceneTarget::fill`]): it is
+    /// rasterized on the CPU.
+    declined: std::cell::Cell<Option<u64>>,
 }
 
 impl CanvasState {
@@ -255,10 +269,17 @@ impl CanvasState {
         {
             return false;
         }
-        self.cache
+        let rasterized = self
+            .cache
             .borrow()
             .as_ref()
-            .is_some_and(|recorded| recorded.version == self.version)
+            .is_some_and(|recorded| recorded.version == self.version);
+        let rendered = self
+            .rendered
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| r.version == self.version && r.args == self.args);
+        rasterized || rendered
     }
 
     #[cfg(test)]
@@ -335,6 +356,35 @@ enum Layer {
     /// drawn).
     Pixels(sk::Pixmap, Vec<Tile>),
     /// Glyphs above the pixels below.
+    Text(Vec<GlyphRun>),
+    /// What the pixels are made of, for the GPU to render
+    /// ([`record_scenes`]).
+    Scene(vello::Scene),
+}
+
+/// A drawing rendered on the GPU ([`draw_on_gpu`]).
+struct Rendered {
+    /// What it was made for.
+    key: Key,
+    /// The textures' rectangle, in device pixels from the device pixel the
+    /// view's origin fell in when it was made.
+    region: IRect,
+    /// Where the view's origin was in that pixel.
+    frac: (f32, f32),
+    /// The canvas' version it was made at ([`CanvasState::version`]).
+    version: u64,
+    /// The animated values it was made with.
+    args: Vec<Option<AnimationValue>>,
+    /// The opacity it was rendered at.
+    opacity: f32,
+    /// Textures and text, bottom to top.
+    layers: Vec<RenderedLayer>,
+}
+
+/// A part of a drawing rendered on the GPU.
+enum RenderedLayer {
+    Texture(gpu::Texture),
+    /// Glyphs above the textures below.
     Text(Vec<GlyphRun>),
 }
 
@@ -520,6 +570,18 @@ pub(crate) struct CanvasBitmap {
     /// 1 for a bitmap decoded whole, whose units are its pixels; an SVG's
     /// pixels per point, as it was rasterized.
     pub(crate) scale: f64,
+    /// The pixels for the GPU.
+    gpu: vello::peniko::ImageData,
+}
+
+impl CanvasBitmap {
+    pub(crate) fn new(pixmap: Arc<sk::Pixmap>, scale: f64) -> Self {
+        CanvasBitmap {
+            gpu: gpu::image_data(&pixmap),
+            pixmap,
+            scale,
+        }
+    }
 }
 
 /// Loads the image `uri` for a canvas, as premultiplied pixels; an SVG is
@@ -540,10 +602,7 @@ fn load_image(
                 size.height.0.max(0) as u32,
                 bytes,
             )?;
-            Ok(CanvasBitmap {
-                pixmap: Arc::new(pixmap),
-                scale,
-            })
+            Ok(CanvasBitmap::new(Arc::new(pixmap), scale))
         }))
     });
 }
@@ -622,10 +681,23 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
         f32::from(clip.origin.y + clip.size.height) * s - origin.1,
     ];
     let frac = (origin.0 - origin.0.floor(), origin.1 - origin.1.floor());
+    let was_cacheable = canvas.is_cacheable();
+    let placed = Placed {
+        key,
+        origin,
+        frac,
+        clip,
+    };
+    if draw_on_gpu(cx, canvas, drawing, placed) {
+        *canvas.shown.borrow_mut() = None;
+        if canvas.is_cacheable() != was_cacheable {
+            view.clear_cache_info();
+        }
+        return;
+    }
     let Some((region, shown)) = region(&key, frac, clip) else {
         return;
     };
-    let was_cacheable = canvas.is_cacheable();
     {
         let mut cache = canvas.cache.borrow_mut();
         let mut fresh = cache
@@ -736,6 +808,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
                         }
                     }
                     Layer::Text(runs) => paint_text(cx, runs, (left, top)),
+                    Layer::Scene(_) => unreachable!("rasterized drawings are pixmaps"),
                 }
             }
         }
@@ -751,6 +824,174 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
     if canvas.is_cacheable() != was_cacheable {
         view.clear_cache_info();
     }
+}
+
+/// Where a canvas is drawn: the key it is drawn for, its origin in device
+/// pixels and the fraction of the pixel it falls in, and the clip (device
+/// pixels from the origin).
+#[derive(Clone, Copy)]
+struct Placed {
+    key: Key,
+    origin: (f32, f32),
+    frac: (f32, f32),
+    clip: [f32; 4],
+}
+
+/// Draws the canvas rendered on the GPU, rendering it again when it
+/// changed; false when it is rasterized on the CPU instead (no GPU here, or
+/// one the GPU cannot draw: [`gpu::SceneTarget::fill`]).
+fn draw_on_gpu(
+    cx: &mut DrawCx<'_>,
+    canvas: &CanvasState,
+    drawing: &Drawing,
+    placed: Placed,
+) -> bool {
+    if canvas.declined.get() == Some(canvas.version) {
+        return false;
+    }
+    let Some(gpu) = gpu::gpu() else {
+        return false;
+    };
+    let Placed {
+        key,
+        origin,
+        frac,
+        clip,
+    } = placed;
+    let Some((region, shown)) = region_within(&key, frac, clip, (GPU_MAX_SIDE, GPU_MAX_AREA))
+    else {
+        return true;
+    };
+    // Rendered whole each time: the damage of animated values is not
+    // worked out.
+    canvas.damage.take();
+    let mut rendered = canvas.rendered.borrow_mut();
+    let fresh = rendered.as_ref().is_some_and(|r| {
+        r.key == key
+            && r.region.contains(&shown)
+            && r.version == canvas.version
+            && r.args == canvas.args
+            && r.opacity == cx.opacity
+    });
+    if !fresh {
+        let started = std::time::Instant::now();
+        let text = cx.window.text_system().clone();
+        let system = cx.app.text_system().clone();
+        let Some(layers) = record_scenes(
+            drawing,
+            &canvas.args,
+            &canvas.images,
+            (&text, &system),
+            key,
+            region,
+            frac,
+        ) else {
+            canvas.declined.set(Some(canvas.version));
+            *rendered = None;
+            return false;
+        };
+        // The textures rendered before, for the scenes of the same size.
+        let size = (region.width() as u32, region.height() as u32);
+        let mut textures: Vec<gpu::Texture> = rendered
+            .take()
+            .into_iter()
+            .flat_map(|r| r.layers)
+            .filter_map(|layer| match layer {
+                RenderedLayer::Texture(t) if t.size() == size => Some(t),
+                _ => None,
+            })
+            .collect();
+        let mut out = Vec::with_capacity(layers.len());
+        for layer in layers {
+            match layer {
+                Layer::Scene(scene) => {
+                    let texture = match textures.pop() {
+                        Some(texture) => texture,
+                        None => match gpu.texture(size) {
+                            Ok(texture) => texture,
+                            Err(e) => {
+                                log::warn!("canvas: rasterized on the CPU: {e:#}");
+                                canvas.declined.set(Some(canvas.version));
+                                return false;
+                            }
+                        },
+                    };
+                    if let Err(e) = gpu.render(cx.window, &texture, &scene, cx.opacity) {
+                        log::warn!("canvas: rasterized on the CPU from now: {e:#}");
+                        return false;
+                    }
+                    out.push(RenderedLayer::Texture(texture));
+                }
+                Layer::Text(runs) => out.push(RenderedLayer::Text(runs)),
+                Layer::Pixels(..) => unreachable!("a replay into scenes has no pixmaps"),
+            }
+        }
+        log::debug!(
+            target: "nsh::perf",
+            "canvas: {}×{} px rendered on the GPU in {:.2} ms",
+            region.width(),
+            region.height(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        *rendered = Some(Rendered {
+            key,
+            region,
+            frac,
+            version: canvas.version,
+            args: canvas.args.clone(),
+            opacity: cx.opacity,
+            layers: out,
+        });
+        // What was rasterized before is let go.
+        *canvas.cache.borrow_mut() = None;
+    }
+    let Some(r) = rendered.as_ref() else {
+        return true;
+    };
+    let s = cx.scale;
+    // The textures' top left, in device pixels: whole pixels, so their
+    // pixels stay the screen's.
+    let left = (origin.0 - r.frac.0).round() + r.region.x0 as f32;
+    let top = (origin.1 - r.frac.1).round() + r.region.y0 as f32;
+    let rect = bounds(
+        left / s,
+        top / s,
+        r.region.width() as f32 / s,
+        r.region.height() as f32 / s,
+    );
+    for layer in &r.layers {
+        match layer {
+            RenderedLayer::Texture(texture) => cx.paint(|window, _| {
+                if let Err(e) = texture.paint(window, rect) {
+                    log::debug!("canvas: not painted: {e}");
+                }
+            }),
+            RenderedLayer::Text(runs) => paint_text(cx, runs, (left, top)),
+        }
+    }
+    true
+}
+
+/// Replays `drawing` into scenes for the GPU, as [`record`] into pixmaps;
+/// `None` when the scenes cannot draw it ([`gpu::SceneTarget::fill`]).
+fn record_scenes(
+    drawing: &Drawing,
+    args: &[Option<AnimationValue>],
+    images: &FxHashMap<Arc<str>, Option<CanvasBitmap>>,
+    text: (&WindowTextSystem, &Arc<gpui::TextSystem>),
+    key: Key,
+    region: IRect,
+    frac: (f32, f32),
+) -> Option<Vec<Layer>> {
+    let mut replay = Replay::new(args, images, text, key, region, frac, Output::Scenes);
+    for op in &drawing.ops {
+        replay.op(op);
+        if replay.declined {
+            return None;
+        }
+    }
+    replay.flush();
+    Some(replay.layers)
 }
 
 thread_local! {
@@ -1155,6 +1396,17 @@ fn apply(surface: u64, id: nsh_core::NodeId, recorded: Recorded) -> bool {
 /// inside `clip` (device pixels from the view's origin); `None` when
 /// nothing shows.
 fn region(key: &Key, frac: (f32, f32), clip: [f32; 4]) -> Option<(IRect, IRect)> {
+    region_within(key, frac, clip, (MAX_SIDE, MAX_AREA))
+}
+
+/// [`region`] with `(max_side, max_area)` for the largest the region can
+/// be.
+fn region_within(
+    key: &Key,
+    frac: (f32, f32),
+    clip: [f32; 4],
+    (max_side, max_area): (i32, i64),
+) -> Option<(IRect, IRect)> {
     let [a, b, c, d] = key.linear;
     let (w, h) = key.size;
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
@@ -1173,9 +1425,9 @@ fn region(key: &Key, frac: (f32, f32), clip: [f32; 4]) -> Option<(IRect, IRect)>
         clip[3] + frac.1,
     )?
     .intersect(&full)?;
-    if full.width() <= MAX_SIDE
-        && full.height() <= MAX_SIDE
-        && full.width() as i64 * full.height() as i64 <= MAX_AREA
+    if full.width() <= max_side
+        && full.height() <= max_side
+        && full.width() as i64 * full.height() as i64 <= max_area
     {
         return Some((full, shown));
     }
@@ -1188,8 +1440,8 @@ fn region(key: &Key, frac: (f32, f32), clip: [f32; 4]) -> Option<(IRect, IRect)>
     .intersect(&full)?;
     // What shows of a canvas larger than the limit is cut down to it.
     let around = IRect {
-        x1: around.x1.min(around.x0 + MAX_SIDE),
-        y1: around.y1.min(around.y0 + MAX_SIDE),
+        x1: around.x1.min(around.x0 + max_side),
+        y1: around.y1.min(around.y0 + max_side),
         ..around
     };
     let shown = shown.intersect(&around)?;
@@ -1330,7 +1582,15 @@ fn record(
             )
         })
         .unwrap_or_else(|| {
-            let mut replay = Replay::new(args, images, (text, system), key, region, frac, true);
+            let mut replay = Replay::new(
+                args,
+                images,
+                (text, system),
+                key,
+                region,
+                frac,
+                Output::Pixmaps,
+            );
             for op in &drawing.ops {
                 replay.op(op);
             }
@@ -1376,7 +1636,15 @@ fn record_bands(
             .par_iter()
             .map(|&band| {
                 let text = worker_text(system);
-                let mut replay = Replay::new(args, images, (&text, system), key, band, frac, true);
+                let mut replay = Replay::new(
+                    args,
+                    images,
+                    (&text, system),
+                    key,
+                    band,
+                    frac,
+                    Output::Pixmaps,
+                );
                 for op in &drawing.ops {
                     replay.op(op);
                 }
@@ -1405,7 +1673,9 @@ fn record_bands(
                 let mut whole = try_pixmap(region.width() as u32, region.height() as u32)?;
                 let pieces = std::iter::once(&top).chain(others.iter().map(|layer| match layer {
                     Layer::Pixels(pixmap, _) => pixmap,
-                    Layer::Text(_) => unreachable!("the bands split into the same layers"),
+                    Layer::Text(_) | Layer::Scene(_) => {
+                        unreachable!("the bands split into the same layers")
+                    }
                 }));
                 // Each band's pixmap is a run of whole rows of the region's.
                 let rows: Vec<(&mut [u8], &sk::Pixmap)> = whole
@@ -1419,6 +1689,7 @@ fn record_bands(
                 });
                 layers.push(Layer::Pixels(whole, Vec::new()));
             }
+            Layer::Scene(_) => unreachable!("bands are pixmaps"),
         }
     }
     Some(layers)
@@ -1594,8 +1865,48 @@ struct State {
     /// The transform is not invertible (`scale(0, 1)`): nothing draws
     /// until `setTransform` or `restore`.
     singular: bool,
-    /// The clip (pixmap coordinates), and its bounds.
-    clip: Option<(Rc<sk::Mask>, [f32; 4])>,
+    /// The clip.
+    clip: Option<Rc<Clip>>,
+}
+
+/// A clip: what `clip` leaves of an outer one (or of everything).
+struct Clip {
+    /// The clip it narrows.
+    outer: Option<Rc<Clip>>,
+    /// The path it intersects that with (pixmap coordinates), and its fill
+    /// rule; `None` for an empty path, which clips everything away.
+    path: Option<(sk::Path, sk::FillRule)>,
+    /// The bounds of what it leaves (pixmap coordinates).
+    bounds: [f32; 4],
+    /// As a mask of a pixmap, made when it is first painted through
+    /// (`None` when its memory could not be allocated); scenes are clipped
+    /// by the paths.
+    mask: OnceCell<Option<sk::Mask>>,
+}
+
+impl Clip {
+    /// Its mask of a `width` × `height` pixmap.
+    fn mask(&self, (width, height): (u32, u32)) -> Option<&sk::Mask> {
+        self.mask
+            .get_or_init(|| {
+                let mut mask = match &self.outer {
+                    Some(outer) => outer.mask((width, height))?.clone(),
+                    None => {
+                        let mut mask = sk::Mask::new(width, height)?;
+                        mask.data_mut().fill(255);
+                        mask
+                    }
+                };
+                match &self.path {
+                    Some((path, rule)) => {
+                        mask.intersect_path(path, *rule, true, sk::Transform::identity())
+                    }
+                    None => mask.clear(),
+                }
+                Some(mask)
+            })
+            .as_ref()
+    }
 }
 
 impl State {
@@ -1659,6 +1970,25 @@ struct Glyph {
     emoji: bool,
 }
 
+/// What a replay paints into.
+#[derive(Clone, Copy, PartialEq)]
+enum Output {
+    /// Pixmaps, with glyphs without outlines as GPUI glyphs above them.
+    Pixmaps,
+    /// One pixmap, without the glyphs that have no outlines (offscreen).
+    Pixmap,
+    /// Scenes for the GPU, with glyphs without outlines as GPUI glyphs
+    /// above them.
+    Scenes,
+}
+
+/// What a replay paints into now.
+enum Target {
+    /// A pixmap (`None` if it could not be made).
+    Pixmap(Option<sk::Pixmap>),
+    Scene(gpu::SceneTarget),
+}
+
 struct Replay<'a> {
     args: &'a [Option<AnimationValue>],
     images: &'a FxHashMap<Arc<str>, Option<CanvasBitmap>>,
@@ -1676,10 +2006,13 @@ struct Replay<'a> {
     path: PathBuf,
     /// What is done, bottom to top.
     layers: Vec<Layer>,
-    /// The pixmap drawn into (`None` if it could not be made).
-    pixmap: Option<sk::Pixmap>,
-    /// Something was drawn into `pixmap`.
+    /// What is drawn into.
+    target: Target,
+    /// Something was drawn into `target`.
     drawn: bool,
+    /// Into a scene, something the GPU cannot draw was drawn
+    /// ([`gpu::SceneTarget::fill`]).
+    declined: bool,
     /// Text drawn since `pixmap` was started, above it.
     pending: Vec<GlyphRun>,
     /// The bounds of `pending` (pixmap coordinates).
@@ -1695,8 +2028,8 @@ struct Replay<'a> {
 
 impl<'a> Replay<'a> {
     /// A replay of a drawing for `key` over `region` (device pixels, the
-    /// view's origin `frac` into the pixel it falls in), into a pixmap of
-    /// that size.
+    /// view's origin `frac` into the pixel it falls in), into pixmaps or
+    /// scenes of that size.
     fn new(
         args: &'a [Option<AnimationValue>],
         images: &'a FxHashMap<Arc<str>, Option<CanvasBitmap>>,
@@ -1704,7 +2037,7 @@ impl<'a> Replay<'a> {
         key: Key,
         region: IRect,
         frac: (f32, f32),
-        glyphs: bool,
+        output: Output,
     ) -> Self {
         let [a, b, c, d] = key.linear.map(f64::from);
         // The view's coordinates to the pixmap's.
@@ -1717,8 +2050,11 @@ impl<'a> Replay<'a> {
             f: (frac.1 - region.y0 as f32) as f64,
         };
         let size = (region.width() as u32, region.height() as u32);
-        let pixmap = try_pixmap(size.0, size.1);
-        let out_of_memory = pixmap.is_none() && size.0 > 0 && size.1 > 0;
+        let target = match output {
+            Output::Scenes => Target::Scene(gpu::SceneTarget::new(size)),
+            Output::Pixmaps | Output::Pixmap => Target::Pixmap(try_pixmap(size.0, size.1)),
+        };
+        let out_of_memory = matches!(target, Target::Pixmap(None)) && size.0 > 0 && size.1 > 0;
         Replay {
             args,
             images,
@@ -1731,13 +2067,35 @@ impl<'a> Replay<'a> {
             stack: Vec::new(),
             path: PathBuf::default(),
             layers: Vec::new(),
-            pixmap,
+            target,
             drawn: false,
+            declined: false,
             pending: Vec::new(),
             pending_bounds: None,
-            glyphs,
+            glyphs: output != Output::Pixmap,
             out_of_memory,
         }
+    }
+
+    /// The pixmap drawn into, taken (a replay into one pixmap).
+    fn take_pixmap(&mut self) -> Option<sk::Pixmap> {
+        match &mut self.target {
+            Target::Pixmap(pixmap) => pixmap.take(),
+            Target::Scene(_) => None,
+        }
+    }
+
+    /// The clip's mask of the pixmap; `None` when nothing is clipped, and
+    /// `Err` when the mask could not be allocated.
+    fn mask(&mut self) -> Result<Option<Rc<Clip>>, ()> {
+        let Some(clip) = self.state.clip.clone() else {
+            return Ok(None);
+        };
+        if clip.mask(self.size).is_none() {
+            self.out_of_memory = true;
+            return Err(());
+        }
+        Ok(Some(clip))
     }
 
     fn n(&self, n: Num) -> f64 {
@@ -2109,8 +2467,16 @@ impl<'a> Replay<'a> {
             return;
         };
         self.before(path.bounds());
-        let clip = self.state.clip.clone();
-        let Some(pixmap) = self.pixmap.as_mut() else {
+        if let Target::Scene(scene) = &mut self.target {
+            scene.clear(&path, self.state.clip.as_ref());
+            self.drawn = true;
+            return;
+        }
+        let Ok(clip) = self.mask() else {
+            return;
+        };
+        let size = self.size;
+        let Target::Pixmap(Some(pixmap)) = &mut self.target else {
             return;
         };
         let paint = sk::Paint {
@@ -2122,7 +2488,7 @@ impl<'a> Replay<'a> {
             &paint,
             sk::FillRule::Winding,
             sk::Transform::identity(),
-            clip.as_ref().map(|c| &*c.0),
+            clip.as_ref().and_then(|c| c.mask(size)),
         );
     }
 
@@ -2131,36 +2497,26 @@ impl<'a> Replay<'a> {
         if self.state.singular {
             return;
         }
-        let (w, h) = self.size;
         let path = self.shape_path(path);
-        let old = self.state.clip.take();
-        let mut mask = match &old {
-            Some((mask, _)) => (**mask).clone(),
-            None => match sk::Mask::new(w, h) {
-                Some(mut mask) => {
-                    mask.data_mut().fill(255);
-                    mask
-                }
-                None => return,
-            },
-        };
+        let outer = self.state.clip.take();
         let bounds = match &path {
             Some(path) => {
-                mask.intersect_path(path, fill_rule(rule), true, sk::Transform::identity());
                 let b = path.bounds();
                 [b.left(), b.top(), b.right(), b.bottom()]
             }
             // An empty path clips everything away.
-            None => {
-                mask.clear();
-                [0.0; 4]
-            }
+            None => [0.0; 4],
         };
-        let bounds = match &old {
-            Some((_, old)) => intersect(old, &bounds),
+        let bounds = match &outer {
+            Some(outer) => intersect(&outer.bounds, &bounds),
             None => bounds,
         };
-        self.state.clip = Some((Rc::new(mask), bounds));
+        self.state.clip = Some(Rc::new(Clip {
+            outer,
+            path: path.map(|path| (path, fill_rule(rule))),
+            bounds,
+            mask: OnceCell::new(),
+        }));
     }
 
     // --- Painting ---
@@ -2171,6 +2527,12 @@ impl<'a> Replay<'a> {
         let Some((area, rule)) = self.coverage(path, mode) else {
             return;
         };
+        if let Target::Scene(_) = self.target {
+            if let Some((brush, transform)) = self.brush(self.paint(mode)) {
+                self.emit_scene(&area, rule, &brush, Some(transform));
+            }
+            return;
+        }
         let Some(source) = self.source(self.paint(mode).clone(), &area, rule) else {
             return;
         };
@@ -2199,10 +2561,53 @@ impl<'a> Replay<'a> {
             area.clone(),
             rule,
             self.state.transform.invert()?,
-            self.state.clip.as_ref().map(|(_, bounds)| *bounds),
+            self.state.clip.as_ref().map(|c| c.bounds),
             alpha,
         )?;
         Some(Source::Gradient(Box::new(fill)))
+    }
+
+    /// What `paint` fills an area with on the GPU at the state's alpha, and
+    /// the transform from its coordinates to the pixmap's; `None` if it
+    /// draws nothing.
+    fn brush(&self, paint: &Paint) -> Option<(vello::peniko::Brush, vello::kurbo::Affine)> {
+        let to_pixmap = gpu::affine(self.state.transform);
+        let alpha = self.state.alpha as f32;
+        if let Some(color) = self.color(paint) {
+            return gpu::solid(color, alpha).map(|brush| (brush, to_pixmap));
+        }
+        let Paint::Gradient(gradient) = paint else {
+            return None;
+        };
+        let (brush, to_user) = gpu::gradient(gradient, alpha)?;
+        Some((brush, to_pixmap * to_user))
+    }
+
+    /// Fills `area` (pixmap coordinates) with `brush` in the scene, with
+    /// the state's composite operation and clip; what the scene cannot
+    /// draw declines the replay.
+    fn emit_scene(
+        &mut self,
+        area: &sk::Path,
+        rule: sk::FillRule,
+        brush: &vello::peniko::Brush,
+        brush_transform: Option<vello::kurbo::Affine>,
+    ) {
+        if self.casts_shadow() {
+            self.declined = true;
+            return;
+        }
+        self.before(area.bounds());
+        let composite = self.state.composite;
+        let Target::Scene(scene) = &mut self.target else {
+            return;
+        };
+        let clip = self.state.clip.as_ref();
+        if scene.fill(area, rule, brush, brush_transform, composite, clip) {
+            self.drawn = true;
+        } else {
+            self.declined = true;
+        }
     }
 
     fn casts_shadow(&self) -> bool {
@@ -2226,17 +2631,34 @@ impl<'a> Replay<'a> {
         };
         if text.intersect(&bounds).is_some() {
             self.flush();
-            self.pixmap = try_pixmap(self.size.0, self.size.1);
-            self.out_of_memory |= self.pixmap.is_none() && self.size.0 > 0 && self.size.1 > 0;
+            let (w, h) = self.size;
+            self.target = match self.target {
+                Target::Scene(_) => Target::Scene(gpu::SceneTarget::new(self.size)),
+                Target::Pixmap(_) => {
+                    let pixmap = try_pixmap(w, h);
+                    self.out_of_memory |= pixmap.is_none() && w > 0 && h > 0;
+                    Target::Pixmap(pixmap)
+                }
+            };
         }
     }
 
     /// Ends the pixmap and the text above it.
     fn flush(&mut self) {
-        if let Some(pixmap) = self.pixmap.take()
-            && self.drawn
-        {
-            self.layers.push(Layer::Pixels(pixmap, Vec::new()));
+        match &mut self.target {
+            Target::Pixmap(pixmap) => {
+                if let Some(pixmap) = pixmap.take()
+                    && self.drawn
+                {
+                    self.layers.push(Layer::Pixels(pixmap, Vec::new()));
+                }
+            }
+            Target::Scene(scene) => {
+                let scene = std::mem::replace(scene, gpu::SceneTarget::new(self.size));
+                if self.drawn {
+                    self.layers.push(Layer::Scene(scene.finish()));
+                }
+            }
         }
         self.drawn = false;
         if !self.pending.is_empty() {
@@ -2274,10 +2696,12 @@ impl<'a> Replay<'a> {
         }
         self.before(extent);
         let composite = self.state.composite;
-        let clip = self.state.clip.clone();
-        let mask = clip.as_ref().map(|c| &*c.0);
+        let Ok(clip) = self.mask() else {
+            return;
+        };
         let (w, h) = self.size;
-        let Some(pixmap) = self.pixmap.as_mut() else {
+        let mask = clip.as_ref().and_then(|c| c.mask((w, h)));
+        let Target::Pixmap(Some(pixmap)) = &mut self.target else {
             return;
         };
         self.drawn = true;
@@ -2297,7 +2721,7 @@ impl<'a> Replay<'a> {
         let rect = if destructive(composite) {
             // The clip bounds what changes (the mask is empty past it).
             match &clip {
-                Some((_, b)) => pixels_within(*b, (w, h)),
+                Some(c) => pixels_within(c.bounds, (w, h)),
                 None => Some(all),
             }
         } else {
@@ -2471,7 +2895,7 @@ impl<'a> Replay<'a> {
         // narrowed).
         let k = self.state.transform.det().abs().sqrt() * squeeze;
         let font_size = (size as f64 * k / self.scale) as f32;
-        let clip = self.state.clip.as_ref().map(|c| c.1);
+        let clip = self.state.clip.as_ref().map(|c| c.bounds);
         if self.casts_shadow() {
             let (sx, sy) = self.shadow_offset();
             let (sr, sg, sb, sa) = self.state.shadow.0.to_f64();
@@ -2523,6 +2947,7 @@ impl<'a> Replay<'a> {
         let Some(Some(CanvasBitmap {
             pixmap: image,
             scale,
+            gpu: gpu_image,
         })) = self.images.get(uri).cloned()
         else {
             return;
@@ -2552,7 +2977,18 @@ impl<'a> Replay<'a> {
             .then(&Affine::scale(dw / sw, dh / sh))
             .then(&Affine::translate(-sx, -sy))
             .then(&Affine::scale(1.0 / scale, 1.0 / scale));
-        let transform = self.state.transform.then(&to_dest).skia();
+        let to_pixmap = self.state.transform.then(&to_dest);
+        let transform = to_pixmap.skia();
+        if let Target::Scene(_) = self.target {
+            // Drawn smaller than its pixels, bicubic keeps it from aliasing
+            // (as on the CPU: [`fill`]).
+            let (sx, sy) = transform.get_scale();
+            let alpha = self.state.alpha as f32;
+            let brush = gpu::image(&gpu_image, alpha, sx.min(sy) < 0.75);
+            let to_pixmap = gpu::affine(to_pixmap);
+            self.emit_scene(&path, sk::FillRule::Winding, &brush, Some(to_pixmap));
+            return;
+        }
         let source = Source::Image(image, transform, self.state.alpha as f32);
         self.emit(path.bounds(), &|pixmap, by, mask| {
             fill(pixmap, &path, sk::FillRule::Winding, &source, by, mask);
@@ -4304,10 +4740,7 @@ mod tests {
                 }],
                 ..Drawing::default()
             };
-            let bitmap = CanvasBitmap {
-                pixmap: image.clone(),
-                scale: raster,
-            };
+            let bitmap = CanvasBitmap::new(image.clone(), raster);
             let images = [(Arc::from(uri), Some(bitmap))].into_iter().collect();
             for scale in [1u32, 2] {
                 let key = Key {
@@ -4977,8 +5410,9 @@ mod tests {
             stack: Vec::new(),
             path: PathBuf::default(),
             layers: Vec::new(),
-            pixmap: sk::Pixmap::new(40, 40),
+            target: Target::Pixmap(sk::Pixmap::new(40, 40)),
             drawn: false,
+            declined: false,
             pending: Vec::new(),
             pending_bounds: None,
             glyphs: true,
@@ -5104,7 +5538,15 @@ mod tests {
         assert!(bands(region).is_some_and(|(_, bands)| bands.len() > 1));
         let images = FxHashMap::default();
         let banded = record(&drawing, &[], &images, (&text, &system), key, region, frac);
-        let mut whole = Replay::new(&[], &images, (&text, &system), key, region, frac, true);
+        let mut whole = Replay::new(
+            &[],
+            &images,
+            (&text, &system),
+            key,
+            region,
+            frac,
+            Output::Pixmaps,
+        );
         for op in &drawing.ops {
             whole.op(op);
         }
@@ -5243,5 +5685,413 @@ mod tests {
         // A rasterization that lands late frees nothing.
         canvas.landed(3);
         assert_eq!(canvas.ask(), None);
+    }
+
+    /// `ops` on a `w` × `h` canvas at 2 device pixels a point, rendered on
+    /// the GPU and rasterized on the CPU: premultiplied RGBA rows of each,
+    /// `None` without a GPU.
+    #[cfg(target_os = "macos")]
+    fn on_gpu_and_cpu(
+        ops: Vec<CanvasOp>,
+        images: &FxHashMap<Arc<str>, Option<CanvasBitmap>>,
+        (w, h): (f32, f32),
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let system = Arc::new(gpui::TextSystem::new(Arc::new(gpui::NoopTextSystem::new())));
+        let text = WindowTextSystem::new(system.clone());
+        let key = Key {
+            linear: [2.0, 0.0, 0.0, 2.0],
+            scale: 2.0,
+            size: (w, h),
+        };
+        let (region, _) = region(&key, (0.0, 0.0), [0.0, 0.0, w * 2.0, h * 2.0]).unwrap();
+        let drawing = Drawing {
+            ops,
+            ..Drawing::default()
+        };
+        let cpu = record(
+            &drawing,
+            &[],
+            images,
+            (&text, &system),
+            key,
+            region,
+            (0.0, 0.0),
+        );
+        let cpu = pixels(&cpu).data().to_vec();
+        let scenes = record_scenes(
+            &drawing,
+            &[],
+            images,
+            (&text, &system),
+            key,
+            region,
+            (0.0, 0.0),
+        )
+        .expect("the GPU draws it");
+        let [Layer::Scene(scene)] = scenes.as_slice() else {
+            panic!("{} layers", scenes.len());
+        };
+        let size = (region.width() as u32, region.height() as u32);
+        let Some(gpu) = gpu::render_for_test(scene, size) else {
+            eprintln!("skipped: no GPU");
+            return None;
+        };
+        Some((gpu, cpu))
+    }
+
+    /// The GPU's pixels are the CPU's: no channel off by more than 16 but
+    /// where edges are anti-aliased differently (a pixel in 100), and 1.5
+    /// off on average (gradients' colors are sampled differently).
+    #[cfg(target_os = "macos")]
+    fn assert_same_on_gpu(ops: Vec<CanvasOp>, images: &FxHashMap<Arc<str>, Option<CanvasBitmap>>) {
+        let (w, h) = (160.0, 120.0);
+        let Some((gpu, cpu)) = on_gpu_and_cpu(ops, images, (w, h)) else {
+            return;
+        };
+        let width = (w * 2.0) as usize;
+        let mut off = 0;
+        let mut total = 0u64;
+        let mut worst = (0u8, 0, [0u8; 4], [0u8; 4]);
+        for (i, (g, c)) in gpu.chunks_exact(4).zip(cpu.chunks_exact(4)).enumerate() {
+            let d = (0..4).map(|k| g[k].abs_diff(c[k])).max().unwrap();
+            total += (0..4).map(|k| g[k].abs_diff(c[k]) as u64).sum::<u64>();
+            if d > 16 {
+                off += 1;
+            }
+            if d > worst.0 {
+                worst = (d, i, [g[0], g[1], g[2], g[3]], [c[0], c[1], c[2], c[3]]);
+            }
+        }
+        let n = gpu.len() / 4;
+        let mean = total as f64 / (n * 4) as f64;
+        let (d, i, g, c) = worst;
+        let where_ = (i % width, i / width);
+        assert!(
+            off * 100 <= n && mean <= 1.5,
+            "{off} of {n} pixels off by more than 16, {mean:.2} on average; worst {d} at \
+             {where_:?}: {g:?} on the GPU, {c:?} on the CPU"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn circle(x: f32, y: f32, r: f32) -> nsh_core::canvas::Path {
+        Arc::from([PathOp::Arc {
+            x: c(x),
+            y: c(y),
+            radius: c(r),
+            start: c(0.0),
+            end: c(std::f32::consts::TAU),
+            ccw: false,
+        }])
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_gpu_paints_shapes_and_strokes_as_the_cpu() {
+        let zigzag: nsh_core::canvas::Path = Arc::from([
+            PathOp::MoveTo(c(10.0), c(100.0)),
+            PathOp::LineTo(c(30.0), c(70.0)),
+            PathOp::LineTo(c(50.0), c(100.0)),
+            PathOp::QuadTo([c(70.0), c(60.0), c(90.0), c(100.0)]),
+            PathOp::CubicTo([c(100.0), c(70.0), c(130.0), c(120.0), c(150.0), c(80.0)]),
+        ]);
+        let star: nsh_core::canvas::Path = Arc::from([
+            PathOp::MoveTo(c(120.0), c(5.0)),
+            PathOp::LineTo(c(135.0), c(50.0)),
+            PathOp::LineTo(c(97.0), c(22.0)),
+            PathOp::LineTo(c(143.0), c(22.0)),
+            PathOp::LineTo(c(105.0), c(50.0)),
+            PathOp::Close,
+        ]);
+        assert_same_on_gpu(
+            vec![
+                CanvasOp::FillStyle(Paint::Color(Color(0x2040_60ff))),
+                CanvasOp::FillRect(rect(0.0, 0.0, 160.0, 120.0)),
+                CanvasOp::FillStyle(Paint::Color(RED)),
+                CanvasOp::Fill(Some(circle(40.0, 35.0, 25.0)), FillRule::NonZero),
+                CanvasOp::FillStyle(Paint::Color(Color(0xffd0_4099))),
+                CanvasOp::Fill(Some(star), FillRule::EvenOdd),
+                CanvasOp::StrokeStyle(Paint::Color(Color(0xffff_ffcc))),
+                CanvasOp::LineWidth(c(6.0)),
+                CanvasOp::LineJoin(LineJoin::Round),
+                CanvasOp::LineCap(LineCap::Round),
+                CanvasOp::Stroke(Some(zigzag.clone())),
+                CanvasOp::LineJoin(LineJoin::Miter),
+                CanvasOp::LineCap(LineCap::Butt),
+                CanvasOp::LineWidth(c(2.0)),
+                CanvasOp::StrokeStyle(Paint::Color(BLUE)),
+                CanvasOp::Stroke(Some(zigzag)),
+                CanvasOp::LineDash(Arc::from([Points(8.0), Points(4.0)])),
+                CanvasOp::LineDashOffset(c(3.0)),
+                CanvasOp::StrokeRect(rect(70.0, 10.0, 20.0, 40.0)),
+                CanvasOp::Save,
+                CanvasOp::Translate(c(80.0), c(90.0)),
+                CanvasOp::Rotate(c(0.4)),
+                CanvasOp::Scale(c(1.5), c(0.7)),
+                CanvasOp::GlobalAlpha(c(0.6)),
+                CanvasOp::FillStyle(Paint::Color(Color(0x40ff_80ff))),
+                CanvasOp::FillRect(rect(-20.0, -10.0, 40.0, 20.0)),
+                CanvasOp::Restore,
+            ],
+            &FxHashMap::default(),
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_gpu_paints_gradients_as_the_cpu() {
+        let gradient = |shape, stops: &[(f32, Color)]| {
+            Paint::Gradient(Arc::new(CanvasGradient {
+                shape,
+                stops: stops.iter().map(|&(o, c)| (percentage(o), c)).collect(),
+            }))
+        };
+        let fade = [
+            (0.0, Color(0xffff_ffff)),
+            (0.4, Color(0x30c0_ffc0)),
+            (1.0, Color(0x0000_ff00)),
+        ];
+        assert_same_on_gpu(
+            vec![
+                CanvasOp::FillStyle(gradient(
+                    GradientShape::Linear {
+                        start: pt(0.0, 0.0),
+                        end: pt(160.0, 40.0),
+                    },
+                    &[
+                        (0.0, RED),
+                        (0.5, Color(0x00ff_0080)),
+                        (1.0, Color::TRANSPARENT),
+                    ],
+                )),
+                CanvasOp::FillRect(rect(0.0, 0.0, 160.0, 120.0)),
+                // Concentric, then a focus off the center.
+                CanvasOp::FillStyle(gradient(
+                    GradientShape::Radial {
+                        start: pt(40.0, 40.0),
+                        start_radius: Points(5.0),
+                        end: pt(40.0, 40.0),
+                        end_radius: Points(35.0),
+                    },
+                    &fade,
+                )),
+                CanvasOp::FillRect(rect(0.0, 0.0, 80.0, 80.0)),
+                CanvasOp::FillStyle(gradient(
+                    GradientShape::Radial {
+                        start: pt(110.0, 30.0),
+                        start_radius: Points(0.0),
+                        end: pt(120.0, 40.0),
+                        end_radius: Points(30.0),
+                    },
+                    &fade,
+                )),
+                CanvasOp::FillRect(rect(80.0, 0.0, 80.0, 80.0)),
+                // Two circles side by side: nothing outside their cone.
+                CanvasOp::FillStyle(gradient(
+                    GradientShape::Radial {
+                        start: pt(10.0, 100.0),
+                        start_radius: Points(6.0),
+                        end: pt(70.0, 100.0),
+                        end_radius: Points(12.0),
+                    },
+                    &fade,
+                )),
+                CanvasOp::FillRect(rect(0.0, 80.0, 80.0, 40.0)),
+                // Round from a start angle, turned and stroked.
+                CanvasOp::Save,
+                CanvasOp::Translate(c(120.0), c(100.0)),
+                CanvasOp::Rotate(c(0.3)),
+                CanvasOp::FillStyle(gradient(
+                    GradientShape::Conic {
+                        start_angle: Radians(1.0),
+                        center: pt(0.0, 0.0),
+                    },
+                    &[(0.0, RED), (0.5, BLUE), (1.0, RED)],
+                )),
+                CanvasOp::FillRect(rect(-30.0, -18.0, 60.0, 36.0)),
+                CanvasOp::Restore,
+                CanvasOp::StrokeStyle(gradient(
+                    GradientShape::Linear {
+                        start: pt(0.0, 60.0),
+                        end: pt(160.0, 60.0),
+                    },
+                    &[(0.0, BLUE), (1.0, RED)],
+                )),
+                CanvasOp::LineWidth(c(5.0)),
+                CanvasOp::GlobalAlpha(c(0.7)),
+                CanvasOp::StrokeRect(rect(8.0, 8.0, 144.0, 104.0)),
+            ],
+            &FxHashMap::default(),
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_gpu_clips_and_composites_as_the_cpu() {
+        let mut ops = vec![
+            CanvasOp::FillStyle(Paint::Color(Color(0x2040_60ff))),
+            CanvasOp::FillRect(rect(0.0, 0.0, 160.0, 120.0)),
+            CanvasOp::FillStyle(Paint::Color(Color(0xffc0_4080))),
+            CanvasOp::Fill(Some(circle(110.0, 60.0, 40.0)), FillRule::NonZero),
+            CanvasOp::Save,
+            CanvasOp::Clip(
+                Some(Arc::from([PathOp::Rect(rect(10.0, 10.0, 120.0, 90.0))])),
+                FillRule::NonZero,
+            ),
+            CanvasOp::Clip(Some(circle(70.0, 55.0, 50.0)), FillRule::NonZero),
+            CanvasOp::FillStyle(Paint::Color(RED)),
+            CanvasOp::FillRect(rect(0.0, 0.0, 80.0, 60.0)),
+        ];
+        // Operations that leave the canvas outside the shape as it is,
+        // inside the clip.
+        for (i, composite) in [
+            Composite::Lighter,
+            Composite::DestinationOut,
+            Composite::Multiply,
+            Composite::SourceAtop,
+            Composite::Xor,
+            Composite::DestinationOver,
+            Composite::Screen,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Side by side across the circle the clips leave.
+            let x = 30.0 + i as f32 * 11.0;
+            ops.extend([
+                CanvasOp::Composite(composite),
+                CanvasOp::FillStyle(Paint::Color(Color(0x40e0_60c0))),
+                CanvasOp::FillRect(rect(x, 25.0 + i as f32 * 3.0, 10.0, 50.0)),
+            ]);
+        }
+        ops.extend([
+            CanvasOp::Composite(Composite::SourceOver),
+            CanvasOp::ClearRect(rect(60.0, 70.0, 50.0, 12.5)),
+            CanvasOp::Restore,
+        ]);
+        assert_same_on_gpu(ops, &FxHashMap::default());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_gpu_changes_the_whole_canvas_as_the_cpu() {
+        // Outside a clip, the operations that change the canvas outside
+        // the shape too.
+        assert_same_on_gpu(
+            vec![
+                CanvasOp::FillStyle(Paint::Color(Color(0x2040_60ff))),
+                CanvasOp::FillRect(rect(0.0, 0.0, 160.0, 120.0)),
+                CanvasOp::FillStyle(Paint::Color(Color(0xffc0_4080))),
+                CanvasOp::FillRect(rect(20.0, 20.0, 100.0, 60.0)),
+                CanvasOp::Composite(Composite::DestinationAtop),
+                CanvasOp::FillStyle(Paint::Color(BLUE)),
+                CanvasOp::FillRect(rect(10.0, 10.0, 140.0, 100.0)),
+                CanvasOp::Composite(Composite::SourceIn),
+                CanvasOp::FillStyle(Paint::Color(Color(0xffff_00c0))),
+                CanvasOp::Fill(Some(circle(80.0, 60.0, 45.0)), FillRule::NonZero),
+            ],
+            &FxHashMap::default(),
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_gpu_draws_images_as_the_cpu() {
+        let mut image = sk::Pixmap::new(16, 16).unwrap();
+        for (i, p) in image.pixels_mut().iter_mut().enumerate() {
+            let (x, y) = (i % 16, i / 16);
+            let color = if (x / 4 + y / 4) % 2 == 0 {
+                sk::ColorU8::from_rgba(255, 60, 0, 255)
+            } else {
+                sk::ColorU8::from_rgba(0, 120, 255, 128)
+            };
+            *p = color.premultiply();
+        }
+        let uri: Arc<str> = Arc::from("checks.png");
+        let images = [(uri.clone(), Some(CanvasBitmap::new(Arc::new(image), 1.0)))]
+            .into_iter()
+            .collect();
+        let draw = |dest: [Num; 4]| CanvasOp::DrawImage {
+            image: nsh_core::canvas::CanvasImage { uri: uri.clone() },
+            source: None,
+            dest,
+        };
+        assert_same_on_gpu(
+            vec![
+                CanvasOp::FillStyle(Paint::Color(Color(0x2040_60ff))),
+                CanvasOp::FillRect(rect(0.0, 0.0, 160.0, 120.0)),
+                // Larger than its pixels, then much smaller, at an alpha.
+                draw(rect(10.0, 10.0, 64.0, 64.0)),
+                CanvasOp::GlobalAlpha(c(0.5)),
+                draw(rect(100.0, 20.0, 5.0, 5.0)),
+                CanvasOp::Rotate(c(0.2)),
+                draw(rect(90.0, 50.0, 40.0, 30.0)),
+            ],
+            &images,
+        );
+    }
+
+    #[test]
+    fn what_the_gpu_cannot_draw_is_rasterized_on_the_cpu() {
+        let system = Arc::new(gpui::TextSystem::new(Arc::new(gpui::NoopTextSystem::new())));
+        let text = WindowTextSystem::new(system.clone());
+        let key = Key {
+            linear: [1.0, 0.0, 0.0, 1.0],
+            scale: 1.0,
+            size: (100.0, 100.0),
+        };
+        let (region, _) = region(&key, (0.0, 0.0), [0.0, 0.0, 100.0, 100.0]).unwrap();
+        let images = FxHashMap::default();
+        let scenes = |ops: Vec<CanvasOp>| {
+            let drawing = Drawing {
+                ops,
+                ..Drawing::default()
+            };
+            record_scenes(
+                &drawing,
+                &[],
+                &images,
+                (&text, &system),
+                key,
+                region,
+                (0.0, 0.0),
+            )
+        };
+        let fill = CanvasOp::FillRect(rect(10.0, 10.0, 50.0, 50.0));
+        let clip = CanvasOp::Clip(
+            Some(Arc::from([PathOp::Rect(rect(0.0, 0.0, 40.0, 40.0))])),
+            FillRule::NonZero,
+        );
+        // A shadow.
+        assert!(
+            scenes(vec![
+                CanvasOp::ShadowColor(Color(0x0000_0080)),
+                CanvasOp::ShadowBlur(Points(4.0)),
+                fill.clone(),
+            ])
+            .is_none()
+        );
+        // An operation that changes the canvas outside the shape, in a
+        // clip; outside one, the GPU draws it.
+        let destructive = CanvasOp::Composite(Composite::DestinationIn);
+        assert!(scenes(vec![clip.clone(), destructive.clone(), fill.clone()]).is_none());
+        assert!(scenes(vec![destructive.clone(), fill.clone()]).is_some());
+        // A shadow of nothing, an empty clip: nothing for the CPU to do.
+        assert!(
+            scenes(vec![
+                CanvasOp::ShadowColor(Color::TRANSPARENT),
+                CanvasOp::ShadowBlur(Points(4.0)),
+                fill.clone(),
+            ])
+            .is_some()
+        );
+        assert!(
+            scenes(vec![
+                CanvasOp::Clip(None, FillRule::NonZero),
+                destructive,
+                fill
+            ])
+            .is_some()
+        );
     }
 }

@@ -81,6 +81,7 @@ gpui_platform.workspace = true
 image = { workspace = true, features = ["gif", "webp", "jpeg", "bmp", "ico", "tiff"] }
 rustc-hash.workspace = true
 tiny-skia.workspace = true
+vello.workspace = true
 rayon.workspace = true
 fontdb.workspace = true
 serde_json.workspace = true
@@ -126,6 +127,11 @@ name = "embed"
 test = false
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Canvases rendered on GPUI's Metal device.
+vello = { workspace = true, features = ["wgpu"] }
+wgpu.workspace = true
+gpui_apple.workspace = true
+objc2-metal.workspace = true
 raw-window-handle.workspace = true
 block2.workspace = true
 objc2.workspace = true
