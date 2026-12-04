@@ -23,7 +23,8 @@ impl Natural {
     }
 
     /// The natural size of the encoded `bytes`, from their header (an SVG:
-    /// parsed), when it can be read without decoding them.
+    /// its root element, [`crate::svg::size`]), when it can be read without
+    /// decoding them.
     pub fn of(bytes: &[u8]) -> Option<Natural> {
         #[cfg(feature = "svg")]
         if crate::svg::sniff(bytes) {
