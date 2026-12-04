@@ -221,6 +221,9 @@ const BLUE: [u8; 3] = [0, 0, 255];
 
 /// Canvases of shapes: on the GPU where there is one (the textures it
 /// renders sampled by GPUI's renderer), rasterized on the CPU otherwise.
+/// Each is at least the GPU's smallest (96 × 96 points at this 2x
+/// renderer); the half-transparent and the turned one lie over parts the
+/// whole-window one leaves empty.
 fn canvas_app() -> String {
     r##"
 import { mount, Canvas, View } from "nsh";
@@ -236,31 +239,29 @@ function At(p: { left: number; top: number; width: number; height: number; style
 function App() {
   return (
     <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
-      <At left={10} top={10} width={100} height={70} draw={(cx) => {
+      <At left={0} top={0} width={240} height={180} draw={(cx) => {
         cx.fillStyle = "#ff0000";
-        cx.fillRect(0, 0, 50, 70);
+        cx.fillRect(10, 10, 50, 70);
         cx.fillStyle = "#0000ff";
         cx.beginPath();
-        cx.arc(75, 35, 20, 0, Math.PI * 2);
+        cx.arc(85, 45, 20, 0, Math.PI * 2);
         cx.fill();
-      }} />
-      <At left={130} top={10} width={100} height={70} style={{ opacity: 0.5 }} draw={(cx) => {
-        cx.fillStyle = "#ff0000";
-        cx.fillRect(0, 0, 100, 70);
-      }} />
-      <At left={10} top={95} width={80} height={80} style={{ transform: "rotate(90deg)" }} draw={(cx) => {
-        cx.fillStyle = "#ff0000";
-        cx.fillRect(0, 0, 40, 80);
-        cx.fillStyle = "#00ff00";
-        cx.fillRect(40, 0, 40, 80);
-      }} />
-      <At left={130} top={95} width={100} height={80} draw={(cx) => {
-        const g = cx.createLinearGradient(0, 0, 100, 0);
+        const g = cx.createLinearGradient(130, 0, 230, 0);
         g.addColorStop(0, "#ff0000");
         g.addColorStop(1, "#0000ff");
         cx.fillStyle = g;
-        cx.fillRect(0, 0, 100, 80);
-        cx.clearRect(40, 30, 20, 20);
+        cx.fillRect(130, 100, 100, 80);
+        cx.clearRect(170, 130, 20, 20);
+      }} />
+      <At left={135} top={0} width={100} height={95} style={{ opacity: 0.5 }} draw={(cx) => {
+        cx.fillStyle = "#ff0000";
+        cx.fillRect(0, 0, 100, 95);
+      }} />
+      <At left={0} top={84} width={96} height={96} style={{ transform: "rotate(90deg)" }} draw={(cx) => {
+        cx.fillStyle = "#ff0000";
+        cx.fillRect(0, 0, 48, 96);
+        cx.fillStyle = "#00ff00";
+        cx.fillRect(48, 0, 48, 96);
       }} />
     </View>
   );
@@ -271,23 +272,23 @@ mount(App);
 }
 
 const CANVASES: &[((f32, f32), [u8; 3], &str)] = &[
-    ((30.0, 45.0), RED, "a filled rectangle"),
+    ((35.0, 45.0), RED, "a filled rectangle"),
     ((85.0, 45.0), BLUE, "a filled circle"),
     ((62.0, 15.0), WHITE, "beside the circle"),
-    ((180.0, 45.0), [255, 128, 128], "a canvas at half opacity"),
+    ((185.0, 45.0), [255, 128, 128], "a canvas at half opacity"),
     (
-        (50.0, 105.0),
+        (48.0, 106.0),
         RED,
         "a canvas turned by 90°: its left half at the top",
     ),
     (
-        (50.0, 165.0),
+        (48.0, 158.0),
         GREEN,
         "a canvas turned by 90°: its right half at the bottom",
     ),
-    ((135.0, 135.0), RED, "a gradient's start"),
-    ((225.0, 135.0), BLUE, "a gradient's end"),
-    ((180.0, 135.0), WHITE, "a cleared rectangle"),
+    ((135.0, 140.0), RED, "a gradient's start"),
+    ((225.0, 140.0), BLUE, "a gradient's end"),
+    ((180.0, 140.0), WHITE, "a cleared rectangle"),
 ];
 
 /// What each point should show: (point, color, what it shows).
