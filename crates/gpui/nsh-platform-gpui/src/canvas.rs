@@ -25,7 +25,10 @@
 //! the operations reading them paint ([`DamageScan`], the union of before
 //! and after; [`patch`]), on the main thread, and uploads only the tiles it
 //! touches. Only the first rasterization at a transform (a canvas appearing,
-//! zooming) is made in place.
+//! zooming) is made in place. A large canvas is rasterized in horizontal
+//! bands on a pool of two to four threads ([`band_pool`], [`record`]): each
+//! band replays the whole drawing clipped to it, and a worker uploads its
+//! tiles on the same pool.
 //!
 //! The replay keeps canvas' model itself, as the Windows backend does: the
 //! current path is kept in pixmap coordinates as it is built (later
@@ -737,6 +740,61 @@ pub(crate) fn begin_pass(key: u64) {
 /// Workers rasterizing canvases.
 const WORKERS: usize = 2;
 
+/// The fewest pixels a band of a canvas covers ([`bands`]): a band replays
+/// every operation of the drawing, which costs more than a smaller band
+/// saves.
+const BAND_PIXELS: i64 = 128 * 1024;
+
+/// Bands per thread of the band pool ([`bands`]): more bands than threads
+/// keep the faster cores busy while the slower ones finish theirs.
+const BANDS_PER_THREAD: usize = 2;
+
+/// The threads rasterizing the bands of large canvases ([`record`]), started
+/// on first use: half the cores, two to four, as Chromium has its raster
+/// threads, the rest left to the main, JS and GPU threads. More threads cost
+/// more than they save: a 3000 × 2300 pixel effect (shadows, gradients)
+/// redrawn on every frame, on a 10-core M5, rasterized in 30 ms (median) in
+/// one replay, in 14 ms on 4 threads and in 10 ms on 10, at 27, 44 and 62 ms
+/// of CPU. `None` if they could not be started.
+fn band_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        rayon::ThreadPoolBuilder::new()
+            .num_threads((cores / 2).clamp(2, 4))
+            .thread_name(|i| format!("nsh-canvas-band-{i}"))
+            .start_handler(|_| crate::text::init_thread())
+            .build()
+            .inspect_err(|e| log::error!("cannot start the canvas band threads: {e}"))
+            .ok()
+    })
+    .as_ref()
+}
+
+/// The bands `region` is rasterized in, top to bottom, and the pool that
+/// rasterizes them; `None` when it is rasterized whole (too small to be
+/// worth replaying the drawing for each part).
+fn bands(region: IRect) -> Option<(&'static rayon::ThreadPool, Vec<IRect>)> {
+    let pool = band_pool()?;
+    let area = i64::from(region.width()) * i64::from(region.height());
+    let n = (area / BAND_PIXELS)
+        .min((pool.current_num_threads() * BANDS_PER_THREAD) as i64)
+        .min(i64::from(region.height())) as i32;
+    if n < 2 {
+        return None;
+    }
+    let rows = (region.height() + n - 1) / n;
+    let bands = (region.y0..region.y1)
+        .step_by(rows as usize)
+        .map(|y0| IRect {
+            y0,
+            y1: (y0 + rows).min(region.y1),
+            ..region
+        })
+        .collect();
+    Some((pool, bands))
+}
+
 /// A canvas to rasterize on a worker.
 struct Job {
     surface: u64,
@@ -839,8 +897,17 @@ fn rasterize(job: Job) {
     for layer in &mut recorded.layers {
         if let Layer::Pixels(pixmap, tiled) = layer {
             *tiled = tiles(pixmap.width(), pixmap.height());
-            for tile in tiled.iter() {
-                uploads.push(upload(pixmap, tile.rect, job.opacity));
+            let rects: Vec<IRect> = tiled.iter().map(|tile| tile.rect).collect();
+            let pixmap = &*pixmap;
+            let image = |rect: &IRect| upload(pixmap, *rect, job.opacity);
+            // Tiles of a large canvas on the band pool, as its bands were.
+            match band_pool().filter(|_| rects.len() > 1) {
+                Some(pool) => {
+                    use rayon::prelude::*;
+                    uploads
+                        .extend(pool.install(|| rects.par_iter().map(image).collect::<Vec<_>>()));
+                }
+                None => uploads.extend(rects.iter().map(image)),
             }
         }
     }
@@ -1223,7 +1290,8 @@ impl IRect {
     }
 }
 
-/// Rasterizes `drawing` for `key` over `region`.
+/// Rasterizes `drawing` for `key` over `region`: a large region in bands,
+/// on the band pool ([`record_bands`]).
 fn record(
     drawing: &Drawing,
     args: &[Option<AnimationValue>],
@@ -1233,24 +1301,129 @@ fn record(
     region: IRect,
     frac: (f32, f32),
 ) -> Recorded {
-    let mut replay = Replay::new(args, images, (text, system), key, region, frac, true);
-    for op in &drawing.ops {
-        replay.op(op);
-    }
-    replay.flush();
+    let layers = bands(region)
+        .and_then(|(pool, bands)| {
+            record_bands(
+                pool, &bands, drawing, args, images, system, key, region, frac,
+            )
+        })
+        .unwrap_or_else(|| {
+            let mut replay = Replay::new(args, images, (text, system), key, region, frac, true);
+            for op in &drawing.ops {
+                replay.op(op);
+            }
+            replay.flush();
+            replay.layers
+        });
     Recorded {
         key,
         region,
         frac,
-        layers: replay.layers,
+        layers,
         version: 0,
         args: args.to_vec(),
     }
 }
 
+/// Rasterizes `drawing` over `region` as `bands` (full rows of it, top to
+/// bottom, all as tall as the first but the last: [`bands`]) on `pool`,
+/// each band replaying the whole drawing clipped to it, then joins them.
+/// That paints the pixels one replay over the region paints, but for the
+/// edges of curves and slanted lines a band's edge cuts: tiny-skia
+/// approximates what of them is in a band anew, within a quarter pixel (one
+/// of its sub-samples) of where one replay has them. Each band shapes text
+/// with a text system of its thread's over `system`. `None` when the bands do not split
+/// into the same layers (see [`same_layers`]) or the joined pixmap cannot be
+/// allocated: the region is then rasterized whole.
+#[allow(clippy::too_many_arguments)]
+fn record_bands(
+    pool: &rayon::ThreadPool,
+    bands: &[IRect],
+    drawing: &Drawing,
+    args: &[Option<AnimationValue>],
+    images: &FxHashMap<Arc<str>, Option<CanvasBitmap>>,
+    system: &Arc<gpui::TextSystem>,
+    key: Key,
+    region: IRect,
+    frac: (f32, f32),
+) -> Option<Vec<Layer>> {
+    use rayon::prelude::*;
+
+    let parts: Vec<Vec<Layer>> = pool.install(|| {
+        bands
+            .par_iter()
+            .map(|&band| {
+                let text = worker_text(system);
+                let mut replay = Replay::new(args, images, (&text, system), key, band, frac, true);
+                for op in &drawing.ops {
+                    replay.op(op);
+                }
+                replay.flush();
+                replay.layers
+            })
+            .collect()
+    });
+    let (first, rest) = parts.split_first()?;
+    if !rest.iter().all(|part| same_layers(first, part)) {
+        return None;
+    }
+    let stride = region.width() as usize * 4;
+    let mut parts: Vec<_> = parts.into_iter().map(Vec::into_iter).collect();
+    let mut layers = Vec::new();
+    while let Some(top) = parts[0].next() {
+        let others: Vec<Layer> = parts[1..]
+            .iter_mut()
+            .map(|part| part.next().expect("the bands split into the same layers"))
+            .collect();
+        match top {
+            // Text is not clipped to a band: every band has all of it, the
+            // first in the region's coordinates (it starts at its top).
+            Layer::Text(runs) => layers.push(Layer::Text(runs)),
+            Layer::Pixels(top, _) => {
+                let mut whole = try_pixmap(region.width() as u32, region.height() as u32)?;
+                let pieces = std::iter::once(&top).chain(others.iter().map(|layer| match layer {
+                    Layer::Pixels(pixmap, _) => pixmap,
+                    Layer::Text(_) => unreachable!("the bands split into the same layers"),
+                }));
+                // Each band's pixmap is a run of whole rows of the region's.
+                let rows: Vec<(&mut [u8], &sk::Pixmap)> = whole
+                    .data_mut()
+                    .chunks_mut(bands[0].height() as usize * stride)
+                    .zip(pieces)
+                    .collect();
+                pool.install(|| {
+                    rows.into_par_iter()
+                        .for_each(|(to, from)| to.copy_from_slice(from.data()));
+                });
+                layers.push(Layer::Pixels(whole, Vec::new()));
+            }
+        }
+    }
+    Some(layers)
+}
+
+/// `a` and `b`, replays of the same drawing over different areas, split
+/// into the same layers: which layer an operation goes to does not depend on
+/// the area rasterized, except where an operation outside it decided where
+/// text goes.
+fn same_layers(a: &[Layer], b: &[Layer]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| match (a, b) {
+            (Layer::Pixels(..), Layer::Pixels(..)) => true,
+            (Layer::Text(a), Layer::Text(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(a, b)| a.glyphs.len() == b.glyphs.len())
+            }
+            _ => false,
+        })
+}
+
 /// Rasterizes again what `damage` (view coordinates) covers of
-/// `recorded`, from the whole drawing clipped to it, which paints the same
-/// pixels there as a full replay. False when the replay over that area
+/// `recorded`, from the whole drawing clipped to it, which paints the
+/// pixels a full replay paints there (but for the edges of curves and
+/// slanted lines it cuts, as [`record_bands`] has it). False when the replay over that area
 /// does not split into the same layers (an operation outside it decided
 /// where text goes): then the whole drawing is rasterized again.
 fn patch(
@@ -1298,22 +1471,7 @@ fn patch(
     .intersect(&recorded.region)
     .unwrap_or(area);
     let part = record(drawing, args, images, text, recorded.key, grown, frac);
-    let same = part.layers.len() == recorded.layers.len()
-        && part
-            .layers
-            .iter()
-            .zip(&recorded.layers)
-            .all(|(p, r)| match (p, r) {
-                (Layer::Pixels(..), Layer::Pixels(..)) => true,
-                (Layer::Text(p), Layer::Text(r)) => {
-                    p.len() == r.len()
-                        && p.iter()
-                            .zip(r)
-                            .all(|(p, r)| p.glyphs.len() == r.glyphs.len())
-                }
-                _ => false,
-            });
-    if !same {
+    if !same_layers(&part.layers, &recorded.layers) {
         return false;
     }
     // The part's pixmap coordinates to the recorded ones.
@@ -4812,6 +4970,149 @@ mod tests {
         let p = premultiplied(1, 1, &[0, 0, 255, 128]).unwrap();
         assert_eq!(at(&p, 0, 0)[0], 255);
         assert_eq!(p.pixel(0, 0).unwrap().red(), 128);
+    }
+
+    /// `ops` on a 1000 × 700 point canvas at two pixels per point, its
+    /// origin a fraction into its pixel as on screen: rasterized in bands
+    /// ([`record`]), then in one replay.
+    fn banded_and_whole(ops: Vec<CanvasOp>) -> (sk::Pixmap, sk::Pixmap) {
+        let drawing = Drawing {
+            ops,
+            ..Drawing::default()
+        };
+        let system = Arc::new(gpui::TextSystem::new(Arc::new(gpui::NoopTextSystem::new())));
+        let text = WindowTextSystem::new(system.clone());
+        let key = Key {
+            linear: [2.0, 0.0, 0.0, 2.0],
+            scale: 2.0,
+            size: (1000.0, 700.0),
+        };
+        let frac = (0.25, 0.5);
+        let (region, _) = region(&key, frac, [0.0, 0.0, 2000.0, 1400.0]).unwrap();
+        assert!(bands(region).is_some_and(|(_, bands)| bands.len() > 1));
+        let images = FxHashMap::default();
+        let banded = record(&drawing, &[], &images, (&text, &system), key, region, frac);
+        let mut whole = Replay::new(&[], &images, (&text, &system), key, region, frac, true);
+        for op in &drawing.ops {
+            whole.op(op);
+        }
+        whole.flush();
+        let [Layer::Pixels(whole, _)] = whole.layers.as_slice() else {
+            panic!("{} layers", whole.layers.len());
+        };
+        (pixels(&banded).clone(), whole.clone())
+    }
+
+    /// A gradient from the middle of a 1000 × 700 canvas out to its corners.
+    fn radial() -> Paint {
+        Paint::Gradient(Arc::new(CanvasGradient {
+            shape: GradientShape::Radial {
+                start: pt(500.0, 340.0),
+                start_radius: Points(20.0),
+                end: pt(520.0, 360.0),
+                end_radius: Points(420.0),
+            },
+            stops: vec![
+                (percentage(0.0), Color(0xffd0_40ff)),
+                (percentage(0.6), Color(0x3060_ff80)),
+                (percentage(1.0), Color::TRANSPARENT),
+            ],
+        }))
+    }
+
+    #[test]
+    fn a_large_canvas_paints_in_bands_what_one_replay_paints() {
+        // What the edge of a band could cut: a shadow blurred across
+        // several bands, a gradient, dashes, a clip, composite operations
+        // that change the pixmap outside the shape and a cleared rectangle.
+        let (banded, whole) = banded_and_whole(vec![
+            CanvasOp::FillStyle(radial()),
+            CanvasOp::FillRect(rect(0.0, 0.0, 1000.0, 700.0)),
+            CanvasOp::Save,
+            CanvasOp::ShadowColor(Color(0x0000_00c0)),
+            CanvasOp::ShadowBlur(Points(48.0)),
+            CanvasOp::ShadowOffset(pt(6.0, 30.0)),
+            CanvasOp::FillStyle(Paint::Color(RED)),
+            CanvasOp::FillRect(rect(120.0, 90.0, 300.0, 160.0)),
+            CanvasOp::Restore,
+            CanvasOp::StrokeStyle(Paint::Color(BLUE)),
+            CanvasOp::LineWidth(c(14.0)),
+            CanvasOp::LineDash(Arc::from([Points(30.0), Points(12.0)])),
+            CanvasOp::StrokeRect(rect(100.0, 60.0, 800.0, 560.0)),
+            CanvasOp::Save,
+            CanvasOp::Clip(
+                Some(Arc::from([PathOp::Rect(rect(150.0, 200.0, 400.0, 400.0))])),
+                FillRule::NonZero,
+            ),
+            CanvasOp::FillStyle(Paint::Color(Color(0x20c0_60ff))),
+            CanvasOp::FillRect(rect(0.0, 0.0, 1000.0, 700.0)),
+            CanvasOp::Composite(Composite::DestinationIn),
+            CanvasOp::FillStyle(Paint::Color(Color(0xffff_ff80))),
+            CanvasOp::FillRect(rect(250.0, 300.0, 150.0, 220.0)),
+            CanvasOp::Restore,
+            CanvasOp::Composite(Composite::DestinationOut),
+            CanvasOp::FillRect(rect(700.0, 30.0, 120.0, 600.0)),
+            CanvasOp::Composite(Composite::SourceOver),
+            CanvasOp::ClearRect(rect(600.0, 100.0, 300.0, 500.0)),
+        ]);
+        let width = banded.width() as usize;
+        let differs = banded
+            .pixels()
+            .iter()
+            .zip(whole.pixels())
+            .position(|(b, w)| b != w)
+            .map(|i| (i % width, i / width));
+        assert_eq!(differs, None, "the first pixel that differs");
+    }
+
+    #[test]
+    fn curves_a_band_cuts_move_at_most_a_quarter_pixel() {
+        // A circle casting a shadow, a rotated dashed stroke and a circular
+        // clip, across several bands: tiny-skia approximates what of a curve
+        // or a slanted edge is in a band anew, within one of its sub-samples
+        // (a quarter pixel) of the curve, so an edge pixel's coverage moves
+        // by at most a quarter.
+        let circle = |x: f32, y: f32, r: f32| -> nsh_core::canvas::Path {
+            Arc::from([PathOp::Arc {
+                x: c(x),
+                y: c(y),
+                radius: c(r),
+                start: c(0.0),
+                end: c(std::f32::consts::TAU),
+                ccw: false,
+            }])
+        };
+        let (banded, whole) = banded_and_whole(vec![
+            CanvasOp::FillStyle(radial()),
+            CanvasOp::FillRect(rect(0.0, 0.0, 1000.0, 700.0)),
+            CanvasOp::Save,
+            CanvasOp::ShadowColor(Color(0x0000_00c0)),
+            CanvasOp::ShadowBlur(Points(48.0)),
+            CanvasOp::ShadowOffset(pt(6.0, 30.0)),
+            CanvasOp::FillStyle(Paint::Color(RED)),
+            CanvasOp::Fill(Some(circle(700.0, 360.0, 120.0)), FillRule::NonZero),
+            CanvasOp::Restore,
+            CanvasOp::Save,
+            CanvasOp::Translate(c(500.0), c(350.0)),
+            CanvasOp::Rotate(c(0.4)),
+            CanvasOp::StrokeStyle(Paint::Color(BLUE)),
+            CanvasOp::LineWidth(c(14.0)),
+            CanvasOp::LineDash(Arc::from([Points(30.0), Points(12.0)])),
+            CanvasOp::StrokeRect(rect(-380.0, -220.0, 760.0, 440.0)),
+            CanvasOp::Restore,
+            CanvasOp::Save,
+            CanvasOp::Clip(Some(circle(300.0, 400.0, 200.0)), FillRule::NonZero),
+            CanvasOp::FillStyle(Paint::Color(Color(0x20c0_60ff))),
+            CanvasOp::FillRect(rect(0.0, 0.0, 1000.0, 700.0)),
+            CanvasOp::Restore,
+        ]);
+        let most = banded
+            .data()
+            .iter()
+            .zip(whole.data())
+            .map(|(b, w)| b.abs_diff(*w))
+            .max();
+        assert!(most.is_some_and(|d| d <= 64), "{most:?}");
     }
 
     #[test]

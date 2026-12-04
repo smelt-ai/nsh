@@ -81,6 +81,7 @@ gpui_platform.workspace = true
 image = { workspace = true, features = ["gif", "webp", "jpeg", "bmp", "ico", "tiff"] }
 rustc-hash.workspace = true
 tiny-skia.workspace = true
+rayon.workspace = true
 fontdb.workspace = true
 serde_json.workspace = true
 # San Francisco (macOS's UI font) varies each glyph by more tuples than

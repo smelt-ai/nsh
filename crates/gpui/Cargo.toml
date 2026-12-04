@@ -69,6 +69,9 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 x11rb = { version = "0.13", default-features = false, features = ["composite", "dri3", "present", "shape"] }
 # The canvas rasterizer (already in GPUI's tree through resvg).
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+# The thread pool rasterizing large canvases in bands (already in GPUI's tree
+# through its sum tree and image).
+rayon = "1.12"
 # Font files found by family for canvas text outlines (already in GPUI's tree
 # through usvg and cosmic-text).
 fontdb = "0.23"
