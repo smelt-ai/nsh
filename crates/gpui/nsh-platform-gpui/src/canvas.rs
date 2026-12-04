@@ -37,8 +37,9 @@
 //! drawn (so they are transformed, dashes included) and every painting
 //! operation fills a path in pixmap coordinates. Clips are anti-aliased
 //! masks kept with `save` / `restore`'s state. Gradients are evaluated per
-//! pixel in user space, with stops interpolated premultiplied (as on
-//! Windows: a stop fading to `transparent` does not turn grey): linear,
+//! pixel in user space where the shape covers, and blended there in the
+//! same pass ([`GradientFill`]), with stops interpolated premultiplied (as
+//! on Windows: a stop fading to `transparent` does not turn grey): linear,
 //! two-circle radial and conic gradients are all exact.
 //! Shadows are the shape's alpha blurred by three box blurs (close to
 //! canvas' Gaussian of standard deviation blur / 2), offset in the view's
@@ -1604,8 +1605,8 @@ enum Mode {
 /// What a shape is filled with.
 enum Source {
     Solid(sk::Color),
-    /// Pixels over part of the pixmap (gradients), from `(x, y)`.
-    Pixels(sk::Pixmap, i32, i32),
+    /// A gradient, worked out where it paints ([`GradientFill`]).
+    Gradient(Box<GradientFill>),
     /// An image: its pixels, the transform from them to the pixmap and the
     /// alpha.
     Image(Arc<sk::Pixmap>, sk::Transform, f32),
@@ -2146,8 +2147,8 @@ impl<'a> Replay<'a> {
         let Some(source) = self.source(self.paint(mode).clone(), &area, rule) else {
             return;
         };
-        self.emit(area.bounds(), &|pixmap, to, mask, blend| {
-            fill(pixmap, &area, rule, &source, to, blend, mask);
+        self.emit(area.bounds(), &|pixmap, by, mask| {
+            fill(pixmap, &area, rule, &source, by, mask);
         });
     }
 
@@ -2163,31 +2164,18 @@ impl<'a> Replay<'a> {
         let Paint::Gradient(gradient) = paint else {
             return None;
         };
-        let Some(pixels) = self.clipped(area.bounds()) else {
-            // None of it is in the pixmap: painted as nothing rather than
-            // skipped, so which layer later operations go to (and whether
-            // the pixmap is drawn) does not depend on the area rasterized
-            // ([`patch`]).
-            return Some(Source::Solid(sk::Color::TRANSPARENT));
-        };
-        // Only the pixels the area covers are worked out (a stroke covers
-        // little of its bounds).
-        let mut covered = sk::Mask::new(pixels.width() as u32, pixels.height() as u32)?;
-        let to_pixels = sk::Transform::from_translate(-pixels.x0 as f32, -pixels.y0 as f32);
-        covered.fill_path(area, rule, true, to_pixels);
-        let to_user = self.state.transform.invert()?;
-        let gradient = gradient_pixels(&gradient, &to_user, pixels, &covered, alpha)?;
-        Some(Source::Pixels(gradient, pixels.x0, pixels.y0))
-    }
-
-    /// The pixels of the pixmap within `bounds` and the clip.
-    fn clipped(&self, bounds: sk::Rect) -> Option<IRect> {
-        let (w, h) = self.size;
-        let mut r = [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()];
-        if let Some((_, clip)) = &self.state.clip {
-            r = intersect(&r, clip);
-        }
-        pixels_within(r, (w, h))
+        // Painted even where none of it is in the pixmap, so which layer
+        // later operations go to (and whether the pixmap is drawn) does not
+        // depend on the area rasterized ([`patch`]).
+        let fill = GradientFill::new(
+            &gradient,
+            area.clone(),
+            rule,
+            self.state.transform.invert()?,
+            self.state.clip.as_ref().map(|(_, bounds)| *bounds),
+            alpha,
+        )?;
+        Some(Source::Gradient(Box::new(fill)))
     }
 
     fn casts_shadow(&self) -> bool {
@@ -2267,12 +2255,7 @@ impl<'a> Replay<'a> {
         };
         self.drawn = true;
         if composite == Composite::SourceOver && shadow.is_none() {
-            draw(
-                pixmap,
-                sk::Transform::identity(),
-                mask,
-                sk::BlendMode::SourceOver,
-            );
+            draw(pixmap, (0, 0), mask);
             return;
         }
         // The shadow and the shape combine with the pixmap as one layer: of
@@ -2301,8 +2284,7 @@ impl<'a> Replay<'a> {
             self.out_of_memory |= rect.width() > 0 && rect.height() > 0;
             return;
         };
-        let to_layer = sk::Transform::from_translate(-rect.x0 as f32, -rect.y0 as f32);
-        draw(&mut layer, to_layer, None, sk::BlendMode::SourceOver);
+        draw(&mut layer, (-rect.x0, -rect.y0), None);
         if let Some((color, sigma, offset)) = shadow {
             let shadow = match shadow_source(bounds, rect, sigma, offset, (w, h)) {
                 // All of the shape the shadow needs is in the layer.
@@ -2317,9 +2299,7 @@ impl<'a> Replay<'a> {
                     self.out_of_memory |=
                         shape.is_none() && source.width() > 0 && source.height() > 0;
                     shape.and_then(|mut shape| {
-                        let to =
-                            sk::Transform::from_translate(-source.x0 as f32, -source.y0 as f32);
-                        draw(&mut shape, to, None, sk::BlendMode::SourceOver);
+                        draw(&mut shape, (-source.x0, -source.y0), None);
                         let area = shadow_area(bounds, source, sigma, shadow_limit((w, h)))?;
                         let (pixels, x, y) = shadow_pixels(&shape, area, sigma, color)?;
                         // In the layer's coordinates.
@@ -2547,23 +2527,16 @@ impl<'a> Replay<'a> {
             .then(&Affine::scale(1.0 / scale, 1.0 / scale));
         let transform = self.state.transform.then(&to_dest).skia();
         let source = Source::Image(image, transform, self.state.alpha as f32);
-        self.emit(path.bounds(), &|pixmap, to, mask, blend| {
-            fill(
-                pixmap,
-                &path,
-                sk::FillRule::Winding,
-                &source,
-                to,
-                blend,
-                mask,
-            );
+        self.emit(path.bounds(), &|pixmap, by, mask| {
+            fill(pixmap, &path, sk::FillRule::Winding, &source, by, mask);
         });
     }
 }
 
-/// What paints a shape: on a pixmap, through a transform from pixmap
-/// coordinates, inside a mask, with a blend mode.
-type Draw<'a> = &'a dyn Fn(&mut sk::Pixmap, sk::Transform, Option<&sk::Mask>, sk::BlendMode);
+/// What paints a shape over a pixmap (source over what is there): moved by
+/// whole pixels from pixmap coordinates, inside a mask (in the pixmap's
+/// coordinates).
+type Draw<'a> = &'a dyn Fn(&mut sk::Pixmap, (i32, i32), Option<&sk::Mask>);
 
 // --- Glyph outlines -----------------------------------------------------------
 
@@ -2988,32 +2961,20 @@ fn same_font(
     compared >= 3
 }
 
-/// Fills `path` (pixmap coordinates, moved by `to`) on `pixmap` with
-/// `source`.
+/// Fills `path` (pixmap coordinates, moved `by` whole pixels) on `pixmap`
+/// with `source`, source over what is there.
 fn fill(
     pixmap: &mut sk::Pixmap,
     path: &sk::Path,
     rule: sk::FillRule,
     source: &Source,
-    to: sk::Transform,
-    blend_mode: sk::BlendMode,
+    by: (i32, i32),
     mask: Option<&sk::Mask>,
 ) {
-    let mut paint = sk::Paint {
-        blend_mode,
-        ..sk::Paint::default()
-    };
+    let mut paint = sk::Paint::default();
     match source {
         Source::Solid(c) => paint.set_color(*c),
-        Source::Pixels(pixels, x, y) => {
-            paint.shader = sk::Pattern::new(
-                pixels.as_ref(),
-                sk::SpreadMode::Pad,
-                sk::FilterQuality::Nearest,
-                1.0,
-                sk::Transform::from_translate(*x as f32, *y as f32),
-            );
-        }
+        Source::Gradient(gradient) => return gradient.paint(pixmap, by, mask),
         Source::Image(image, transform, alpha) => {
             // Drawn smaller than its pixels, bicubic keeps it from aliasing.
             let (sx, sy) = transform.get_scale();
@@ -3032,6 +2993,7 @@ fn fill(
         }
     }
     // The transform moves the shader along with the path.
+    let to = sk::Transform::from_translate(by.0 as f32, by.1 as f32);
     pixmap.fill_path(path, &paint, rule, to, mask);
 }
 
@@ -3407,57 +3369,141 @@ fn radial_offset([x0, y0, r0, x1, y1, r1]: [f64; 6], (px, py): Pt) -> Option<f64
     }
 }
 
-/// The gradient's pixels over `area` of the pixmap (`to_user` maps the
-/// pixmap to user space) where `covered` (the size of `area`) is not
-/// empty, at `alpha`; `None` if it paints nothing.
-fn gradient_pixels(
-    g: &CanvasGradient,
-    to_user: &Affine,
-    area: IRect,
-    covered: &sk::Mask,
-    alpha: f32,
-) -> Option<sk::Pixmap> {
-    if g.stops.is_empty() {
-        return None;
-    }
-    match g.shape {
-        // Canvas paints nothing along a gradient of no length...
-        GradientShape::Linear { start, end } if start == end => return None,
-        // ... or between two equal circles.
-        GradientShape::Radial {
-            start,
-            start_radius,
-            end,
-            end_radius,
-        } if start == end && start_radius == end_radius => {
+/// A gradient filling an area: worked out, pixel by pixel, only where the
+/// area is painted, and blended there in the same pass (a pixmap of the
+/// gradient sampled by tiny-skia as a pattern took its slow pipeline, and
+/// most of a large canvas' rasterization).
+struct GradientFill {
+    shape: GradientShape,
+    /// The colors at `GRADIENT_STEPS` offsets: premultiplied RGBA (no
+    /// channel above the alpha), at the state's alpha.
+    table: Vec<[u8; 4]>,
+    /// The area (pixmap coordinates) and its fill rule.
+    area: sk::Path,
+    rule: sk::FillRule,
+    /// Pixmap coordinates to user space, where the gradient is.
+    to_user: Affine,
+    /// The clip's bounds (pixmap coordinates): nothing shows past them
+    /// where the clip is the mask painted through.
+    clip: Option<[f32; 4]>,
+}
+
+impl GradientFill {
+    /// `g` filling `area` at `alpha`; `None` if it paints nothing.
+    fn new(
+        g: &CanvasGradient,
+        area: sk::Path,
+        rule: sk::FillRule,
+        to_user: Affine,
+        clip: Option<[f32; 4]>,
+        alpha: f32,
+    ) -> Option<GradientFill> {
+        if g.stops.is_empty() {
             return None;
         }
-        _ => {}
-    }
-    let table = gradient_table(g, alpha);
-    let last = (GRADIENT_STEPS - 1) as f64;
-    let mut pixmap = sk::Pixmap::new(area.width() as u32, area.height() as u32)?;
-    let w = area.width() as usize;
-    let byte = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
-    let pixels = pixmap.pixels_mut();
-    let covered = covered.data();
-    for y in 0..area.height() {
-        let py = (area.y0 + y) as f64 + 0.5;
-        for x in 0..area.width() {
-            if covered[y as usize * w + x as usize] == 0 {
-                continue;
+        match g.shape {
+            // Canvas paints nothing along a gradient of no length...
+            GradientShape::Linear { start, end } if start == end => return None,
+            // ... or between two equal circles.
+            GradientShape::Radial {
+                start,
+                start_radius,
+                end,
+                end_radius,
+            } if start == end && start_radius == end_radius => {
+                return None;
             }
-            let p = to_user.map(((area.x0 + x) as f64 + 0.5, py));
-            let Some(t) = gradient_offset(&g.shape, p) else {
-                continue;
-            };
-            let [r, g, b, a] = table[(t.clamp(0.0, 1.0) * last).round() as usize].map(byte);
-            pixels[y as usize * w + x as usize] =
-                sk::PremultipliedColorU8::from_rgba(r.min(a), g.min(a), b.min(a), a)
-                    .unwrap_or(sk::PremultipliedColorU8::TRANSPARENT);
+            _ => {}
+        }
+        let byte = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+        let table = gradient_table(g, alpha)
+            .into_iter()
+            .map(|c| {
+                let [r, g, b, a] = c.map(byte);
+                [r.min(a), g.min(a), b.min(a), a]
+            })
+            .collect();
+        Some(GradientFill {
+            shape: g.shape,
+            table,
+            area,
+            rule,
+            to_user,
+            clip,
+        })
+    }
+
+    /// Paints the area moved `by` whole pixels on `pixmap`, inside `mask`
+    /// (the clip, in the pixmap's coordinates), source over what is there.
+    fn paint(&self, pixmap: &mut sk::Pixmap, by: (i32, i32), mask: Option<&sk::Mask>) {
+        let (dx, dy) = (by.0 as f32, by.1 as f32);
+        let b = self.area.bounds();
+        let mut r = [b.left() + dx, b.top() + dy, b.right() + dx, b.bottom() + dy];
+        if mask.is_some()
+            && let Some(c) = self.clip
+        {
+            r = intersect(&r, &[c[0] + dx, c[1] + dy, c[2] + dx, c[3] + dy]);
+        }
+        let (w, h) = (pixmap.width(), pixmap.height());
+        // The pixels of the pixmap the area may paint (a stroke covers
+        // little of its bounds: only those it covers are worked out).
+        let Some(px) = pixels_within(r, (w, h)) else {
+            return;
+        };
+        let Some(mut covered) = sk::Mask::new(px.width() as u32, px.height() as u32) else {
+            return;
+        };
+        let to_px = sk::Transform::from_translate(dx - px.x0 as f32, dy - px.y0 as f32);
+        covered.fill_path(&self.area, self.rule, true, to_px);
+        let covered = covered.data();
+        let mask = mask.map(sk::Mask::data);
+        let last = (GRADIENT_STEPS - 1) as f64;
+        let (cw, w) = (px.width() as usize, w as usize);
+        // Premultiplied RGBA.
+        let (pixels, _) = pixmap.data_mut().as_chunks_mut::<4>();
+        for (y, covered) in (px.y0..px.y1).zip(covered.chunks_exact(cw)) {
+            let start = y as usize * w + px.x0 as usize;
+            let row = &mut pixels[start..start + cw];
+            let clip = mask.map(|mask| &mask[start..start + cw]);
+            // Where the pixels are in the area's coordinates.
+            let ay = (y - by.1) as f64 + 0.5;
+            for (i, (pixel, &cover)) in row.iter_mut().zip(covered).enumerate() {
+                let cover = clip.map_or(cover, |clip| mul255(cover, clip[i]));
+                if cover == 0 {
+                    continue;
+                }
+                let p = self
+                    .to_user
+                    .map(((px.x0 - by.0 + i as i32) as f64 + 0.5, ay));
+                let Some(t) = gradient_offset(&self.shape, p) else {
+                    continue;
+                };
+                let color = self.table[(t.clamp(0.0, 1.0) * last).round() as usize];
+                *pixel = source_over(color, cover, *pixel);
+            }
         }
     }
-    Some(pixmap)
+}
+
+/// `a × b / 255`, rounded.
+fn mul255(a: u8, b: u8) -> u8 {
+    let x = a as u32 * b as u32 + 128;
+    ((x + (x >> 8)) >> 8) as u8
+}
+
+/// Premultiplied RGBA `src` at `cover` (0..=255) over `dst`.
+fn source_over(src: [u8; 4], cover: u8, dst: [u8; 4]) -> [u8; 4] {
+    let src = if cover == 255 {
+        src
+    } else {
+        src.map(|v| mul255(v, cover))
+    };
+    let keep = 255 - src[3];
+    if keep == 0 {
+        return src;
+    }
+    // At most 255, and no channel above the alpha: `s ≤ sa`, `d ≤ da`.
+    [0, 1, 2, 3].map(|k| src[k] + mul255(dst[k], keep))
 }
 
 /// The color text painted with a gradient gets (glyphs take one color).
@@ -4668,6 +4714,50 @@ mod tests {
         assert_eq!(table[GRADIENT_STEPS / 2 - 2], [0.5, 0.0, 0.0, 0.5]);
         assert_eq!(table[GRADIENT_STEPS / 2 + 1], [0.0, 0.0, 0.5, 0.5]);
         assert_eq!(middle_color(&g), BLUE);
+    }
+
+    #[test]
+    fn gradients_blend_over_what_is_there_inside_the_clip() {
+        let white = Color(0xffffffff);
+        let g = CanvasGradient::linear(pt(0.0, 0.0), pt(40.0, 0.0))
+            .add_color_stop(percentage(0.0), RED)
+            .add_color_stop(percentage(1.0), BLUE);
+        let r = raster(
+            vec![
+                CanvasOp::FillStyle(Paint::Color(white)),
+                CanvasOp::FillRect(rect(0.0, 0.0, 40.0, 40.0)),
+                CanvasOp::Save,
+                // Two strips with a gap: only the mask keeps the gap.
+                CanvasOp::Path(PathOp::Rect(rect(0.0, 0.0, 10.0, 40.0))),
+                CanvasOp::Path(PathOp::Rect(rect(30.0, 0.0, 10.0, 40.0))),
+                CanvasOp::Clip(None, FillRule::NonZero),
+                CanvasOp::GlobalAlpha(c(0.5)),
+                CanvasOp::FillStyle(Paint::Gradient(Arc::new(g))),
+                CanvasOp::FillRect(rect(0.0, 0.0, 40.0, 40.0)),
+                CanvasOp::Restore,
+            ],
+            1.0,
+            40.0,
+            40.0,
+        );
+        let p = pixels(&r);
+        for x in [0, 5, 9, 30, 35, 39] {
+            // Red to blue at half alpha over white.
+            let t = (x as f32 + 0.5) / 40.0;
+            let want = [0.5 * (1.0 - t) + 0.5, 0.5, 0.5 * t + 0.5].map(|v| v * 255.0);
+            let got = at(p, x, 20);
+            assert_eq!(got[3], 255);
+            for k in 0..3 {
+                assert!(
+                    (got[k] as f32 - want[k]).abs() <= 2.0,
+                    "{x}: {got:?} {want:?}"
+                );
+            }
+        }
+        // Outside the clip, what was there.
+        for x in [10, 20, 29] {
+            assert_eq!(at(p, x, 20), [255, 255, 255, 255], "{x}");
+        }
     }
 
     #[test]

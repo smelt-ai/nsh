@@ -11,7 +11,7 @@
 //! (those without an outline: emoji, fonts whose file is not found) are
 //! not in the image, so the drawing never splits into layers. Only what
 //! needs pixels of its own allocates more, sized to what it touches: a
-//! shadow, a composite operation other than `source-over`, a gradient.
+//! shadow, or a composite operation other than `source-over`.
 //! Text waits for the system's fonts to be found.
 
 use std::{cell::RefCell, rc::Rc, sync::Arc};
