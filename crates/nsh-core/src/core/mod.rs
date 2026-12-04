@@ -1233,6 +1233,16 @@ struct SameLines {
 /// of a window's resize need no typesetting ([`measure_text`]).
 const SAME_LINES_AHEAD: f32 = 8.0;
 
+/// What texts and drawings take from the views above them
+/// ([`Core::inherited_context`]).
+type Inherited = (
+    ResolvedTextStyle,
+    (Option<bool>, Option<bool>, Option<Color>, bool),
+    Option<(TextAlign, bool)>,
+    Option<Points>,
+    PaintStyle,
+);
+
 /// The final text can have fitted font sizes, so retain it with its layout.
 struct LaidText {
     content: Bounds<Points>,
@@ -5480,19 +5490,29 @@ impl<M: TextEngine> Core<M> {
     /// for `currentColor`.
     fn resolved_paint(&self, key: Key) -> (PaintStyle, crate::style::Color) {
         let node = &self.nodes[key as usize];
-        let mut paint = node.paint.as_deref().cloned().unwrap_or_default();
-        let mut k = node.parent;
+        let inherited = self.inherited_paint(key);
+        let paint = match node.paint.as_deref() {
+            Some(own) => own.inherit(&inherited),
+            None => inherited,
+        };
+        let color = node
+            .text_style
+            .color
+            .unwrap_or_else(|| self.inherited_text_style(key).color);
+        (paint, color)
+    }
+
+    /// The paint properties the views around `key` pass on to it.
+    fn inherited_paint(&self, key: Key) -> PaintStyle {
+        let mut paint = PaintStyle::default();
+        let mut k = self.nodes[key as usize].parent;
         while k != NO_KEY {
             if let Some(p) = self.nodes[k as usize].paint.as_deref() {
                 paint = paint.inherit(p);
             }
             k = self.nodes[k as usize].parent;
         }
-        let color = node
-            .text_style
-            .color
-            .unwrap_or_else(|| self.inherited_text_style(key).color);
-        (paint, color)
+        paint
     }
 
     /// The direction `key` lays out in: its own, else its parent's (the
@@ -7767,6 +7787,9 @@ impl<M: TextEngine> Core<M> {
         {
             return Err(ApplyError::BadAnchor(self.nodes[b as usize].id));
         }
+        // What the texts and drawings inside took from the views they leave
+        // (none out of the tree).
+        let inherited = (from != parent).then(|| self.inherited_context(child));
 
         // Detach from the current position. A native view that stays visible
         // is moved by the insert below, so only emit a remove when the new
@@ -7821,6 +7844,14 @@ impl<M: TextEngine> Core<M> {
         let color = node.text_style.color.or(node.inherited_color);
         if self.nodes[child as usize].inherited_color != color {
             self.inherit_color_from(child, color);
+        }
+        // Texts built and drawings painted where it was (out of the tree: a
+        // component's children waiting for its view, a slot's content for its
+        // target) take what the views here pass on, as CSS's cascade follows
+        // a moved node.
+        if inherited.is_some_and(|before| self.inherited_context(child) != before) {
+            self.mark_texts(vec![child]);
+            self.mark_view_painted(child);
         }
         self.groups_changed(child, parent);
         let child_node = &self.nodes[child as usize];
@@ -9551,6 +9582,20 @@ impl<M: TextEngine> Core<M> {
         None
     }
 
+    /// What the texts and drawings at and below `key` take from the views
+    /// above it: the text style, wrapping and selection, alignment and
+    /// indent [`Core::rebuild_text`] reads, and the paint properties
+    /// [`Core::resolved_paint`] does.
+    fn inherited_context(&self, key: Key) -> Inherited {
+        (
+            self.inherited_text_style(key),
+            self.inherited_text_wrap(key),
+            self.inherited_text_align(key),
+            self.inherited_text_indent(key),
+            self.inherited_paint(key),
+        )
+    }
+
     /// The font size `key` resolves to: its own (`fontSize`, an `em` or a
     /// percentage of the inherited one), else the one it inherits.
     fn font_size_at(&self, key: Key) -> f32 {
@@ -9574,7 +9619,13 @@ impl<M: TextEngine> Core<M> {
     /// Text blocks and inputs inside `key` inherit its new text style.
     fn mark_inheriting_text(&mut self, key: Key) {
         self.ch_changed(key);
-        let mut stack: Vec<Key> = self.nodes[key as usize].children.clone();
+        let children = self.nodes[key as usize].children.clone();
+        self.mark_texts(children);
+    }
+
+    /// The text blocks and inputs in `stack` and below them are built and
+    /// measured again: what they inherit changed.
+    fn mark_texts(&mut self, mut stack: Vec<Key>) {
         while let Some(k) = stack.pop() {
             match self.nodes[k as usize].kind {
                 // The texts inside its attachments inherit too.
