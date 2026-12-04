@@ -135,8 +135,9 @@ pub(crate) struct CanvasState {
     /// What was rasterized (made while drawing, which only sees the
     /// state).
     cache: RefCell<Option<Recorded>>,
-    /// Drawn since its last drawing came, and how ([`Shown`]): a new drawing
-    /// is rasterized straight away for it, not on a frame of its own.
+    /// Drawn since a worker was last sent its drawing, and how ([`Shown`]):
+    /// the latest is sent straight away for it ([`send_latest`]), not on a
+    /// frame of its own.
     shown: RefCell<Option<Shown>>,
     /// What animated value changes moved since it was rasterized (view
     /// coordinates): only that is rasterized again.
@@ -389,36 +390,9 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
                 load.push(image.uri.clone());
             }
         }
-        c.drawing = Some(drawing.clone());
+        c.drawing = Some(drawing);
         c.stale();
     }
-    // Drawn since its last drawing: a worker rasterizes the new one for the
-    // same place now and its landing draws it ([`deliver`]), instead of a
-    // frame that only shows the last one while asking for it. A canvas
-    // redrawn on every tick of an animation otherwise costs two frames a
-    // tick. One in flight: its landing asks for the latest.
-    let eager = {
-        let state = view.state();
-        state.canvas.as_ref().and_then(|c| {
-            let shown = c.shown.borrow_mut().take()?;
-            if !load.is_empty() || c.images.values().any(Option::is_none) {
-                return None;
-            }
-            Some(c.ask().map(|version| Job {
-                surface: shown.surface,
-                id: state.id,
-                drawing: drawing.clone(),
-                args: c.args.clone(),
-                images: c.images.clone(),
-                system: shown.system,
-                key: shown.key,
-                region: shown.region,
-                frac: shown.frac,
-                version,
-                opacity: shown.opacity,
-            }))
-        })
-    };
     let text =
         |op: &CanvasOp| matches!(op, CanvasOp::FillText { .. } | CanvasOp::StrokeText { .. });
     if view
@@ -461,14 +435,66 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
             view.changed();
         });
     }
-    match eager {
-        Some(job) => {
-            if let Some(job) = job {
-                spawn(job);
-            }
-        }
-        None => view.changed(),
+    if !send_latest(view) {
+        view.changed();
     }
+}
+
+/// Sends a worker the latest drawing of a canvas drawn since the last one
+/// was sent, for the same place ([`Shown`]): its landing draws it
+/// ([`deliver`]), instead of a frame that only shows the last one while
+/// asking for it (a canvas redrawn on every tick of an animation would
+/// cost two frames a tick), and the next is sent as it lands
+/// ([`draw_landed`]), not on the frame after (a frame of the workers'
+/// time, a drawing that takes a little more than a frame to rasterize
+/// showing at half the rate). False when it needs a frame for that.
+fn send_latest(view: &NshView) -> bool {
+    let state = view.state();
+    let Some(c) = state.canvas.as_ref() else {
+        return true;
+    };
+    // One in flight: its landing sends the latest.
+    if c.inflight.get().is_some() {
+        return true;
+    }
+    let Some(drawing) = c.drawing.clone() else {
+        return true;
+    };
+    if c.cache
+        .borrow()
+        .as_ref()
+        .is_some_and(|r| r.version == c.version)
+    {
+        return true;
+    }
+    let mut shown = c.shown.borrow_mut();
+    let Some(place) = shown.as_ref() else {
+        return false;
+    };
+    if c.images.values().any(Option::is_none) {
+        return false;
+    }
+    // `None` for a version a worker panicked on: not sent again.
+    let Some(version) = c.ask() else {
+        return true;
+    };
+    let job = Job {
+        surface: place.surface,
+        id: state.id,
+        drawing,
+        args: c.args.clone(),
+        images: c.images.clone(),
+        system: place.system.clone(),
+        key: place.key,
+        region: place.region,
+        frac: place.frac,
+        version,
+        opacity: place.opacity,
+    };
+    *shown = None;
+    drop(shown);
+    spawn(job);
+    true
 }
 
 /// Updates a frame's animated value slots, drawing again if they changed.
@@ -1052,6 +1078,7 @@ fn draw_landed(surface: u64, timer: Option<u64>) {
     };
     for id in landed {
         if let Some(view) = surface.view(id) {
+            send_latest(&view);
             view.changed();
         }
     }
