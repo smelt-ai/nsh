@@ -1965,11 +1965,15 @@ declare function If(props: {
  * follow the row); rows are kept by `key` (default: the item; objects by
  * identity, other values by value). `key="index"` keeps rows by position:
  * a changed item updates its row's `item()` instead of making a new row
- * (a list of strings streamed in, edited in place). A global. */
-declare function Each<T>(props: {
-  of: readonly T[] | null | undefined;
-  key?: "index" | ((item: T, index: number) => unknown);
-  children: (item: () => T, index: () => number) => import("./types").JSX.Element;
+ * (a list of strings streamed in, edited in place). A global.
+ *
+ * Generic over the whole array, not the item: an `of` typed `any` (data from
+ * the host, JSON) gives `any` items, as it would in a `for … of`; inferring an
+ * item type from `any` gives `unknown`. */
+declare function Each<A extends readonly unknown[]>(props: {
+  of: A | null | undefined;
+  key?: "index" | ((item: A[number], index: number) => unknown);
+  children: (item: () => A[number], index: () => number) => import("./types").JSX.Element;
 }): import("./types").JSX.Element;
 
 declare class DOMException extends Error {
