@@ -3269,7 +3269,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast"
 version = "0.1.19"
-source = "git+https://github.com/smelt-ai/gpui-fast?rev=c8f38603af133278818ccb39441fd38e60d976d6#c8f38603af133278818ccb39441fd38e60d976d6"
+source = "git+https://github.com/smelt-ai/gpui-fast?rev=227d3a567e2c734bdb1c0de428cec640febdff46#227d3a567e2c734bdb1c0de428cec640febdff46"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -3340,7 +3340,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-apple"
 version = "0.1.19"
-source = "git+https://github.com/smelt-ai/gpui-fast?rev=c8f38603af133278818ccb39441fd38e60d976d6#c8f38603af133278818ccb39441fd38e60d976d6"
+source = "git+https://github.com/smelt-ai/gpui-fast?rev=227d3a567e2c734bdb1c0de428cec640febdff46#227d3a567e2c734bdb1c0de428cec640febdff46"
 dependencies = [
  "anyhow",
  "async-task",
@@ -3379,7 +3379,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-linux"
 version = "0.1.19"
-source = "git+https://github.com/smelt-ai/gpui-fast?rev=c8f38603af133278818ccb39441fd38e60d976d6#c8f38603af133278818ccb39441fd38e60d976d6"
+source = "git+https://github.com/smelt-ai/gpui-fast?rev=227d3a567e2c734bdb1c0de428cec640febdff46#227d3a567e2c734bdb1c0de428cec640febdff46"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -3423,7 +3423,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-macos"
 version = "0.1.19"
-source = "git+https://github.com/smelt-ai/gpui-fast?rev=c8f38603af133278818ccb39441fd38e60d976d6#c8f38603af133278818ccb39441fd38e60d976d6"
+source = "git+https://github.com/smelt-ai/gpui-fast?rev=227d3a567e2c734bdb1c0de428cec640febdff46#227d3a567e2c734bdb1c0de428cec640febdff46"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -3464,7 +3464,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-macros"
 version = "0.1.19"
-source = "git+https://github.com/smelt-ai/gpui-fast?rev=c8f38603af133278818ccb39441fd38e60d976d6#c8f38603af133278818ccb39441fd38e60d976d6"
+source = "git+https://github.com/smelt-ai/gpui-fast?rev=227d3a567e2c734bdb1c0de428cec640febdff46#227d3a567e2c734bdb1c0de428cec640febdff46"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -3475,7 +3475,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-platform"
 version = "0.1.19"
-source = "git+https://github.com/smelt-ai/gpui-fast?rev=c8f38603af133278818ccb39441fd38e60d976d6#c8f38603af133278818ccb39441fd38e60d976d6"
+source = "git+https://github.com/smelt-ai/gpui-fast?rev=227d3a567e2c734bdb1c0de428cec640febdff46#227d3a567e2c734bdb1c0de428cec640febdff46"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -3491,7 +3491,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-scheduler"
 version = "0.1.19"
-source = "git+https://github.com/smelt-ai/gpui-fast?rev=c8f38603af133278818ccb39441fd38e60d976d6#c8f38603af133278818ccb39441fd38e60d976d6"
+source = "git+https://github.com/smelt-ai/gpui-fast?rev=227d3a567e2c734bdb1c0de428cec640febdff46#227d3a567e2c734bdb1c0de428cec640febdff46"
 dependencies = [
  "async-task",
  "backtrace",
@@ -3505,7 +3505,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-web"
 version = "0.1.19"
-source = "git+https://github.com/smelt-ai/gpui-fast?rev=c8f38603af133278818ccb39441fd38e60d976d6#c8f38603af133278818ccb39441fd38e60d976d6"
+source = "git+https://github.com/smelt-ai/gpui-fast?rev=227d3a567e2c734bdb1c0de428cec640febdff46#227d3a567e2c734bdb1c0de428cec640febdff46"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3533,7 +3533,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-wgpu"
 version = "0.1.19"
-source = "git+https://github.com/smelt-ai/gpui-fast?rev=c8f38603af133278818ccb39441fd38e60d976d6#c8f38603af133278818ccb39441fd38e60d976d6"
+source = "git+https://github.com/smelt-ai/gpui-fast?rev=227d3a567e2c734bdb1c0de428cec640febdff46#227d3a567e2c734bdb1c0de428cec640febdff46"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3561,7 +3561,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-windows"
 version = "0.1.19"
-source = "git+https://github.com/smelt-ai/gpui-fast?rev=c8f38603af133278818ccb39441fd38e60d976d6#c8f38603af133278818ccb39441fd38e60d976d6"
+source = "git+https://github.com/smelt-ai/gpui-fast?rev=227d3a567e2c734bdb1c0de428cec640febdff46#227d3a567e2c734bdb1c0de428cec640febdff46"
 dependencies = [
  "accesskit",
  "accesskit_windows",

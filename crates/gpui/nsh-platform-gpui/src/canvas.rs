@@ -146,6 +146,13 @@ const MARGIN: i32 = 256;
 const TILE: i32 = 256;
 /// Entries of a gradient's color table.
 const GRADIENT_STEPS: usize = 1024;
+/// How long a canvas' transform holds still before a drawing that shows
+/// through a change of it ([`Recorded::through`]) is made again for it.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+/// The least and the most a drawing made under one transform is shrunk and
+/// enlarged to show under another (by the change's singular values):
+/// enlarged further it blurs, shrunk further it aliases.
+const THROUGH_SCALES: (f32, f32) = (0.5, 1.25);
 /// The largest shadow blur (standard deviation, device pixels): its
 /// spread is worked out in memory, around what the shadow covers.
 const MAX_SIGMA: f64 = 256.0;
@@ -187,6 +194,12 @@ pub(crate) struct CanvasState {
     /// A version the GPU cannot draw ([`gpu::SceneTarget::fill`]): it is
     /// rasterized on the CPU.
     declined: std::cell::Cell<Option<u64>>,
+    /// The linear part of the transform it was last drawn under, and since
+    /// when ([`CanvasState::held_still`]).
+    moved: std::cell::Cell<Option<([f32; 4], std::time::Instant)>>,
+    /// A timer draws it again once its transform holds still
+    /// ([`settle_later`]).
+    settling: std::cell::Cell<bool>,
 }
 
 impl CanvasState {
@@ -247,6 +260,19 @@ impl CanvasState {
     fn stale(&mut self) {
         self.version += 1;
         self.damage.set(None);
+    }
+
+    /// Notes the linear part of the transform a frame draws it under; true
+    /// once it has held still [`SETTLE`].
+    fn held_still(&self, linear: [f32; 4]) -> bool {
+        let now = std::time::Instant::now();
+        match self.moved.get() {
+            Some((was, since)) if was == linear => now.duration_since(since) >= SETTLE,
+            _ => {
+                self.moved.set(Some((linear, now)));
+                false
+            }
+        }
     }
 
     /// The version a worker should rasterize now, if none is: one at a
@@ -348,6 +374,23 @@ struct Recorded {
     args: Vec<Option<AnimationValue>>,
 }
 
+impl Recorded {
+    /// The change of transform it shows through under `key`
+    /// ([`through`]): one pixmap of one tile (seams of tiles drawn through
+    /// a turn would show), no text (glyphs are placed upright), and the
+    /// whole view in it.
+    fn through(&self, key: &Key) -> Option<[[f32; 2]; 2]> {
+        let one_tile = self.layers.iter().all(|layer| {
+            matches!(layer, Layer::Pixels(p, _) if p.width() as i32 <= TILE && p.height() as i32 <= TILE)
+        });
+        let whole = full_region(&self.key, self.frac).is_some_and(|f| self.region.contains(&f));
+        if !(one_tile && whole) {
+            return None;
+        }
+        through(&self.key, key)
+    }
+}
+
 /// What a [`Recorded`] was made for: the linear part of the view's
 /// transform to device pixels, the window's scale factor and the view's
 /// size.
@@ -398,6 +441,23 @@ struct Rendered {
     opacity: f32,
     /// Textures and text, bottom to top.
     layers: Vec<RenderedLayer>,
+}
+
+impl Rendered {
+    /// The change of transform it shows through under `key`
+    /// ([`through`]), as [`Recorded::through`]: textures only, the whole
+    /// view in them.
+    fn through(&self, key: &Key) -> Option<[[f32; 2]; 2]> {
+        let textures = self
+            .layers
+            .iter()
+            .all(|layer| matches!(layer, RenderedLayer::Texture(_)));
+        let whole = full_region(&self.key, self.frac).is_some_and(|f| self.region.contains(&f));
+        if !(textures && whole) {
+            return None;
+        }
+        through(&self.key, key)
+    }
 }
 
 /// A part of a drawing rendered on the GPU.
@@ -701,13 +761,14 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
     ];
     let frac = (origin.0 - origin.0.floor(), origin.1 - origin.1.floor());
     let was_cacheable = canvas.is_cacheable();
+    let still = canvas.held_still(key.linear);
     let placed = Placed {
         key,
         origin,
         frac,
         clip,
     };
-    if draw_on_gpu(cx, canvas, drawing, placed) {
+    if draw_on_gpu(cx, canvas, drawing, placed, (state.id, still)) {
         *canvas.shown.borrow_mut() = None;
         if canvas.is_cacheable() != was_cacheable {
             view.clear_cache_info();
@@ -724,6 +785,18 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
             .is_some_and(|r| r.key == key && r.region.contains(&shown));
         let damage = canvas.damage.take();
         let outdated = cache.as_ref().is_some_and(|r| r.version != canvas.version);
+        // Only the transform changed, and it is still moving: what was
+        // rasterized shows through the change (a turn, a zoom) rather than
+        // being rasterized again every frame, and again once it holds still.
+        let shift = if fresh || outdated || damage.is_some() || still {
+            None
+        } else {
+            cache.as_ref().and_then(|r| r.through(&key))
+        };
+        if shift.is_some() {
+            fresh = true;
+            settle_later(canvas, state.id);
+        }
         if fresh && outdated {
             // A new drawing: a worker rasterizes it while the last one shows
             // (a frame or two); damage is worked out again when it is done.
@@ -788,6 +861,11 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
             // stay the screen's.
             let left = (origin.0 - recorded.frac.0).round() + recorded.region.x0 as f32;
             let top = (origin.1 - recorded.frac.1).round() + recorded.region.y0 as f32;
+            let upright = (
+                left - recorded.region.x0 as f32 + recorded.frac.0,
+                top - recorded.region.y0 as f32 + recorded.frac.1,
+            );
+            let transformation = shift.map(|m| turned(m, upright, origin));
             let opacity = cx.opacity;
             for layer in &mut recorded.layers {
                 match layer {
@@ -812,14 +890,17 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewState) {
                             );
                             let image = image.image().clone();
                             cx.paint(|window, _| {
-                                let painted = window.paint_image(
-                                    rect,
-                                    rect,
-                                    Default::default(),
-                                    image,
-                                    0,
-                                    false,
-                                );
+                                let painted = match transformation {
+                                    Some(t) => window.paint_image_transformed(rect, image, 0, t),
+                                    None => window.paint_image(
+                                        rect,
+                                        rect,
+                                        Default::default(),
+                                        image,
+                                        0,
+                                        false,
+                                    ),
+                                };
                                 if let Err(e) = painted {
                                     log::debug!("canvas: not painted: {e}");
                                 }
@@ -865,6 +946,7 @@ fn draw_on_gpu(
     canvas: &CanvasState,
     drawing: &Drawing,
     placed: Placed,
+    (id, still): (nsh_core::NodeId, bool),
 ) -> bool {
     let ((w, h), s) = (placed.key.size, placed.key.scale);
     if w * h * s * s < GPU_MIN_AREA {
@@ -899,7 +981,22 @@ fn draw_on_gpu(
             && r.args == canvas.args
             && r.opacity == cx.opacity
     });
-    if !fresh {
+    // Only the transform changed, and it is still moving: what was rendered
+    // shows through the change, as on the CPU ([`Recorded::through`]).
+    let shift = if fresh || still {
+        None
+    } else {
+        rendered
+            .as_ref()
+            .filter(|r| {
+                r.version == canvas.version && r.args == canvas.args && r.opacity == cx.opacity
+            })
+            .and_then(|r| r.through(&key))
+    };
+    if shift.is_some() {
+        settle_later(canvas, id);
+    }
+    if !fresh && shift.is_none() {
         let started = std::time::Instant::now();
         let text = cx.window.text_system().clone();
         let system = cx.app.text_system().clone();
@@ -985,10 +1082,19 @@ fn draw_on_gpu(
         r.region.width() as f32 / s,
         r.region.height() as f32 / s,
     );
+    let upright = (
+        left - r.region.x0 as f32 + r.frac.0,
+        top - r.region.y0 as f32 + r.frac.1,
+    );
+    let transformation = shift.map(|m| turned(m, upright, origin));
     for layer in &r.layers {
         match layer {
             RenderedLayer::Texture(texture) => cx.paint(|window, _| {
-                if let Err(e) = texture.paint(window, rect) {
+                let painted = match transformation {
+                    Some(t) => texture.paint_transformed(window, rect, t),
+                    None => texture.paint(window, rect),
+                };
+                if let Err(e) = painted {
                     log::debug!("canvas: not painted: {e}");
                 }
             }),
@@ -1425,14 +1531,9 @@ fn region(key: &Key, frac: (f32, f32), clip: [f32; 4]) -> Option<(IRect, IRect)>
     region_within(key, frac, clip, (MAX_SIDE, MAX_AREA))
 }
 
-/// [`region`] with `(max_side, max_area)` for the largest the region can
-/// be.
-fn region_within(
-    key: &Key,
-    frac: (f32, f32),
-    clip: [f32; 4],
-    (max_side, max_area): (i32, i64),
-) -> Option<(IRect, IRect)> {
+/// The device pixels the whole view covers under `key`, from the pixel its
+/// origin falls in (at `frac` in it).
+fn full_region(key: &Key, frac: (f32, f32)) -> Option<IRect> {
     let [a, b, c, d] = key.linear;
     let (w, h) = key.size;
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
@@ -1443,7 +1544,108 @@ fn region_within(
         x1 = x1.max(px);
         y1 = y1.max(py);
     }
-    let full = IRect::round_out(x0, y0, x1, y1)?;
+    IRect::round_out(x0, y0, x1, y1)
+}
+
+/// The linear map from the device pixels a drawing made under `made`
+/// covers to those it covers under `now` (row-major, as
+/// [`gpui::TransformationMatrix`]), when it can show that way instead of
+/// being made again: for the same view at the same window scale, turned,
+/// skewed or scaled within [`THROUGH_SCALES`].
+fn through(made: &Key, now: &Key) -> Option<[[f32; 2]; 2]> {
+    if made.scale != now.scale || made.size != now.size {
+        return None;
+    }
+    // A key's `[a, b, c, d]` maps `(x, y)` to `(a·x + c·y, b·x + d·y)`.
+    let [a, b, c, d] = made.linear;
+    let det = a * d - b * c;
+    if !det.is_normal() {
+        return None;
+    }
+    let inverse = [[d / det, -c / det], [-b / det, a / det]];
+    let [p, q, r, t] = now.linear;
+    let to = [[p, r], [q, t]];
+    let m = [
+        [
+            to[0][0] * inverse[0][0] + to[0][1] * inverse[1][0],
+            to[0][0] * inverse[0][1] + to[0][1] * inverse[1][1],
+        ],
+        [
+            to[1][0] * inverse[0][0] + to[1][1] * inverse[1][0],
+            to[1][0] * inverse[0][1] + to[1][1] * inverse[1][1],
+        ],
+    ];
+    // Its singular values: the most it enlarges, the least it shrinks to.
+    let e = (m[0][0] + m[1][1]) / 2.0;
+    let f = (m[0][0] - m[1][1]) / 2.0;
+    let g = (m[1][0] + m[0][1]) / 2.0;
+    let h = (m[1][0] - m[0][1]) / 2.0;
+    let (q, r) = (e.hypot(h), f.hypot(g));
+    let (most, least) = (q + r, (q - r).abs());
+    let (min, max) = THROUGH_SCALES;
+    (least >= min && most <= max).then_some(m)
+}
+
+/// GPUI's transformation showing a drawing placed upright, the view's
+/// origin at `upright` (device pixels), through `m` about the view's
+/// origin at `origin`.
+fn turned(m: [[f32; 2]; 2], upright: (f32, f32), origin: (f32, f32)) -> gpui::TransformationMatrix {
+    gpui::TransformationMatrix {
+        rotation_scale: m,
+        translation: [
+            origin.0 - (m[0][0] * upright.0 + m[0][1] * upright.1),
+            origin.1 - (m[1][0] * upright.0 + m[1][1] * upright.1),
+        ],
+    }
+}
+
+/// Draws the canvas `id` of the surface being drawn again once its
+/// transform has held still [`SETTLE`], so what shows through a change of
+/// it is made for the transform it holds: one timer at a time.
+fn settle_later(canvas: &CanvasState, id: nsh_core::NodeId) {
+    if !canvas.settling.replace(true) {
+        wake_when_still(SURFACE.get(), id, SETTLE);
+    }
+}
+
+fn wake_when_still(surface: u64, id: nsh_core::NodeId, after: std::time::Duration) {
+    crate::rt::after_ms(after.as_millis() as u64 + 1, move || {
+        let Some(view) = Surface::by_key(surface).and_then(|s| s.view(id)) else {
+            return;
+        };
+        let left = {
+            let state = view.state();
+            let Some(c) = state.canvas.as_ref() else {
+                return;
+            };
+            let left = c
+                .moved
+                .get()
+                .map_or(std::time::Duration::ZERO, |(_, since)| {
+                    SETTLE.saturating_sub(since.elapsed())
+                });
+            if left.is_zero() {
+                c.settling.set(false);
+            }
+            left
+        };
+        if left.is_zero() {
+            view.changed();
+        } else {
+            wake_when_still(surface, id, left);
+        }
+    });
+}
+
+/// [`region`] with `(max_side, max_area)` for the largest the region can
+/// be.
+fn region_within(
+    key: &Key,
+    frac: (f32, f32),
+    clip: [f32; 4],
+    (max_side, max_area): (i32, i64),
+) -> Option<(IRect, IRect)> {
+    let full = full_region(key, frac)?;
     let shown = IRect::round_out(
         clip[0] + frac.0,
         clip[1] + frac.1,

@@ -291,6 +291,122 @@ const CANVASES: &[((f32, f32), [u8; 3], &str)] = &[
     ((180.0, 140.0), WHITE, "a cleared rectangle"),
 ];
 
+/// Two canvases, their left half red and right half green, whose views turn
+/// by 90° after they have shown: one rasterized on the CPU (80 points at
+/// this 2x renderer), one rendered on the GPU where there is one (100
+/// points).
+fn turning_app() -> String {
+    r##"
+import { mount, Canvas, View, signal } from "nsh";
+
+const turn = signal(0);
+setTimeout(() => turn.set(90), 300);
+
+function Halves(p: { left: number; top: number; side: number }) {
+  return (
+    <View style={{ position: "absolute", left: p.left, top: p.top, width: p.side, height: p.side, transform: `rotate(${turn()}deg)` }}>
+      <Canvas style={{ width: p.side, height: p.side }} draw={(cx) => {
+        cx.fillStyle = "#ff0000";
+        cx.fillRect(0, 0, p.side / 2, p.side);
+        cx.fillStyle = "#00ff00";
+        cx.fillRect(p.side / 2, 0, p.side / 2, p.side);
+      }} />
+    </View>
+  );
+}
+
+function App() {
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      <Halves left={20} top={40} side={80} />
+      <Halves left={130} top={40} side={100} />
+    </View>
+  );
+}
+mount(App);
+"##
+    .into()
+}
+
+const UPRIGHT: &[((f32, f32), [u8; 3], &str)] = &[
+    ((40.0, 80.0), RED, "small, left half"),
+    ((80.0, 80.0), GREEN, "small, right half"),
+    ((155.0, 90.0), RED, "large, left half"),
+    ((205.0, 90.0), GREEN, "large, right half"),
+];
+
+const TURNED: &[((f32, f32), [u8; 3], &str)] = &[
+    ((60.0, 60.0), RED, "small, left half on top"),
+    ((60.0, 100.0), GREEN, "small, right half below"),
+    ((180.0, 65.0), RED, "large, left half on top"),
+    ((180.0, 115.0), GREEN, "large, right half below"),
+];
+
+/// A canvas whose view turns shows what it drew turned, from the first frame
+/// that shows the turn (drawn through the change, before it is drawn again
+/// for the transform it holds), and after it has held still.
+fn turning_canvases(cx: &mut HeadlessAppContext, output: Option<&Path>) {
+    let window = open(cx, &turning_app());
+    let wrong = |shot: &image::RgbaImage, expected: &[((f32, f32), [u8; 3], &str)]| {
+        let scale = shot.width() as f32 / 240.0;
+        expected
+            .iter()
+            .filter_map(|&(at, want, what)| {
+                let got = pixel(shot, scale, at);
+                (!near(got, want)).then(|| format!("{what} at {at:?}: {got:?}, not {want:?}"))
+            })
+            .collect::<Vec<_>>()
+    };
+    let fail = |shot: &image::RgbaImage, wrong: Vec<String>| -> ! {
+        if let Some(output) = output {
+            let path = output.join("nsh-turning-canvases.png");
+            shot.save(&path).unwrap();
+            panic!("{} (screenshot: {})", wrong.join("; "), path.display());
+        }
+        panic!("{}", wrong.join("; "));
+    };
+    let start = Instant::now();
+    // Upright first.
+    loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        if wrong(&shot, UPRIGHT).is_empty() {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            fail(&shot, wrong(&shot, UPRIGHT));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The first frame that no longer shows them upright shows them turned.
+    loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        if wrong(&shot, UPRIGHT).is_empty() {
+            if start.elapsed() > Duration::from_secs(15) {
+                fail(&shot, vec!["the views never turned".into()]);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let turned = wrong(&shot, TURNED);
+        if !turned.is_empty() {
+            fail(&shot, turned);
+        }
+        break;
+    }
+    // Held still (the canvas times it on the clock, its timer on GPUI's):
+    // drawn again for the turn, the same.
+    std::thread::sleep(Duration::from_millis(400));
+    cx.advance_clock(Duration::from_millis(250));
+    draw(cx, window);
+    let shot = cx.capture_screenshot(window.into()).unwrap();
+    let turned = wrong(&shot, TURNED);
+    if !turned.is_empty() {
+        fail(&shot, turned);
+    }
+}
+
 /// What each point should show: (point, color, what it shows).
 const EXPECTED: &[((f32, f32), [u8; 3], &str)] = &[
     // The photo (center 40, 40): 20 wide, 40 tall.
@@ -442,6 +558,8 @@ fn main() {
         output.as_deref(),
     );
     println!("render: canvases draw shapes, gradients, opacity and turns: ok");
+    turning_canvases(&mut cx, output.as_deref());
+    println!("render: a canvas whose view turns shows turned from the first frame: ok");
     shows(
         &mut cx,
         &zoom_app(false, false),
