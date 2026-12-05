@@ -285,7 +285,11 @@ the same GPUI queue as its commit before drawing the screenshots; the deadline o
   `Live::deadline`, `Transitions::deadline` and `scroll::deadline`), and the surface keeps the earliest with one
   `rt::after_ms` timer 50 ms past it (`Surface::keep_deadline`): if no tick ran since it came due, the timer runs the
   same tick outside the paint (nothing in it needs the window; what it changes is drawn when the window shows again)
-  and schedules the next. A batch applied while frame clients run is due at once, as it may have moved what they
+  and schedules the next. A frame client with nothing to draw until a time (a transition's delay, the scroll
+  indicator holding before it fades: the core's `Live::rests_until` and `scroll::rests_until`) waits (`Next::Wait`):
+  it asks for no frames, the same timer wakes it, on time while nothing wants frames (none can come first), and what
+  starts meanwhile that it draws (a glide, a transition without a delay) wakes it at once
+  (`Surface::wake_frame_clients`). A batch applied while frame clients run is due at once, as it may have moved what they
   reported. While frames come they always tick first and the timer only schedules on; what only draws (an endless
   loop, a fade, a shader, a JS frame request) gives no deadline, so a hidden window with a spinner does no work.
 - **Events** (`events.rs`): GPUI's mouse, scroll-wheel, pinch and key listeners last one frame, so they are installed

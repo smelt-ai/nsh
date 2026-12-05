@@ -141,10 +141,18 @@ impl ScrollHost for Host<'_> {
             if !shared::frame(&host, now) {
                 return Next::Done;
             }
+            // The indicator holds before it fades: nothing to draw till then.
+            if let Some(ms) = shared::rests_until(&host, now) {
+                return Next::Wait(ms / 1000.0);
+            }
             // A glide's, an eased move's or a wheel's end; the indicator's
             // fade and the refresh spinner only draw.
             shared::deadline(&host, now).map_or(Next::Frame, |ms| Next::At(ms / 1000.0))
         });
+    }
+
+    fn keep_ticking(&self) {
+        self.surface.wake_frame_clients();
     }
 
     fn settled(&self) {

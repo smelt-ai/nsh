@@ -150,6 +150,30 @@ impl Live {
         .map(|t| t + 1.0)
     }
 
+    /// When what it draws next changes, while every animation in it waits
+    /// out its delay (ms, the clock [`Live::step`] is given): until then a
+    /// step draws the same, and frames drawn for it would too. `None` while
+    /// one runs, before the step that starts them, or when nothing
+    /// animates.
+    pub fn rests_until(&self, now: f64) -> Option<f64> {
+        let starts = [
+            self.frame.as_ref().map(|t| t.timing.starts()),
+            self.style.as_ref().map(|t| t.timing.starts()),
+            self.color.0.as_ref().map(|t| t.timing.starts()),
+            self.presence.as_ref().map(|p| p.timing.starts()),
+            self.keyframes.as_ref().map(|run| {
+                run.start
+                    .map(|start| start + run.animation.delay.max(0.0) as f64)
+            }),
+        ];
+        let mut until: Option<f64> = None;
+        for start in starts.into_iter().flatten() {
+            let at = start.filter(|&at| at > now)?;
+            until = Some(until.map_or(at, |u| u.min(at)));
+        }
+        until
+    }
+
     /// The highest frame rate its animations need, in Hz: a keyframe
     /// animation's `animationFrameRate` while it is all that runs; `None`
     /// (the screen's highest) while a transition, a layout animation or an
@@ -704,6 +728,12 @@ impl Timing {
             None => Curve::Bezier(t.easing),
         };
         Timing::new(t.delay, t.run_ms(), curve)
+    }
+
+    /// When it starts to move (ms), once stepped: its first step's time
+    /// and the delay.
+    fn starts(&self) -> Option<f64> {
+        self.start.map(|start| start + self.delay as f64)
     }
 
     /// When it ends (ms), `now` before its first step.
@@ -1532,6 +1562,51 @@ mod tests {
         assert!(peak > 1.0, "{peak}");
         assert_eq!(*shown.last().unwrap(), 1.0);
         assert_eq!(shown.len(), 21);
+    }
+
+    #[test]
+    fn a_delayed_animation_rests_until_it_starts() {
+        let rect = |x: f32| Bounds {
+            origin: Point {
+                x: Points(x),
+                y: Points(0.0),
+            },
+            size: Size {
+                width: Points(10.0),
+                height: Points(10.0),
+            },
+        };
+        let delayed = |delay_ms| LayoutTransition {
+            delay_ms,
+            ..LayoutAnimation::EASE_IN_EASE_OUT.update.unwrap()
+        };
+        let mut live = Live::default();
+        live.move_frame(rect(0.0), rect(100.0), delayed(200.0));
+        let (mut frame, mut style) = (rect(0.0), Box::default());
+        // Not stepped yet: the step starts it.
+        assert_eq!(live.rests_until(1000.0), None);
+        live.step(1000.0, &mut frame, &mut style);
+        assert_eq!(live.rests_until(1000.0), Some(1200.0));
+        // Waiting out its delay, it draws the same.
+        live.step(1150.0, &mut frame, &mut style);
+        assert_eq!(frame, rect(0.0));
+        assert_eq!(live.rests_until(1150.0), Some(1200.0));
+        // Running, it draws on every frame.
+        live.step(1250.0, &mut frame, &mut style);
+        assert!(frame.origin.x.0 > 0.0);
+        assert_eq!(live.rests_until(1250.0), None);
+
+        // With another one running, it does not rest; with another one
+        // waiting longer, it rests until the first starts.
+        live.appear(delayed(0.0));
+        live.step(1260.0, &mut frame, &mut style);
+        assert_eq!(live.rests_until(1260.0), None);
+        let mut live = Live::default();
+        live.move_frame(rect(0.0), rect(100.0), delayed(300.0));
+        live.appear(delayed(100.0));
+        live.step(0.0, &mut frame, &mut style);
+        assert_eq!(live.rests_until(0.0), Some(100.0));
+        assert_eq!(Live::default().rests_until(0.0), None);
     }
 
     #[test]
