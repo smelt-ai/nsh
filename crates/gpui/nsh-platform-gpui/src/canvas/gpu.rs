@@ -668,6 +668,17 @@ mod metal {
         ) -> anyhow::Result<()> {
             self.metal.paint(window, bounds)
         }
+
+        /// Paints it over `bounds` seen through `transformation` (window
+        /// device pixels `p` show at `R·p + t`; during paint).
+        pub(in crate::canvas) fn paint_transformed(
+            &self,
+            window: &mut gpui::Window,
+            bounds: gpui::Bounds<gpui::Pixels>,
+            transformation: gpui::TransformationMatrix,
+        ) -> anyhow::Result<()> {
+            self.metal.paint_transformed(window, bounds, transformation)
+        }
     }
 }
 
@@ -707,6 +718,15 @@ mod none {
             &self,
             _: &mut gpui::Window,
             _: gpui::Bounds<gpui::Pixels>,
+        ) -> anyhow::Result<()> {
+            match *self {}
+        }
+
+        pub(in crate::canvas) fn paint_transformed(
+            &self,
+            _: &mut gpui::Window,
+            _: gpui::Bounds<gpui::Pixels>,
+            _: gpui::TransformationMatrix,
         ) -> anyhow::Result<()> {
             match *self {}
         }
