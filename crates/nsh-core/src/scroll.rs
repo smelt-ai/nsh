@@ -319,6 +319,10 @@ pub trait ScrollHost {
     fn attached(&self) -> bool;
     /// Runs [`frame`] on every frame from now until it returns false.
     fn start_ticking(&self);
+    /// Its frame callback runs and may have stopped asking for frames
+    /// while the view rests ([`rests_until`]): something started that moves
+    /// it, and it asks for them again.
+    fn keep_ticking(&self) {}
     /// The scroll view came to rest (its drag and momentum ended, as it
     /// sends `onScrollEnd`): the snapping animated values that follow it
     /// settle ([`crate::animation::Animator::scroll_ended`]).
@@ -1208,9 +1212,10 @@ fn release(host: &impl ScrollHost, v: Offset, snap_velocity: f32) {
 // The frame clock.
 
 fn ensure_ticking(host: &impl ScrollHost) {
-    let start = host.scroll_mut(|s, _| !std::mem::replace(&mut s.live.ticking, true));
-    if start == Some(true) {
-        host.start_ticking();
+    match host.scroll_mut(|s, _| !std::mem::replace(&mut s.live.ticking, true)) {
+        Some(true) => host.start_ticking(),
+        Some(false) => host.keep_ticking(),
+        None => {}
     }
 }
 
@@ -1392,13 +1397,7 @@ fn tick(host: &impl ScrollHost, now: f64) -> bool {
     report(host);
     let Some((busy, redraw)) = host.scroll_mut(|s, _| {
         let mut redraw = false;
-        let mut busy = !matches!(
-            s.live.phase,
-            Phase::Idle
-                | Phase::Drag { .. }
-                | Phase::Thumb { .. }
-                | Phase::Wheel { gesture: true, .. }
-        );
+        let mut busy = runs_by_itself(s.live.phase);
         if matches!(s.live.phase, Phase::Thumb { .. }) {
             // A held thumb stays until it is let go (`thumb_end`).
             s.live.shown = now;
@@ -1418,11 +1417,7 @@ fn tick(host: &impl ScrollHost, now: f64) -> bool {
             }
             redraw = true;
         }
-        if !s.horizontal
-            && s.offset() < 0.0
-            && (s.live.refreshing || s.live.dismissing)
-            && s.behavior.refresh_indicator.is_none()
-        {
+        if spins(s) {
             let start = *s.live.spin_start.get_or_insert(now);
             s.live.spin = spin_angle(now - start);
             redraw = true;
@@ -1436,6 +1431,40 @@ fn tick(host: &impl ScrollHost, now: f64) -> bool {
         host.redraw();
     }
     busy
+}
+
+/// When what the view draws next changes, while nothing but its
+/// indicator is left and the indicator holds before it fades (ms, the
+/// clock [`frame`] is given): until then [`frame`] has nothing to draw, and
+/// frames drawn for it would draw the same. `None` while it draws on every
+/// frame (a glide, an eased move, the fade, the refresh spinner). A move
+/// before then shows the indicator again and draws by itself
+/// ([`ScrollHost::moved`]).
+pub fn rests_until(host: &impl ScrollHost, now: f64) -> Option<f64> {
+    host.scroll(|s, _| {
+        let fades = s.live.shown + INDICATOR_HOLD;
+        (!runs_by_itself(s.live.phase) && !spins(s) && s.live.alpha > 0.0 && fades > now)
+            .then_some(fades)
+    })
+    .flatten()
+}
+
+/// The phase moves the view by itself, on every frame: not one waiting
+/// for input (a drag, a held thumb, a touchpad's gesture) or at rest.
+fn runs_by_itself(phase: Phase) -> bool {
+    !matches!(
+        phase,
+        Phase::Idle | Phase::Drag { .. } | Phase::Thumb { .. } | Phase::Wheel { gesture: true, .. }
+    )
+}
+
+/// The view's own refresh spinner turns: it is pulled down while it
+/// refreshes, or while the refresh it ended goes away.
+fn spins(s: &ScrollState) -> bool {
+    !s.horizontal
+        && s.offset() < 0.0
+        && (s.live.refreshing || s.live.dismissing)
+        && s.behavior.refresh_indicator.is_none()
 }
 
 // Mount items.
@@ -3091,6 +3120,8 @@ mod tests {
         state: std::cell::RefCell<ScrollState>,
         clock: std::cell::Cell<f64>,
         redraws: std::cell::Cell<u32>,
+        /// Times its running frame callback was asked for frames again.
+        kept_ticking: std::cell::Cell<u32>,
         /// What it reported, in order: `zoom <scale>` and `scroll <x> <y>`.
         reports: std::cell::RefCell<Vec<String>>,
         /// The key moves it was told of, in order.
@@ -3103,6 +3134,7 @@ mod tests {
                 state: std::cell::RefCell::new(state),
                 clock: std::cell::Cell::new(0.0),
                 redraws: std::cell::Cell::new(0),
+                kept_ticking: std::cell::Cell::new(0),
                 reports: Default::default(),
                 key_moves: Default::default(),
             }
@@ -3148,6 +3180,9 @@ mod tests {
             true
         }
         fn start_ticking(&self) {}
+        fn keep_ticking(&self) {
+            self.kept_ticking.set(self.kept_ticking.get() + 1);
+        }
     }
 
     #[test]
@@ -3339,6 +3374,50 @@ mod tests {
                 _ => assert_eq!(y, 400.0),
             }
         }
+    }
+
+    #[test]
+    fn the_indicator_draws_no_frames_while_it_holds() {
+        let mut state = scroll_state((300.0, 10_000.0), false);
+        state.indicator = true;
+        let host = TestHost::new(state);
+        host.clock.set(100.0);
+        scroll_by(&host, pt(0.0, 400.0));
+        // Shown, it stays unchanged until it fades: the frame callback goes
+        // on, with nothing to draw before then.
+        assert!(host.tick(100.0));
+        let fades = 100.0 + INDICATOR_HOLD;
+        assert_eq!(rests_until(&host, 100.0), Some(fades));
+        let redraws = host.redraws.get();
+        assert!(host.tick(fades - 1.0));
+        assert_eq!(host.redraws.get(), redraws);
+        assert_eq!(rests_until(&host, fades - 1.0), Some(fades));
+        // Fading, it draws on every frame, then it is done.
+        assert!(host.tick(fades + 100.0));
+        assert!(host.redraws.get() > redraws);
+        assert_eq!(rests_until(&host, fades + 100.0), None);
+        assert!(!host.tick(fades + INDICATOR_FADE));
+
+        // What moves by itself draws on every frame, the indicator shown or
+        // not: an eased move, which asks for frames again if it starts
+        // while the indicator holds...
+        host.clock.set(2000.0);
+        scroll_by(&host, pt(0.0, 10.0));
+        assert!(host.tick(2000.0));
+        assert_eq!(rests_until(&host, 2000.0), Some(2000.0 + INDICATOR_HOLD));
+        let kept = host.kept_ticking.get();
+        key_scroll(&host, KeyMove::Pages(1.0), false);
+        assert!(host.kept_ticking.get() > kept);
+        assert!(host.tick(2010.0));
+        assert_eq!(rests_until(&host, 2010.0), None);
+        // ...and the refresh spinner.
+        let mut state = scroll_state((300.0, 10_000.0), false);
+        state.indicator = true;
+        let host = TestHost::new(state);
+        refreshing(&host, true);
+        assert!(host.tick(1000.0));
+        assert!(host.state.borrow().y.0 < 0.0);
+        assert_eq!(rests_until(&host, 1000.0), None);
     }
 
     #[test]

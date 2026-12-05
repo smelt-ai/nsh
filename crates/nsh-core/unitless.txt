@@ -281,6 +281,8 @@ scroll::indicator_alpha(since)                                   # time
 scroll::projected(rate)                                          # a deceleration factor (velocity kept per millisecond)
 scroll::projected(velocity)                                      # a velocity, points per millisecond
 scroll::rate ->                                                  # a deceleration factor (velocity kept per millisecond)
+scroll::rests_until ->                                           # time
+scroll::rests_until(now)                                         # time
 scroll::snap_duration ->                                         # time
 scroll::snap_duration(velocity)                                  # a velocity, points per millisecond
 scroll::spokes ->                                                # an opacity per spoke, 0..1
@@ -341,6 +343,8 @@ transition::Live::opacity ->                                     # an opacity fa
 transition::Live::deadline ->                                    # time
 transition::Live::deadline(now)                                  # time
 transition::Live::frame_rate ->                                  # a frame rate (Hz)
+transition::Live::rests_until ->                                 # time
+transition::Live::rests_until(now)                               # time
 transition::Live::step(now)                                      # time
 transition::TextColor::step(now)                                 # time
 element::ambient::animated_value(value)                               # an animated value (any quantity)
