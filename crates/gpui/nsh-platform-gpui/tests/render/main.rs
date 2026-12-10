@@ -219,6 +219,194 @@ const RED: [u8; 3] = [255, 0, 0];
 const GREEN: [u8; 3] = [0, 255, 0];
 const BLUE: [u8; 3] = [0, 0, 255];
 
+/// Canvases of shapes: on the GPU where there is one (the textures it
+/// renders sampled by GPUI's renderer), rasterized on the CPU otherwise.
+/// Each is at least the GPU's smallest (96 × 96 points at this 2x
+/// renderer); the half-transparent and the turned one lie over parts the
+/// whole-window one leaves empty.
+fn canvas_app() -> String {
+    r##"
+import { mount, Canvas, View } from "nsh";
+
+function At(p: { left: number; top: number; width: number; height: number; style?: object; draw: (cx: any) => void }) {
+  return (
+    <View style={{ position: "absolute", left: p.left, top: p.top, width: p.width, height: p.height, ...p.style }}>
+      <Canvas style={{ width: p.width, height: p.height }} draw={p.draw} />
+    </View>
+  );
+}
+
+function App() {
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      <At left={0} top={0} width={240} height={180} draw={(cx) => {
+        cx.fillStyle = "#ff0000";
+        cx.fillRect(10, 10, 50, 70);
+        cx.fillStyle = "#0000ff";
+        cx.beginPath();
+        cx.arc(85, 45, 20, 0, Math.PI * 2);
+        cx.fill();
+        const g = cx.createLinearGradient(130, 0, 230, 0);
+        g.addColorStop(0, "#ff0000");
+        g.addColorStop(1, "#0000ff");
+        cx.fillStyle = g;
+        cx.fillRect(130, 100, 100, 80);
+        cx.clearRect(170, 130, 20, 20);
+      }} />
+      <At left={135} top={0} width={100} height={95} style={{ opacity: 0.5 }} draw={(cx) => {
+        cx.fillStyle = "#ff0000";
+        cx.fillRect(0, 0, 100, 95);
+      }} />
+      <At left={0} top={84} width={96} height={96} style={{ transform: "rotate(90deg)" }} draw={(cx) => {
+        cx.fillStyle = "#ff0000";
+        cx.fillRect(0, 0, 48, 96);
+        cx.fillStyle = "#00ff00";
+        cx.fillRect(48, 0, 48, 96);
+      }} />
+    </View>
+  );
+}
+mount(App);
+"##
+    .into()
+}
+
+const CANVASES: &[((f32, f32), [u8; 3], &str)] = &[
+    ((35.0, 45.0), RED, "a filled rectangle"),
+    ((85.0, 45.0), BLUE, "a filled circle"),
+    ((62.0, 15.0), WHITE, "beside the circle"),
+    ((185.0, 45.0), [255, 128, 128], "a canvas at half opacity"),
+    (
+        (48.0, 106.0),
+        RED,
+        "a canvas turned by 90°: its left half at the top",
+    ),
+    (
+        (48.0, 158.0),
+        GREEN,
+        "a canvas turned by 90°: its right half at the bottom",
+    ),
+    ((135.0, 140.0), RED, "a gradient's start"),
+    ((225.0, 140.0), BLUE, "a gradient's end"),
+    ((180.0, 140.0), WHITE, "a cleared rectangle"),
+];
+
+/// Two canvases, their left half red and right half green, whose views turn
+/// by 90° after they have shown: one rasterized on the CPU (80 points at
+/// this 2x renderer), one rendered on the GPU where there is one (100
+/// points).
+fn turning_app() -> String {
+    r##"
+import { mount, Canvas, View, signal } from "nsh";
+
+const turn = signal(0);
+setTimeout(() => turn.set(90), 300);
+
+function Halves(p: { left: number; top: number; side: number }) {
+  return (
+    <View style={{ position: "absolute", left: p.left, top: p.top, width: p.side, height: p.side, transform: `rotate(${turn()}deg)` }}>
+      <Canvas style={{ width: p.side, height: p.side }} draw={(cx) => {
+        cx.fillStyle = "#ff0000";
+        cx.fillRect(0, 0, p.side / 2, p.side);
+        cx.fillStyle = "#00ff00";
+        cx.fillRect(p.side / 2, 0, p.side / 2, p.side);
+      }} />
+    </View>
+  );
+}
+
+function App() {
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      <Halves left={20} top={40} side={80} />
+      <Halves left={130} top={40} side={100} />
+    </View>
+  );
+}
+mount(App);
+"##
+    .into()
+}
+
+const UPRIGHT: &[((f32, f32), [u8; 3], &str)] = &[
+    ((40.0, 80.0), RED, "small, left half"),
+    ((80.0, 80.0), GREEN, "small, right half"),
+    ((155.0, 90.0), RED, "large, left half"),
+    ((205.0, 90.0), GREEN, "large, right half"),
+];
+
+const TURNED: &[((f32, f32), [u8; 3], &str)] = &[
+    ((60.0, 60.0), RED, "small, left half on top"),
+    ((60.0, 100.0), GREEN, "small, right half below"),
+    ((180.0, 65.0), RED, "large, left half on top"),
+    ((180.0, 115.0), GREEN, "large, right half below"),
+];
+
+/// A canvas whose view turns shows what it drew turned, from the first frame
+/// that shows the turn (drawn through the change, before it is drawn again
+/// for the transform it holds), and after it has held still.
+fn turning_canvases(cx: &mut HeadlessAppContext, output: Option<&Path>) {
+    let window = open(cx, &turning_app());
+    let wrong = |shot: &image::RgbaImage, expected: &[((f32, f32), [u8; 3], &str)]| {
+        let scale = shot.width() as f32 / 240.0;
+        expected
+            .iter()
+            .filter_map(|&(at, want, what)| {
+                let got = pixel(shot, scale, at);
+                (!near(got, want)).then(|| format!("{what} at {at:?}: {got:?}, not {want:?}"))
+            })
+            .collect::<Vec<_>>()
+    };
+    let fail = |shot: &image::RgbaImage, wrong: Vec<String>| -> ! {
+        if let Some(output) = output {
+            let path = output.join("nsh-turning-canvases.png");
+            shot.save(&path).unwrap();
+            panic!("{} (screenshot: {})", wrong.join("; "), path.display());
+        }
+        panic!("{}", wrong.join("; "));
+    };
+    let start = Instant::now();
+    // Upright first.
+    loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        if wrong(&shot, UPRIGHT).is_empty() {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            fail(&shot, wrong(&shot, UPRIGHT));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The first frame that no longer shows them upright shows them turned.
+    loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        if wrong(&shot, UPRIGHT).is_empty() {
+            if start.elapsed() > Duration::from_secs(15) {
+                fail(&shot, vec!["the views never turned".into()]);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        let turned = wrong(&shot, TURNED);
+        if !turned.is_empty() {
+            fail(&shot, turned);
+        }
+        break;
+    }
+    // Held still (the canvas times it on the clock, its timer on GPUI's):
+    // drawn again for the turn, the same.
+    std::thread::sleep(Duration::from_millis(400));
+    cx.advance_clock(Duration::from_millis(250));
+    draw(cx, window);
+    let shot = cx.capture_screenshot(window.into()).unwrap();
+    let turned = wrong(&shot, TURNED);
+    if !turned.is_empty() {
+        fail(&shot, turned);
+    }
+}
+
 /// What each point should show: (point, color, what it shows).
 const EXPECTED: &[((f32, f32), [u8; 3], &str)] = &[
     // The photo (center 40, 40): 20 wide, 40 tall.
@@ -364,12 +552,26 @@ fn main() {
     println!("render: text turns with its view: ok");
     shows(
         &mut cx,
+        &canvas_app(),
+        CANVASES,
+        "canvases",
+        output.as_deref(),
+    );
+    println!("render: canvases draw shapes, gradients, opacity and turns: ok");
+    turning_canvases(&mut cx, output.as_deref());
+    println!("render: a canvas whose view turns shows turned from the first frame: ok");
+    shows(
+        &mut cx,
         &zoom_app(false, false),
         ZOOMED,
         "zoomed-scroll",
         output.as_deref(),
     );
     println!("render: zoomed scroll views draw their content scaled: ok");
+    layer_cache_follows_subpixel_moves(&mut cx, output.as_deref());
+    println!("render: a cached layer scrolled by part of a pixel matches drawing it directly: ok");
+    layer_cache_preserves_static_pixels(&mut cx);
+    println!("render: layer cache matches uncached pixels across static runs & overflow: ok");
     if let Some(output) = &output {
         embedding_screenshots(&mut cx, output);
     }
@@ -582,6 +784,245 @@ fn zoom_frames(cx: &mut HeadlessAppContext) {
             times[times.len() / 2],
             times[times.len() * 95 / 100],
             times[times.len() - 1],
+        );
+    }
+}
+
+/// Static sibling cards (including a translucent pill and an overflowing badge
+/// like `<Avatar>`) next to an animating sibling must render identically before
+/// and after promoting into a GPU tile-cached layer.
+fn layer_cache_preserves_static_pixels(cx: &mut HeadlessAppContext) {
+    let code = r##"
+import { mount, signal, Text, View } from "nsh";
+
+const EXTRA = [1, 2, 3, 4];
+
+function App() {
+  const phase = signal(0);
+  setInterval(() => phase.set(phase() + 1), 20);
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      <View style={{ position: "absolute", left: 10, top: 10, width: 160, height: 150 }}>
+        <View style={{ width: 150, height: 40, backgroundColor: "#e8eef8", borderRadius: 8 }}>
+          <View
+            style={{
+              position: "absolute",
+              left: 12,
+              top: 10,
+              width: 50,
+              height: 20,
+              borderRadius: 6,
+              backgroundColor: "rgba(220, 40, 40, 0.5)",
+            }}
+          />
+          <View
+            style={{
+              position: "absolute",
+              right: -12,
+              top: 10,
+              width: 24,
+              height: 20,
+              borderRadius: 4,
+              backgroundColor: "rgba(0, 180, 0, 0.5)",
+            }}
+          />
+        </View>
+        {EXTRA.map((i) => (
+          <View key={i} style={{ width: 150, height: 24, backgroundColor: "#d0dcf0" }}>
+            <Text style={{ fontSize: 10, color: "#141b24" }}>Row {i}</Text>
+          </View>
+        ))}
+      </View>
+      <View
+        style={{
+          position: "absolute",
+          left: 195,
+          top: 20,
+          width: 30,
+          height: 30,
+          backgroundColor: phase() % 2 === 0 ? "#0000ff" : "#ff00ff",
+        }}
+      />
+    </View>
+  );
+}
+mount(App);
+"##;
+
+    let window = open(cx, code);
+    let start = Instant::now();
+    // Wait until the initial frame has painted the static cards.
+    let baseline = loop {
+        draw(cx, window);
+        let shot = cx.capture_screenshot(window.into()).unwrap();
+        let scale = shot.width() as f32 / 240.0;
+        if pixel(&shot, scale, (15.0, 20.0)) != WHITE {
+            break shot;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for initial paint"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let scale = baseline.width() as f32 / 240.0;
+
+    // Advance enough frames + timer ticks so the animating sibling changes color
+    // while the static sibling cards stabilize past STABLE_FRAMES and composite
+    // from the GPU tile cache.
+    let mut saw_anim_change = false;
+    let first_anim = pixel(&baseline, scale, (210.0, 35.0));
+    let mut cached = baseline.clone();
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(30));
+        draw(cx, window);
+        cached = cx.capture_screenshot(window.into()).unwrap();
+        if pixel(&cached, scale, (210.0, 35.0)) != first_anim {
+            saw_anim_change = true;
+        }
+    }
+    assert!(saw_anim_change, "animating sibling never updated");
+
+    let check_points = [
+        ((15.0, 20.0), "card 0 background"),
+        ((40.0, 30.0), "translucent red pill over card 0"),
+        // Right edge of card 0 is at x = 10 + 150 = 160; overflowing badge reaches 172.
+        (
+            (166.0, 30.0),
+            "overflowing translucent green badge over white",
+        ),
+        ((40.0, 62.0), "row 1 background"),
+        ((40.0, 110.0), "row 3 background"),
+    ];
+    for (pt, what) in check_points {
+        let before = pixel(&baseline, scale, pt);
+        let after = pixel(&cached, scale, pt);
+        let diff = before
+            .iter()
+            .zip(&after)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            diff <= 2,
+            "{what} at {pt:?} differed after caching: before={before:?} after={after:?}"
+        );
+    }
+    cx.update(|cx| window.update(cx, |view, _, _| view.stop()).unwrap());
+}
+
+/// Static text in a scroll view scrolled by a fraction of a point (a
+/// trackpad's delta), while a sibling keeps the content from being cached as
+/// a whole so the text has a cached layer of its own: drawn from that layer,
+/// it must come out on the pixels drawing it directly puts it on.
+fn layer_cache_follows_subpixel_moves(cx: &mut HeadlessAppContext, output: Option<&Path>) {
+    let code = r##"
+import { mount, Scroll, signal, Text, View } from "nsh";
+
+const LINES = [
+  "插件只在 SQLite 里保存一个扫描 ID",
+  "目录和大小数据仍由运行时保管",
+  "Plugins keep only a scan id here",
+  "比较合理的是把扫描结果本身存下来",
+  "下次打开先显示上次结果和扫描时间",
+  "then offer to scan again.",
+];
+
+function App() {
+  const phase = signal(0);
+  setInterval(() => phase.set(phase() + 1), 20);
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      <Scroll
+        ref={(r: any) => setTimeout(() => r.scrollTo({ y: 3.25, animated: false }), 400)}
+        style={{ position: "absolute", left: 10, top: 10, width: 220, height: 160 }}
+      >
+        <View style={{ width: 200 }}>
+          {LINES.map((line) => (
+            <Text style={{ fontSize: 13, lineHeight: 20, color: "#141b24" }}>{line}</Text>
+          ))}
+        </View>
+        <View
+          style={{
+            width: 10,
+            height: 10,
+            backgroundColor: phase() % 2 === 0 ? "#0000ff" : "#ff00ff",
+          }}
+        />
+        <View style={{ height: 200 }} />
+      </Scroll>
+    </View>
+  );
+}
+mount(App);
+"##;
+
+    let window = open(cx, code);
+    // Long enough for the text to be cached, then scrolled (at 400 ms) and
+    // drawn from its layer.
+    let start = Instant::now();
+    let mut before = None;
+    while start.elapsed() < Duration::from_millis(900) {
+        draw(cx, window);
+        if before.is_none() && start.elapsed() > Duration::from_millis(300) {
+            before = Some(cx.capture_screenshot(window.into()).unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let before = before.unwrap();
+    let cached = cx.capture_screenshot(window.into()).unwrap();
+    cx.update_window(window.into(), |_, window, _| {
+        window.set_scroll_layers(false)
+    })
+    .unwrap();
+    draw(cx, window);
+    let direct = cx.capture_screenshot(window.into()).unwrap();
+    cx.update(|cx| window.update(cx, |view, _, _| view.stop()).unwrap());
+
+    let scale = direct.width() as f32 / 240.0;
+    let (x0, y0) = ((8.0 * scale) as u32, (8.0 * scale) as u32);
+    let (x1, y1) = ((212.0 * scale) as u32, (134.0 * scale) as u32);
+    let region = |shot: &image::RgbaImage| -> Vec<[u8; 4]> {
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .map(|(x, y)| shot.get_pixel(x, y).0)
+            .collect()
+    };
+    assert!(
+        region(&direct).iter().any(|p| p[0] < 128),
+        "the text was never drawn"
+    );
+    assert!(
+        region(&before) != region(&direct),
+        "the text never scrolled"
+    );
+    let mut differing = 0usize;
+    let mut worst = (0u8, 0u32, 0u32);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (a, b) = (cached.get_pixel(x, y).0, direct.get_pixel(x, y).0);
+            let delta = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+            if delta > 2 {
+                differing += 1;
+                if delta > worst.0 {
+                    worst = (delta, x, y);
+                }
+            }
+        }
+    }
+    if differing > 0 {
+        if let Some(output) = output {
+            cached
+                .save(output.join("nsh-subpixel-scroll-cached.png"))
+                .unwrap();
+            direct
+                .save(output.join("nsh-subpixel-scroll-direct.png"))
+                .unwrap();
+        }
+        panic!(
+            "{differing} text pixels differ between the cached layer and direct \
+             drawing after a subpixel scroll; worst delta {} at ({}, {})",
+            worst.0, worst.1, worst.2
         );
     }
 }

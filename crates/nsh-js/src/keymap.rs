@@ -7,6 +7,9 @@
 //! reports the binding's id with the root's `KeyCommand` event, which runs
 //! the handler here: the main thread never waits for JS.
 //!
+//! In a plugin VM the table is the plugin's: the core joins it with the
+//! app's under ids of its own and sends a key of one back to the plugin.
+//!
 //! A binding made while a component renders (or an effect runs) is undone
 //! with it; one made by a module's top-level code is undone when hot
 //! module replacement runs that module again (`hot::undo_on_rerun`).
