@@ -115,10 +115,38 @@ impl MountSink for Sink {
     }
 }
 
-/// How long after a deadline the timer that keeps it fires
-/// ([`Surface::keep_deadline`]): more than a frame, so while the window
-/// draws, its frames always come first.
+/// How long after a deadline the timer that keeps it fires while frames
+/// are wanted ([`Surface::keep_deadline`]): more than a frame, so while the
+/// window draws, its frames always come first. With none wanted (frame
+/// clients waiting, [`Next::Wait`]) nothing comes first: it fires on time.
 const LATE: f64 = 0.05;
+
+/// The rate (Hz) of animations looping with no end that ask for none of
+/// their own ([`Surface::pace`]).
+pub(crate) const PACED_HZ: f32 = 30.0;
+
+/// Animations asking for this rate (Hz) or more are drawn on the display's
+/// frames; below it, at their rate ([`Surface::pace`]).
+const DISPLAY_HZ: f32 = 60.0;
+
+/// Seconds between paced frames at `hz`, rounded up to the microsecond: the
+/// pacer's frames come exactly this far apart ([`Surface::arm_pacer`]), and
+/// JS callbacks get their times, so a loop throttling itself to that rate
+/// (`time - last >= 1000 / 30`) never sees two of them closer.
+pub(crate) fn paced_period(hz: f32) -> f64 {
+    (1e6 / f64::from(hz)).ceil() / 1e6
+}
+
+/// How a surface's animations want frames ([`Surface::animation_pace`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AnimationPace {
+    /// None runs.
+    Still,
+    /// On the display's frames.
+    Display,
+    /// This many seconds apart ([`paced_period`]).
+    Paced(f64),
+}
 
 /// Called on every frame with the frame's time (seconds, [`Surface::clock`])
 /// until it is done ([`Surface::on_frame`]).
@@ -137,6 +165,11 @@ pub(crate) enum Next {
     /// then even while no frames are drawn ([`Surface::keep_deadline`]),
     /// and on every frame until then.
     At(f64),
+    /// Nothing to draw before this time (seconds, [`Surface::clock`]: a
+    /// delay, a scroll indicator holding before it fades): it asks for no
+    /// frames, and is called then ([`Surface::keep_deadline`]), or on a
+    /// frame drawn before for something else.
+    Wait(f64),
 }
 
 impl From<bool> for Next {
@@ -221,10 +254,16 @@ pub(crate) struct Surface {
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
     /// JS asked for a display frame.
     js_frame: Cell<bool>,
+    /// The paced frame the pacer's timer waits for ([`Surface::arm_pacer`]).
+    pacer_armed: Cell<Option<f64>>,
+    /// The last paced frame's time: the next is a whole number of periods
+    /// after it.
+    pacer_last: Cell<Option<f64>>,
     /// Extra frame clients (transitions, glides, spinners), called on every
-    /// frame until they are done, each with its deadline ([`Next::At`]; a
-    /// new one's is when it was added, [`Surface::on_frame`]).
-    frame_clients: RefCell<Vec<(FrameClient, Option<f64>)>>,
+    /// frame until they are done, each with what it had left after the
+    /// last ([`Next`]; a new one's deadline is when it was added,
+    /// [`Surface::on_frame`]).
+    frame_clients: RefCell<Vec<(FrameClient, Next)>>,
     /// When the last tick ran ([`Surface::clock`]).
     last_tick: Cell<f64>,
     /// A tick runs: what it adds is scheduled when it ends.
@@ -246,6 +285,11 @@ pub(crate) struct Surface {
     test_model: RefCell<Option<std::sync::Arc<nsh_testing::agent::Model>>>,
     /// Frame statistics, while they are logged ([`crate::stats`]).
     pub(crate) stats: RefCell<Option<crate::stats::FrameStats>>,
+    /// Sequence watermark of retired [`gpui::CachedLayerId`]s removed from the
+    /// main window on paint.
+    pub(crate) removed_layers_seq: Cell<u64>,
+    /// Cache `(hits, misses)` recorded during the most recent paint pass.
+    pub(crate) last_layer_cache_stats: Cell<(u32, u32)>,
     epoch: std::time::Instant,
     on_error: Handler<dyn Fn(&AppError)>,
     /// A dev session's error overlay: hears the errors besides `on_error`.
@@ -340,6 +384,8 @@ impl Surface {
             environment: Cell::new(environment),
             appearance: Cell::default(),
             js_frame: Cell::new(false),
+            pacer_armed: Cell::new(None),
+            pacer_last: Cell::new(None),
             frame_clients: RefCell::default(),
             last_tick: Cell::new(f64::NEG_INFINITY),
             ticking: Cell::new(false),
@@ -349,6 +395,8 @@ impl Surface {
             #[cfg(feature = "dev")]
             test_model: RefCell::default(),
             stats: RefCell::new(None),
+            removed_layers_seq: Cell::new(0),
+            last_layer_cache_stats: Cell::new((0, 0)),
             epoch: std::time::Instant::now(),
             on_error: RefCell::new(None),
             #[cfg(feature = "dev")]
@@ -515,6 +563,9 @@ impl Surface {
         crate::keymap::clear(self);
         crate::text_input::surface_stopped(self.key);
         self.js_frame.set(false);
+        // The timer waiting finds another generation.
+        self.pacer_armed.set(None);
+        self.pacer_last.set(None);
         self.frame_clients.borrow_mut().clear();
         self.restep.set(false);
         // The timer waiting finds it no longer kept.
@@ -620,6 +671,7 @@ impl Surface {
             s.frame.size.width.0 = width;
             s.frame.size.height.0 = height;
         }
+        self.root.bump_revision();
         let mut env = self.environment.get();
         env.window = nsh_core::Size::new(nsh_core::Points(width), nsh_core::Points(height));
         env.pixel_ratio = scale;
@@ -728,7 +780,7 @@ impl Surface {
                         f(&error);
                     }
                 }
-                Message::Frame => self.js_frame.set(true),
+                Message::Frame => self.frame_asked(),
                 Message::HotUpdateFailed => {
                     let handler = self.on_hot_update_failed.borrow().clone();
                     if let Some(f) = handler {
@@ -801,7 +853,7 @@ impl Surface {
         let now = self.clock();
         self.frame_clients
             .borrow_mut()
-            .push((Box::new(f), Some(now)));
+            .push((Box::new(f), Next::At(now)));
         self.ensure_ticking();
     }
 
@@ -809,18 +861,38 @@ impl Surface {
     /// (a fade, a field waiting to be shown): nothing it does comes due
     /// without frames ([`Next::Frame`]).
     pub(crate) fn on_draw(self: &Rc<Self>, mut f: impl FnMut(&Rc<Surface>, f64) -> bool + 'static) {
-        self.frame_clients
-            .borrow_mut()
-            .push((Box::new(move |surface, now| f(surface, now).into()), None));
+        self.frame_clients.borrow_mut().push((
+            Box::new(move |surface, now| f(surface, now).into()),
+            Next::Frame,
+        ));
         self.ensure_ticking();
+    }
+
+    /// Something started that the waiting frame clients ([`Next::Wait`])
+    /// draw (a glide, a transition without a delay): they are called on
+    /// the next frame, and ask for frames again or go on waiting.
+    pub(crate) fn wake_frame_clients(self: &Rc<Self>) {
+        let mut woke = false;
+        if let Ok(mut clients) = self.frame_clients.try_borrow_mut() {
+            for (_, next) in clients.iter_mut() {
+                if let Next::Wait(at) = *next {
+                    *next = Next::At(at);
+                    woke = true;
+                }
+            }
+        }
+        if woke {
+            self.ensure_ticking();
+        }
     }
 
     /// [`Surface::on_draw`] while the animation graph is borrowed (its
     /// writes into the views): asks for a frame without looking at it.
     pub(crate) fn add_frame_client(&self, mut f: impl FnMut(&Rc<Surface>, f64) -> bool + 'static) {
-        self.frame_clients
-            .borrow_mut()
-            .push((Box::new(move |surface, now| f(surface, now).into()), None));
+        self.frame_clients.borrow_mut().push((
+            Box::new(move |surface, now| f(surface, now).into()),
+            Next::Frame,
+        ));
         self.invalidate();
     }
 
@@ -848,13 +920,141 @@ impl Surface {
             || !self.frame_clients.borrow().is_empty()
     }
 
+    /// The next frame is to come on the display's frames: a JS frame (as
+    /// browsers run `requestAnimationFrame`, at the display's rate however
+    /// long the loop runs), a frame client not waiting ([`Next::Wait`]), or
+    /// an animation drawn at the display's rate
+    /// ([`Surface::animation_pace`]). Otherwise what wants frames gets them
+    /// from the pacer ([`Surface::pace`]).
+    pub(crate) fn wants_immediate_frame(&self) -> bool {
+        self.js_frame.get()
+            || self
+                .frame_clients
+                .borrow()
+                .iter()
+                .any(|(_, next)| !matches!(next, Next::Wait(_)))
+            || self.animation_pace() == AnimationPace::Display
+    }
+
+    /// How the running animations want frames: one that ends by itself and
+    /// asks for no rate, or one asking for [`DISPLAY_HZ`] or more, on the
+    /// display's frames; one asking for less at its rate; the rest (looping
+    /// with no end) at [`PACED_HZ`]. With several, the highest rate any asks
+    /// for ([`nsh_core::animation::Graph::frame_rate`]).
+    fn animation_pace(&self) -> AnimationPace {
+        let anim = self.anim.borrow();
+        if !anim.animating() {
+            return AnimationPace::Still;
+        }
+        match anim.frame_rate() {
+            Some(hz) if hz < DISPLAY_HZ => AnimationPace::Paced(paced_period(hz)),
+            Some(_) => AnimationPace::Display,
+            None if anim.finishing() => AnimationPace::Display,
+            None => AnimationPace::Paced(paced_period(PACED_HZ)),
+        }
+    }
+
+    /// Seconds between the paced frames wanted now, or none: nothing paced
+    /// runs, frames come on the display's anyway, or the window is hidden.
+    fn pace(&self) -> Option<f64> {
+        if self.window_hidden.get() || self.wants_immediate_frame() {
+            return None;
+        }
+        match self.animation_pace() {
+            AnimationPace::Paced(period) => Some(period),
+            _ => None,
+        }
+    }
+
     /// Draws frames while animations run or JS wants a frame, and keeps
-    /// their deadlines while no frames come.
+    /// their deadlines while no frames come. What is paced is drawn by the
+    /// pacer only ([`Surface::arm_pacer`]): what the engine sends while it
+    /// runs draws a frame only if it changed something drawn.
     pub(crate) fn ensure_ticking(self: &Rc<Self>) {
-        if self.wants_frames() {
+        let immediate = self.wants_immediate_frame();
+        if immediate {
             self.invalidate();
+        }
+        if immediate || self.anim.borrow().animating() {
             self.keep_deadline();
         }
+        self.arm_pacer();
+    }
+
+    /// A frame of the surface was drawn: true when the next is to come on
+    /// the display's frames, else the pacer is armed for what is paced.
+    pub(crate) fn frame_drawn(self: &Rc<Self>) -> bool {
+        if self.wants_immediate_frame() || self.invalidated() {
+            return true;
+        }
+        self.arm_pacer();
+        false
+    }
+
+    /// Arms the pacer's timer for the next paced frame, if any is wanted
+    /// ([`Surface::pace`]) and none is armed. Paced frames keep a cadence:
+    /// the next comes a whole number of periods after the last, whenever the
+    /// timer fires, so timer delays add up to nothing.
+    pub(crate) fn arm_pacer(self: &Rc<Self>) {
+        if self.pacer_armed.get().is_some() {
+            return;
+        }
+        let Some(period) = self.pace() else {
+            return;
+        };
+        let now = self.clock();
+        let at = match self.pacer_last.get() {
+            Some(last) if last <= now => last + period * (((now - last) / period).floor() + 1.0),
+            Some(last) => last + period,
+            None => now + period,
+        };
+        self.pacer_armed.set(Some(at));
+        let key = self.key;
+        let generation = self.generation.get();
+        crate::rt::after_ms(((at - now) * 1000.0).ceil() as u64, move || {
+            let Some(surface) = Surface::by_key(key) else {
+                return;
+            };
+            if surface.generation.get() == generation && surface.pacer_armed.get() == Some(at) {
+                surface.paced_frame(at);
+            }
+        });
+    }
+
+    /// The paced frame of time `at` came due: the paced animations are
+    /// drawn, and the frame drawn arms the pacer again
+    /// ([`Surface::frame_drawn`]), so a surface no longer drawn stops it.
+    fn paced_frame(self: &Rc<Self>, at: f64) {
+        self.pacer_armed.set(None);
+        self.pacer_last.set(Some(at));
+        if self.wants_immediate_frame() {
+            // Frames come at the display's rate now.
+            self.ensure_ticking();
+            return;
+        }
+        if matches!(self.animation_pace(), AnimationPace::Paced(_)) {
+            self.draw_paced();
+        }
+    }
+
+    /// The engine asks for a frame ([`MountSink::request_frame`]): JS
+    /// called `requestAnimationFrame`; its callbacks run on the next frame
+    /// ([`Surface::tick`]).
+    fn frame_asked(&self) {
+        self.js_frame.set(true);
+    }
+
+    /// Draws a paced frame: the surface and its windows of their own.
+    fn draw_paced(&self) {
+        self.invalidate();
+        crate::window::invalidate_all(self);
+    }
+
+    /// Runs the JS frame callbacks, with the frame's time `at`.
+    fn run_js_frame(&self, at: f64) {
+        self.js_frame.set(false);
+        let time = self.epoch + std::time::Duration::from_secs_f64(at);
+        self.control(|c| c.frame_at(time));
     }
 
     /// One animation frame (called while the surface is drawn, before its
@@ -868,16 +1068,19 @@ impl Surface {
             self.anim.borrow_mut().tick(now);
             self.write_animations();
         }
-        if self.js_frame.replace(false) {
-            self.control(|c| c.frame());
+        if self.js_frame.get() {
+            self.run_js_frame(now);
         }
         let clients = std::mem::take(&mut *self.frame_clients.borrow_mut());
-        let mut kept: Vec<(FrameClient, Option<f64>)> = clients
+        let mut woke = false;
+        let mut kept: Vec<(FrameClient, Next)> = clients
             .into_iter()
-            .filter_map(|(mut f, _)| match f(self, now) {
+            .filter_map(|(mut f, last)| match f(self, now) {
                 Next::Done => None,
-                Next::Frame => Some((f, None)),
-                Next::At(at) => Some((f, Some(at))),
+                next => {
+                    woke |= matches!(last, Next::Wait(_)) && !matches!(next, Next::Wait(_));
+                    Some((f, next))
+                }
             })
             .collect();
         // Clients added while running stay after the ones kept.
@@ -885,13 +1088,18 @@ impl Surface {
         kept.append(&mut added);
         *self.frame_clients.borrow_mut() = kept;
         self.ticking.set(false);
+        if woke {
+            // Done waiting (on the deadline's timer, outside a frame): it
+            // draws from now on.
+            self.invalidate();
+        }
         self.keep_deadline();
     }
 
     /// When the next thing that changes the app's state comes due without
     /// a frame (seconds, [`Surface::clock`]): an animation of the graph or
-    /// a frame client ending, or `now` after a batch moved what the frame
-    /// clients reported. `None` when only drawing is left: an animation
+    /// a frame client ending or done waiting, or `now` after a batch moved
+    /// what the frame clients reported. `None` when only drawing is left: an animation
     /// looping forever, a fade, a JS frame request. Batches are applied as
     /// they arrive ([`Surface::drain`]), never held for a frame.
     fn deadline(&self, now: f64) -> Option<f64> {
@@ -900,7 +1108,10 @@ impl Surface {
             .frame_clients
             .borrow()
             .iter()
-            .filter_map(|(_, at)| *at)
+            .filter_map(|(_, next)| match next {
+                Next::At(at) | Next::Wait(at) => Some(*at),
+                Next::Done | Next::Frame => None,
+            })
             .reduce(f64::min);
         [self.anim.borrow().deadline(now), clients, restep]
             .into_iter()
@@ -922,7 +1133,8 @@ impl Surface {
     /// shows again. While frames come they always tick first and the timer
     /// only schedules the next; nothing is scheduled for what only draws
     /// (a spinner, a JS frame request), so a hidden window with an endless
-    /// animation does no work.
+    /// animation does no work. It is also what wakes the frame clients that
+    /// wait ([`Next::Wait`]): no frames come for them.
     fn keep_deadline(self: &Rc<Self>) {
         // The tick schedules when it ends, with every client's deadline.
         if self.ticking.get() {
@@ -939,7 +1151,12 @@ impl Surface {
         }
         self.keeper.set(Some(at));
         let key = self.key;
-        let ms = ((at + LATE - now).max(0.0) * 1000.0).ceil() as u64;
+        let late = if self.wants_immediate_frame() || self.pace().is_some() {
+            LATE
+        } else {
+            0.0
+        };
+        let ms = ((at + late - now).max(0.0) * 1000.0).ceil() as u64;
         crate::rt::after_ms(ms, move || {
             let Some(surface) = Surface::by_key(key) else {
                 return;
@@ -1211,5 +1428,274 @@ pub(crate) mod tests {
         assert_eq!(*heard, [stopped]);
         assert!(heard[0].is_fatal());
         assert_eq!(heard[0].package.as_ref().map(|p| p.build), Some(7));
+    }
+
+    #[test]
+    fn endless_animations_are_paced_while_js_frames_and_the_rest_are_not() {
+        use nsh_core::animation::{AnimationOp, Composite, Driver, Easing};
+
+        let surface = Surface::new(nsh_engine::Environment::default());
+        assert!(!surface.wants_frames());
+        assert!(!surface.wants_immediate_frame());
+        assert_eq!(surface.pace(), None);
+
+        // A JS frame request is immediate, however long its loop has run.
+        surface.js_frame.set(true);
+        assert!(surface.wants_frames());
+        assert!(surface.wants_immediate_frame());
+        assert_eq!(surface.pace(), None);
+        surface.js_frame.set(false);
+
+        // An endless loop asking for no rate is paced at `PACED_HZ`.
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Animation(AnimationOp::CreateValue {
+                    node: 1,
+                    value: 0.0,
+                }),
+                MountItem::Animation(AnimationOp::StartComposite {
+                    animation: 1,
+                    key: 1,
+                    spec: Composite::Loop {
+                        child: Box::new(Composite::Run {
+                            node: 1,
+                            driver: Driver::Timing {
+                                to: 360.0,
+                                duration_ms: 900.0,
+                                easing: Easing::Linear,
+                                delay_ms: 0.0,
+                                frame_rate: None,
+                            },
+                        }),
+                        iterations: None,
+                        reset: true,
+                    },
+                }),
+            ],
+        });
+        assert!(surface.wants_frames());
+        assert!(!surface.wants_immediate_frame());
+        assert_eq!(surface.pace(), Some(paced_period(PACED_HZ)));
+        // With a JS frame asked too, frames come at the display's rate.
+        surface.js_frame.set(true);
+        assert!(surface.wants_immediate_frame());
+        assert_eq!(surface.pace(), None);
+        surface.js_frame.set(false);
+
+        // A rate below `DISPLAY_HZ` asked for paces at it.
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Animation(AnimationOp::StopAnimation { animation: 1 }),
+                MountItem::Animation(AnimationOp::CreateValue {
+                    node: 2,
+                    value: 0.0,
+                }),
+                MountItem::Animation(AnimationOp::Start {
+                    node: 2,
+                    animation: 2,
+                    driver: Driver::Timing {
+                        to: 1.0,
+                        duration_ms: 200.0,
+                        easing: Easing::Linear,
+                        delay_ms: 0.0,
+                        frame_rate: Some(25.0),
+                    },
+                }),
+            ],
+        });
+        assert!(surface.wants_frames());
+        assert!(!surface.wants_immediate_frame());
+        assert_eq!(surface.pace(), Some(0.04));
+
+        // A finite transition asking for no rate runs on the display's frames.
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Animation(AnimationOp::StopAnimation { animation: 2 }),
+                MountItem::Animation(AnimationOp::Start {
+                    node: 2,
+                    animation: 3,
+                    driver: Driver::Timing {
+                        to: 2.0,
+                        duration_ms: 200.0,
+                        easing: Easing::Linear,
+                        delay_ms: 0.0,
+                        frame_rate: None,
+                    },
+                }),
+            ],
+        });
+        assert!(surface.wants_frames());
+        assert!(surface.wants_immediate_frame());
+        assert_eq!(surface.pace(), None);
+    }
+
+    #[test]
+    fn a_frame_client_done_waiting_gets_frames() {
+        let surface = Surface::new(nsh_engine::Environment::default());
+        let mut waited = false;
+        // It draws nothing itself when it is done waiting.
+        surface.on_frame(move |_, now| {
+            if std::mem::replace(&mut waited, true) {
+                Next::Frame
+            } else {
+                Next::Wait(now)
+            }
+        });
+        surface.tick();
+        assert!(!surface.wants_immediate_frame());
+        // The deadline's timer ticks outside a frame.
+        surface.invalid.set(false);
+        surface.tick();
+        assert!(surface.wants_immediate_frame());
+        assert!(surface.invalidated());
+    }
+
+    #[test]
+    fn a_delayed_transition_draws_no_frames_until_it_starts() {
+        use nsh_core::{Transition, TransitionProps, ViewKind, ViewStyle};
+
+        let surface = Surface::new(nsh_engine::Environment::default());
+        let style = |opacity, delay| {
+            let mut transition = Transition::default();
+            transition.properties = TransitionProps(TransitionProps::OPACITY);
+            transition.duration = 200.0;
+            transition.delay = delay;
+            Box::new(ViewStyle {
+                opacity,
+                transition: Some(transition),
+                ..ViewStyle::default()
+            })
+        };
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 6,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 6,
+                    before: None,
+                },
+                MountItem::ViewStyle {
+                    id: 6,
+                    style: style(1.0, 500.0),
+                },
+            ],
+        });
+        assert!(!surface.wants_frames());
+        surface.apply(&MountBatch {
+            items: vec![MountItem::ViewStyle {
+                id: 6,
+                style: style(0.2, 500.0),
+            }],
+        });
+        assert!(surface.wants_immediate_frame());
+        surface.tick();
+        // Waiting out its delay, it draws nothing new: no frames until it
+        // starts, only its time.
+        assert!(!surface.wants_immediate_frame());
+        let now = surface.clock();
+        assert!(surface.deadline(now).unwrap() > now + 0.4);
+        surface.invalid.set(false);
+        surface.tick();
+        assert!(!surface.invalidated());
+        assert!(!surface.wants_immediate_frame());
+        // A change without a delay meanwhile runs at once.
+        surface.apply(&MountBatch {
+            items: vec![MountItem::ViewStyle {
+                id: 6,
+                style: style(0.6, 0.0),
+            }],
+        });
+        assert!(surface.wants_immediate_frame());
+    }
+
+    /// `surface` runs a looping animation (`frame_rate` as it asks).
+    fn loop_animation(surface: &Rc<Surface>, frame_rate: Option<f32>) {
+        use nsh_core::animation::{AnimationOp, Composite, Driver, Easing};
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Animation(AnimationOp::CreateValue {
+                    node: 9,
+                    value: 0.0,
+                }),
+                MountItem::Animation(AnimationOp::StartComposite {
+                    animation: 9,
+                    key: 9,
+                    spec: Composite::Loop {
+                        child: Box::new(Composite::Run {
+                            node: 9,
+                            driver: Driver::Timing {
+                                to: 360.0,
+                                duration_ms: 900.0,
+                                easing: Easing::Linear,
+                                delay_ms: 0.0,
+                                frame_rate,
+                            },
+                        }),
+                        iterations: None,
+                        reset: true,
+                    },
+                }),
+            ],
+        });
+    }
+
+    #[test]
+    fn an_engine_message_draws_no_frame_for_a_paced_animation() {
+        let surface = Surface::new(nsh_engine::Environment::default());
+        loop_animation(&surface, None);
+        surface.invalid.set(false);
+        // Something the engine sends that changes nothing drawn: the
+        // looping animation's next frame is the pacer's, not this.
+        sent(&surface, vec![Message::Handled(1)]);
+        surface.drain();
+        assert!(!surface.invalidated());
+    }
+
+    #[test]
+    fn paced_frames_keep_their_cadence() {
+        let surface = Surface::new(nsh_engine::Environment::default());
+        loop_animation(&surface, None);
+        let period = paced_period(PACED_HZ);
+        // One more microsecond than a 30th of a second: a loop skipping
+        // frames closer than `1000 / 30` ms never skips one.
+        assert_eq!(period, 0.033334);
+        assert!(period * 1000.0 >= 1000.0 / 30.0);
+
+        // The timer fired late: the next is still a whole number of periods
+        // after the last, not a period after it fired.
+        let before = surface.clock();
+        let last = before - 2.5 * period;
+        surface.pacer_last.set(Some(last));
+        assert!(!surface.frame_drawn());
+        let armed = surface.pacer_armed.get().unwrap();
+        let periods = (armed - last) / period;
+        assert!((periods - periods.round()).abs() < 1e-9, "{periods}");
+        assert!(armed > before && armed - period <= surface.clock());
+
+        // Hidden, none is armed.
+        surface.pacer_armed.set(None);
+        surface.window_hidden.set(true);
+        surface.ensure_ticking();
+        assert_eq!(surface.pacer_armed.get(), None);
+    }
+
+    #[test]
+    fn an_endless_animation_asking_for_the_displays_rate_gets_it() {
+        let surface = Surface::new(nsh_engine::Environment::default());
+        loop_animation(&surface, Some(120.0));
+        assert!(surface.wants_immediate_frame());
+        assert_eq!(surface.pace(), None);
+
+        let surface = Surface::new(nsh_engine::Environment::default());
+        loop_animation(&surface, Some(DISPLAY_HZ));
+        assert!(surface.wants_immediate_frame());
+
+        let surface = Surface::new(nsh_engine::Environment::default());
+        loop_animation(&surface, Some(20.0));
+        assert!(!surface.wants_immediate_frame());
+        assert_eq!(surface.pace(), Some(0.05));
     }
 }

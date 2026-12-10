@@ -112,6 +112,8 @@ const off = host.on("ping", (d) => say(`ping ${d}`));
 host.on("stop", () => off());
 
 host.call("echo", { n: 1 }).then((v: any) => say(`echo ${v.got.n}`));
+// A blob goes as its text.
+host.call("echo", { text: new Blob(["h\u00e9llo"]) }).then((v: any) => say(`blob ${v.got.text}`));
 host.call("fail").catch((e) => say(`fail ${e instanceof Error} ${e.code} ${e.message}`));
 host.call("missing").catch((e) => say(`missing ${e.code} ${e.message}`));
 host.call("dropped").catch((e) => say(`dropped ${e.code} ${e.message}`));
@@ -162,6 +164,7 @@ fn the_app_and_its_host_talk() {
             "params c-42 object",
             "early 1",
             "echo 1",
+            "blob h\u{e9}llo",
             "fail true ERR_NSH_HOST_ERROR nope",
             "missing ERR_NSH_HOST_ERROR host.call(\"missing\"): the embedding app handles no \"missing\"",
             "dropped ERR_NSH_HOST_ERROR host.call(\"dropped\"): the embedding app did not answer",
@@ -184,6 +187,119 @@ fn the_app_and_its_host_talk() {
     host.send("ping", json!(2)).unwrap();
     let texts = texts_within(&rx, Duration::from_millis(300));
     assert!(texts.iter().all(|t| !t.contains("ping 2")), "{texts:?}");
+    drop(engine);
+}
+
+const LARGE: &str = r#"import { mount, signal, Text } from "nsh";
+import { host } from "nsh";
+
+const log = signal<string[]>([]);
+const say = (s: string) => log.set([...log(), s]);
+host.on("huge", () => say("huge event"));
+host.on("small", (d: any) => say(`small event ${d}`));
+host
+  .call("huge")
+  .then(() => say("huge answered"))
+  .catch((e) => {
+    say(`huge ${e.code} ${e.message}`);
+    host.call("small").then((v: any) => say(`small ${v.length}`));
+  });
+
+mount(() => <Text>{log().join(" | ")}</Text>);
+"#;
+
+/// An answer or an event too large for the app's heap fails alone: the app
+/// stays and its next call is answered. Made into JS values it would run
+/// the heap out, which stops the VM and every app in it.
+#[test]
+fn an_answer_too_large_for_the_app_fails_alone() {
+    let host = HostChannel::new();
+    // A 16 MB heap takes at most 2 MB of JSON at once.
+    let huge = "x".repeat(3 << 20);
+    host.send("huge", json!(huge.clone())).unwrap();
+    host.send("small", json!(1)).unwrap();
+    host.handle("huge", move |call| call.resolve(json!({ "text": huge })));
+    host.handle("small", |call| call.resolve(json!("y".repeat(1 << 20))));
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let config = EngineConfig {
+        viewport: Size::new(px(400.0), px(600.0)),
+        host: host.clone(),
+        limits: nsh_engine::Limits {
+            memory_bytes: 16 << 20,
+            ..nsh_engine::Limits::default()
+        },
+        ..EngineConfig::new(bundle(LARGE))
+    };
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let text = wait_for(
+        &rx,
+        &[
+            "small event 1",
+            "huge ERR_NSH_QUOTA_EXCEEDED host.call(\"huge\"): the embedding app's answer is over the 2 MB one answer may bring into this app",
+            "small 1048576",
+        ],
+    );
+    assert!(!text.contains("huge event"), "{text}");
+    assert!(!text.contains("huge answered"), "{text}");
+    drop(engine);
+}
+
+const BLOB: &str = r#"import { mount, signal, Text } from "nsh";
+import { host } from "nsh";
+
+const log = signal<string[]>([]);
+const say = (s: string) => log.set([...log(), s]);
+host.call("diff").then(async (v: any) => {
+  const blob = v.diff.text;
+  say(`${v.diff.kind} ${blob instanceof Blob} ${blob.type} ${blob.size}`);
+  say(`starts ${await blob.slice(0, 4).text()}`);
+  say(`url ${URL.createObjectURL(blob).startsWith("blob:")}`);
+  say(`rows ${v.rows[1] instanceof Blob} ${await v.rows[1].text()}`);
+});
+
+mount(() => <Text>{log().join(" | ")}</Text>);
+"#;
+
+/// An answer's blobs reach the app as `Blob`s whose bytes stay native: one
+/// past what the heap may take as JSON is answered, and reads as sent.
+#[test]
+fn an_answer_carries_blobs_outside_the_heap() {
+    use nsh_core::host_channel::{HostAnswer, HostBlob};
+    let host = HostChannel::new();
+    host.handle("diff", |call| {
+        let text = format!("@@ {}", "x".repeat(3 << 20));
+        call.answer(HostAnswer {
+            value: json!({ "diff": { "kind": "text", "text": null }, "rows": [0, null] }),
+            blobs: vec![
+                HostBlob {
+                    at: "/diff/text".into(),
+                    bytes: nsh_core::ImageData::new(text.into_bytes()),
+                    mime: "text/x-diff".into(),
+                },
+                HostBlob {
+                    at: "/rows/1".into(),
+                    bytes: nsh_core::ImageData::new(b"one".to_vec()),
+                    mime: "text/plain".into(),
+                },
+            ],
+        })
+    });
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let config = EngineConfig {
+        viewport: Size::new(px(400.0), px(600.0)),
+        host: host.clone(),
+        limits: nsh_engine::Limits {
+            memory_bytes: 16 << 20,
+            ..nsh_engine::Limits::default()
+        },
+        ..EngineConfig::new(bundle(BLOB))
+    };
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let first = format!("text true text/x-diff {}", 3 + (3 << 20));
+    wait_for(
+        &rx,
+        &[first.as_str(), "starts @@ x", "url true", "rows true one"],
+    );
     drop(engine);
 }
 

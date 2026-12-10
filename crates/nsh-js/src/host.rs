@@ -119,6 +119,89 @@ impl Shared {
 pub type TextMeasurer =
     Box<dyn Fn(&nsh_core::canvas::CanvasFont, &str) -> nsh_core::geometry::Points>;
 
+/// Shared dense ID counters for multiple [`Host`] VMs sharing one [`nsh_core::Core`]
+/// on a single engine thread.
+#[derive(Clone, Debug)]
+pub struct SharedIds(Rc<SharedIdsInner>);
+
+#[derive(Debug)]
+struct SharedIdsInner {
+    node: Cell<NodeId>,
+    anim_node: Cell<u32>,
+    animation: Cell<u32>,
+    anim_composite: Cell<u32>,
+    call: Cell<u32>,
+}
+
+impl Default for SharedIds {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedIds {
+    /// Creates fresh counters starting at NSH's standard initial values.
+    pub fn new() -> Self {
+        Self(Rc::new(SharedIdsInner {
+            node: Cell::new(2),
+            anim_node: Cell::new(2),
+            animation: Cell::new(2),
+            anim_composite: Cell::new(2),
+            call: Cell::new(0),
+        }))
+    }
+
+    /// Allocates the next even JS [`NodeId`]; `None` once they are used up.
+    #[inline]
+    pub(crate) fn next_node(&self) -> Option<NodeId> {
+        let id = self.0.node.get();
+        // 0 is never handed out: the counter is parked there once it runs out.
+        if id == 0 {
+            return None;
+        }
+        self.0.node.set(id.checked_add(2).unwrap_or(0));
+        Some(id)
+    }
+
+    /// Sets the next node id (tests: reaching the end of the ids).
+    #[cfg(test)]
+    pub(crate) fn set_next_node(&self, id: NodeId) {
+        self.0.node.set(id);
+    }
+
+    /// Allocates the next even JS animation graph node id.
+    #[inline]
+    pub(crate) fn next_anim_node(&self) -> u32 {
+        let id = self.0.anim_node.get();
+        self.0.anim_node.set(id + 2);
+        id
+    }
+
+    /// Allocates the next even JS animation request id.
+    #[inline]
+    pub(crate) fn next_animation(&self) -> u32 {
+        let id = self.0.animation.get();
+        self.0.animation.set(id + 2);
+        id
+    }
+
+    /// Allocates the next even JS composite animation key.
+    #[inline]
+    pub(crate) fn next_anim_composite(&self) -> u32 {
+        let id = self.0.anim_composite.get();
+        self.0.anim_composite.set(id + 2);
+        id
+    }
+
+    /// Allocates the next non-zero call id for async Rust/core replies.
+    #[inline]
+    pub(crate) fn next_call(&self) -> u32 {
+        let n = self.0.call.get().wrapping_add(1).max(1);
+        self.0.call.set(n);
+        n
+    }
+}
+
 /// Lays one line of `text` in `font` out: the font's ascent and descent on
 /// it, in points.
 pub type LineExtentMeasurer = Box<
@@ -140,6 +223,9 @@ pub struct Host {
     on_error: Option<ErrorHandler>,
     on_rejection: Option<ErrorHandler>,
     budget: Budget,
+    /// Stop the VM permanently when a load/call budget is exceeded (used for
+    /// sandboxed plugin VMs sharing an engine thread).
+    stop_on_budget_trip: bool,
     evaluations: RefCell<Vec<Persistent<Promise<'static>>>>,
     entry_depth: Cell<usize>,
     coverage: RefCell<Option<crate::CoverageSink>>,
@@ -165,6 +251,14 @@ pub struct HostOptions {
     /// resolve against: the page's on the web. `None` (native hosts):
     /// they are invalid, as there is no document they belong to.
     pub base_url: Option<String>,
+    /// Shared ID allocator when multiple VMs share a single [`nsh_core::Core`].
+    pub shared_ids: Option<SharedIds>,
+    /// Runs as a guest plugin VM: mounts into named slots via `mountSlot`
+    /// instead of owning `ROOT_ID`.
+    pub guest: bool,
+    /// Permanently stops the VM as soon as a call or load exceeds its CPU
+    /// budget, preventing repeated stalls on a shared engine thread.
+    pub stop_on_budget_trip: bool,
 }
 
 impl Host {
@@ -203,8 +297,18 @@ impl Host {
                     .track(&cx, promise, reason, handled);
             },
         ))));
+        let shared_ids = options.shared_ids.unwrap_or_default();
+        let guest = options.guest;
+        let stop_on_budget_trip = options.stop_on_budget_trip;
         cx.with(|cx| {
-            crate::state::install(&cx, shared.clone(), &options.ui_sets, options.posts.clone());
+            crate::state::install(
+                &cx,
+                shared.clone(),
+                &options.ui_sets,
+                options.posts.clone(),
+                shared_ids,
+                guest,
+            );
             web::web(cx.as_raw().as_ptr()).base_url = options
                 .base_url
                 .as_deref()
@@ -228,6 +332,7 @@ impl Host {
             on_error: None,
             on_rejection: None,
             budget,
+            stop_on_budget_trip,
             evaluations: RefCell::new(Vec::new()),
             entry_depth: Cell::new(0),
             coverage: RefCell::new(None),
@@ -280,6 +385,13 @@ impl Host {
         if self.exhausted.load(Ordering::Relaxed) && self.shared.fatal.borrow().is_none() {
             self.uncaught(&JsError::new("out of memory".to_owned()));
         }
+        if self.stop_on_budget_trip
+            && self.budget.is_tripped()
+            && self.shared.fatal.borrow().is_none()
+            && let Some(trip) = self.budget.take_trip()
+        {
+            self.shared.stop(trip);
+        }
         self.entry_depth.set(self.entry_depth.get() - 1);
         if self.entry_depth.get() == 0 && self.fatal().is_some() {
             self.stop_work();
@@ -324,6 +436,9 @@ impl Host {
     /// memory get a message saying so (exhausted memory also stops the VM).
     fn classify(&self, mut err: JsError) -> JsError {
         if let Some(trip) = self.budget.take_trip() {
+            if self.stop_on_budget_trip {
+                self.shared.stop(trip.clone());
+            }
             err.message = format!("{trip}\n{}", err.message);
         } else if self.exhausted.load(Ordering::Relaxed) {
             let reason = format!(
@@ -842,7 +957,7 @@ impl Host {
 
     /// Settles call `id` (`host.call`) with the embedding app's answer, or
     /// rejects it with the message.
-    pub fn host_reply(&self, id: u64, result: Result<nsh_core::JsonValue, String>) {
+    pub fn host_reply(&self, id: u64, result: Result<nsh_core::host_channel::HostAnswer, String>) {
         if !self.cx.is_live() {
             return;
         }
@@ -1235,9 +1350,10 @@ impl Host {
     }
 
     /// Runs the `requestAnimationFrame` callbacks queued so far, with the
-    /// current `performance.now()`. Callbacks requested meanwhile wait for
-    /// the next frame.
-    pub fn run_frame(&self) {
+    /// frame's time `at` on `performance.now()`'s scale, as a browser gives
+    /// them its frame's time. Callbacks requested meanwhile wait for the
+    /// next frame.
+    pub fn run_frame(&self, at: Instant) {
         self.guarded(Phase::Call, || {
             let callbacks = std::mem::take(&mut *self.shared.frames.borrow_mut());
             if callbacks.is_empty() {
@@ -1249,6 +1365,12 @@ impl Host {
                     performance.get::<_, Function>("now")?.call(())
                 })()
                 .unwrap_or(0.0);
+                // `at` on `performance.now()`'s scale (the engine's own on a
+                // manual clock, QuickJS' else): as long before now as it was.
+                let clock = nsh_core::time::now();
+                let before = clock.saturating_duration_since(at).as_secs_f64()
+                    - at.saturating_duration_since(clock).as_secs_f64();
+                let now = now - before * 1000.0;
                 for (_, callback) in callbacks {
                     let result = callback.restore(&cx).and_then(|f| f.call::<_, ()>((now,)));
                     self.report(&cx, result);
@@ -1932,11 +2054,15 @@ declare function If(props: {
  * follow the row); rows are kept by `key` (default: the item; objects by
  * identity, other values by value). `key="index"` keeps rows by position:
  * a changed item updates its row's `item()` instead of making a new row
- * (a list of strings streamed in, edited in place). A global. */
-declare function Each<T>(props: {
-  of: readonly T[] | null | undefined;
-  key?: "index" | ((item: T, index: number) => unknown);
-  children: (item: () => T, index: () => number) => import("./types").JSX.Element;
+ * (a list of strings streamed in, edited in place). A global.
+ *
+ * Generic over the whole array, not the item: an `of` typed `any` (data from
+ * the host, JSON) gives `any` items, as it would in a `for … of`; inferring an
+ * item type from `any` gives `unknown`. */
+declare function Each<A extends readonly unknown[]>(props: {
+  of: A | null | undefined;
+  key?: "index" | ((item: A[number], index: number) => unknown);
+  children: (item: () => A[number], index: () => number) => import("./types").JSX.Element;
 }): import("./types").JSX.Element;
 
 declare class DOMException extends Error {
@@ -2472,7 +2598,7 @@ const report = (v) => text(String(v));
         host.run_jobs();
         host.run_system();
         host.run_posted();
-        host.run_frame();
+        host.run_frame(nsh_core::time::now());
         host.collect_garbage();
         host.set_stop_flag(Arc::new(AtomicBool::new(false)));
         host.take_chunk_requests(&mut Vec::new());
@@ -3722,7 +3848,7 @@ const report = (v) => text(String(v));
             "#,
         )
         .unwrap();
-        host.run_frame();
+        host.run_frame(nsh_core::time::now());
         while let Some(next) = host.next_timer() {
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
             host.run_timers(Instant::now());
@@ -3916,6 +4042,35 @@ const report = (v) => text(String(v));
                 .is_err()
         );
         assert!(ops(&host).is_empty());
+    }
+
+    #[test]
+    fn running_out_of_memory_says_where() {
+        let mut host = sandboxed(Limits {
+            memory_bytes: 16 << 20,
+            ..Limits::default()
+        });
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let seen = errors.clone();
+        host.set_error_handler(Box::new(move |e| seen.borrow_mut().push(e.message.clone())));
+        host.eval_source(
+            r#"const keep = [];
+            function grow() {
+                for (;;) keep.push({ n: keep.length });
+            }
+            setTimeout(function tick() { grow(); }, 0);"#,
+        )
+        .unwrap();
+        host.run_timers(Instant::now() + Duration::from_millis(1));
+        let errors = errors.borrow().clone();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        // The stack of where it ran out, past the heap's limit.
+        assert!(
+            errors[0].contains("at grow") && errors[0].contains("at tick"),
+            "{}",
+            errors[0]
+        );
+        assert!(host.fatal().is_some());
     }
 
     #[test]

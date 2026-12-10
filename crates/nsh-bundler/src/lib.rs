@@ -69,7 +69,7 @@ pub fn compile_module(
         &modules,
         None,
     )
-    .map_err(|e| compile::strip_ansi(&e))?;
+    .map_err(|e| compile::strip_ansi(&e.report))?;
     for d in &compiled.destructured {
         log::warn!(target: "nsh::build", "{name}:{}:{}: {}", d.line, d.column, d.message());
     }
