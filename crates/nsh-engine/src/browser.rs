@@ -126,7 +126,7 @@ pub trait Host {
     /// Deliver an embedding host event.
     fn host_event(&self, name: &str, data: nsh_core::JsonValue);
     /// Complete an embedding host call.
-    fn host_reply(&self, id: u64, result: Result<nsh_core::JsonValue, String>);
+    fn host_reply(&self, id: u64, result: Result<nsh_core::host_channel::HostAnswer, String>);
     /// When the earliest timer the host keeps on the engine's clock is
     /// due. A host whose timers run in the browser's event loop keeps none.
     fn next_timer(&self) -> Option<Instant> {
@@ -307,7 +307,11 @@ impl Script {
     pub(crate) fn host_event(&self, name: &str, data: nsh_core::JsonValue) {
         self.0.host_event(name, data);
     }
-    pub(crate) fn host_reply(&self, id: u64, result: Result<nsh_core::JsonValue, String>) {
+    pub(crate) fn host_reply(
+        &self,
+        id: u64,
+        result: Result<nsh_core::host_channel::HostAnswer, String>,
+    ) {
         self.0.host_reply(id, result);
     }
     pub(crate) fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
@@ -334,7 +338,9 @@ impl Script {
     pub(crate) fn wants_frame(&self) -> bool {
         self.0.wants_frame()
     }
-    pub(crate) fn run_frame(&self) {
+    /// A browser host's callbacks run on the browser's own frames, with
+    /// their time.
+    pub(crate) fn run_frame(&self, _: Instant) {
         self.0.run_frame();
     }
     pub(crate) fn set_environment(&self, value: &Environment) {

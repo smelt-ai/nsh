@@ -2373,6 +2373,62 @@ fn colors_drawn_from_the_text_keep_its_typesetting() {
 }
 
 #[test]
+fn inline_text_span_opacity_scales_color_without_relayout() {
+    let mut c = three_words(true, Vec::new());
+    c.apply(style_op(10, &[("color", StyleValue::Str("#ffffff"))]))
+        .unwrap();
+    c.apply(style_op(14, &[("opacity", StyleValue::Number(0.5))]))
+        .unwrap();
+    // Nested child span inside span 14 overrides color to pure red; outer 0.5 opacity still applies.
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 20,
+                tag: Tag::Text,
+            },
+            style_op(20, &[("color", StyleValue::Str("#ff0000"))]),
+            Op::CreateText {
+                id: 21,
+                text: "!".into(),
+            },
+            Op::Insert {
+                parent: 20,
+                child: 21,
+                before: None,
+            },
+            Op::Insert {
+                parent: 14,
+                child: 20,
+                before: None,
+            },
+        ],
+    );
+    let (text, first, _) = mounted_words(&c.commit().unwrap()).expect("mounted");
+    assert_eq!(text.spans[1].style.color, Color(0xffff_ff80));
+    assert_eq!(text.spans[2].style.color, Color(0xff00_0080));
+    let before = engine_counts(&c);
+
+    for (opacity, expected_white, expected_red) in [
+        (0.0_f32, Color(0xffff_ff00), Color(0xff00_0000)),
+        (1.0_f32, Color(0xffff_ffff), Color(0xff00_00ff)),
+    ] {
+        c.apply(style_op(14, &[("opacity", StyleValue::Number(opacity))]))
+            .unwrap();
+        let batch = c.commit().unwrap();
+        assert_eq!(batch.items.len(), 1, "only the text: {:?}", batch.items);
+        let (text, layout, _) = mounted_words(&batch).expect("the new text mounted");
+        assert!(
+            Arc::ptr_eq(&layout.0, &first.0),
+            "opacity update must keep layout"
+        );
+        assert_eq!(engine_counts(&c), before, "must not re-typeset or relayout");
+        assert!(text.spans.iter().any(|s| s.style.color == expected_white));
+        assert!(text.spans.iter().any(|s| s.style.color == expected_red));
+    }
+}
+
+#[test]
 fn hidden_words_drawn_from_the_text_keep_its_typesetting() {
     let visibility = |id, v| style_op(id, &[("visibility", StyleValue::Str(v))]);
     // The last two words are queued: hidden, in their place in the lines.
@@ -7806,6 +7862,221 @@ fn layout_animation_leads_the_batch() {
         "{:?}",
         batch.items
     );
+}
+
+/// What each animated item of `batch` (a frame, an insertion, a removal)
+/// animates with: `(item, node, the layout animation before it)`.
+fn animated_items(batch: &MountBatch) -> Vec<(&'static str, NodeId, crate::LayoutAnimation)> {
+    let mut current = crate::LayoutAnimation::default();
+    let mut out = Vec::new();
+    for item in &batch.items {
+        match *item {
+            MountItem::LayoutAnimation(a) => current = a,
+            MountItem::Frame { id, .. } => out.push(("frame", id, current)),
+            MountItem::Insert { child, .. } => out.push(("insert", child, current)),
+            MountItem::Remove { id } => out.push(("remove", id, current)),
+            MountItem::Delete { id } => out.push(("delete", id, current)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A plugin's `LayoutAnimation.configureNext` (a guest's layout animation
+/// at the root) animates its own views, their frames, insertions and
+/// removals; the other tenants' views change at once.
+#[test]
+fn a_guest_layout_animation_animates_its_own_views() {
+    let mut c = core();
+    let shell = |c: &mut Core<FakeEngine>, op| c.apply_as(SHELL_TENANT, op).unwrap();
+    let guest = |c: &mut Core<FakeEngine>, op| c.apply_as(1, op).unwrap();
+    // The shell's slot (2) and a view after it (4).
+    for id in [2, 4] {
+        shell(&mut c, Op::Create { id, tag: Tag::View });
+        shell(
+            &mut c,
+            style_op(id, &[("height", StyleValue::Number(40.0))]),
+        );
+        shell(
+            &mut c,
+            Op::Insert {
+                parent: 1,
+                child: id,
+                before: None,
+            },
+        );
+    }
+    shell(
+        &mut c,
+        Op::SetProp {
+            id: 2,
+            prop: Prop::SlotTarget(Some("p".into())),
+        },
+    );
+    // The plugin's view (6) in the slot, with 8 and 10 in it.
+    guest(
+        &mut c,
+        Op::Create {
+            id: 6,
+            tag: Tag::View,
+        },
+    );
+    guest(
+        &mut c,
+        Op::AttachSlot {
+            name: "p".into(),
+            child: 6,
+        },
+    );
+    for id in [8, 10] {
+        guest(&mut c, Op::Create { id, tag: Tag::View });
+        guest(
+            &mut c,
+            style_op(id, &[("height", StyleValue::Number(10.0))]),
+        );
+        guest(
+            &mut c,
+            Op::Insert {
+                parent: 6,
+                child: id,
+                before: None,
+            },
+        );
+    }
+    c.commit().unwrap();
+
+    guest(
+        &mut c,
+        Op::Command {
+            id: ROOT_ID,
+            command: Command::LayoutAnimation(crate::LayoutAnimation::EASE_IN_EASE_OUT),
+        },
+    );
+    guest(&mut c, style_op(8, &[("height", StyleValue::Number(20.0))]));
+    guest(
+        &mut c,
+        Op::Remove {
+            parent: 6,
+            child: 10,
+        },
+    );
+    guest(
+        &mut c,
+        Op::Create {
+            id: 12,
+            tag: Tag::View,
+        },
+    );
+    guest(
+        &mut c,
+        Op::Insert {
+            parent: 6,
+            child: 12,
+            before: None,
+        },
+    );
+    guest(&mut c, Op::Release { id: 10 });
+    shell(&mut c, style_op(4, &[("height", StyleValue::Number(60.0))]));
+    let batch = c.commit().unwrap();
+    let items = animated_items(&batch);
+    let with = |kind: &str, id: NodeId| {
+        items
+            .iter()
+            .find(|i| i.0 == kind && i.1 == id)
+            .unwrap_or_else(|| panic!("no {kind} of {id}: {items:?}"))
+            .2
+    };
+    let ease = crate::LayoutAnimation::EASE_IN_EASE_OUT;
+    assert_eq!(with("frame", 8), ease);
+    assert_eq!(with("insert", 12), ease);
+    assert_eq!(with("remove", 10), ease);
+    assert_eq!(with("delete", 10), ease);
+    assert_eq!(with("frame", 4), crate::LayoutAnimation::default());
+}
+
+/// The shell's layout animation at the root animates every view, the
+/// plugins' too.
+#[test]
+fn the_shell_layout_animation_animates_every_view() {
+    let mut c = core();
+    let shell = |c: &mut Core<FakeEngine>, op| c.apply_as(SHELL_TENANT, op).unwrap();
+    let guest = |c: &mut Core<FakeEngine>, op| c.apply_as(1, op).unwrap();
+    shell(
+        &mut c,
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+    );
+    shell(
+        &mut c,
+        Op::Insert {
+            parent: 1,
+            child: 2,
+            before: None,
+        },
+    );
+    shell(
+        &mut c,
+        Op::SetProp {
+            id: 2,
+            prop: Prop::SlotTarget(Some("p".into())),
+        },
+    );
+    guest(
+        &mut c,
+        Op::Create {
+            id: 6,
+            tag: Tag::View,
+        },
+    );
+    guest(
+        &mut c,
+        Op::AttachSlot {
+            name: "p".into(),
+            child: 6,
+        },
+    );
+    c.commit().unwrap();
+
+    let spring = crate::LayoutAnimation::SPRING;
+    // A plugin's in the same commit gives way to the shell's.
+    guest(
+        &mut c,
+        Op::Command {
+            id: ROOT_ID,
+            command: Command::LayoutAnimation(crate::LayoutAnimation::EASE_IN_EASE_OUT),
+        },
+    );
+    shell(
+        &mut c,
+        Op::Command {
+            id: ROOT_ID,
+            command: Command::LayoutAnimation(spring),
+        },
+    );
+    guest(&mut c, style_op(6, &[("height", StyleValue::Number(20.0))]));
+    shell(
+        &mut c,
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+    );
+    shell(
+        &mut c,
+        Op::Insert {
+            parent: 1,
+            child: 4,
+            before: None,
+        },
+    );
+    let batch = c.commit().unwrap();
+    let items = animated_items(&batch);
+    for (kind, id) in [("frame", 6), ("insert", 4)] {
+        let item = items.iter().find(|i| i.0 == kind && i.1 == id);
+        assert_eq!(item.map(|i| i.2), Some(spring), "{kind} of {id}: {items:?}");
+    }
 }
 
 /// A region (2) over a view after it (4) and a fixed board (6) whose row
@@ -44144,6 +44415,66 @@ fn a_tooltip_shows_at_once_after_the_pointer_left_one_it_showed() {
         tooltip_shown(&c, inner),
         "while one the pointer showed is up"
     );
+    assert!(!tooltip_shown(&c, 2), "one at a time: the inner one");
+}
+
+#[test]
+fn the_pointer_shows_the_innermost_tooltip_only() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = toolbar_core(&[2]);
+    let inner = 20;
+    add(
+        &mut c,
+        inner,
+        Tag::View,
+        2,
+        &[("height", StyleValue::Number(10.0))],
+    );
+    give_tooltip(&mut c, 2, 4, "Row");
+    give_tooltip(&mut c, inner, 22, "Avatar");
+    c.commit();
+    let mouse = EventPayload::Mouse(crate::MouseEvent::default());
+    let wait = |c: &mut Core<FakeEngine>, ms: u64| {
+        clock.advance_to(crate::time::now() + std::time::Duration::from_millis(ms));
+        c.run_component_tasks();
+        c.commit();
+    };
+    // Straight onto the inner anchor: both wait, only the inner one shows.
+    c.component_event(2, EventKind::MouseEnter, &mouse);
+    c.component_event(inner, EventKind::MouseEnter, &mouse);
+    wait(&mut c, 500);
+    assert!(tooltip_shown(&c, inner));
+    assert!(!tooltip_shown(&c, 2), "covered by the inner one");
+    // Back onto the outer anchor (still on it): its tooltip shows at once.
+    c.component_event(inner, EventKind::MouseLeave, &mouse);
+    c.commit();
+    assert!(!tooltip_shown(&c, inner));
+    assert!(tooltip_shown(&c, 2), "the pointer is still on it");
+    // Onto the inner one again: it shows at once, the outer one hides.
+    c.component_event(inner, EventKind::MouseEnter, &mouse);
+    c.commit();
+    assert!(tooltip_shown(&c, inner));
+    assert!(!tooltip_shown(&c, 2));
+    // Off both: none.
+    c.component_event(inner, EventKind::MouseLeave, &mouse);
+    c.component_event(2, EventKind::MouseLeave, &mouse);
+    c.commit();
+    assert!(!tooltip_shown(&c, inner));
+    assert!(!tooltip_shown(&c, 2));
+    // Onto the inner one before the outer one's delay is over, then back
+    // off it before its own: the outer one waits its delay from there.
+    wait(&mut c, 300);
+    c.component_event(2, EventKind::MouseEnter, &mouse);
+    wait(&mut c, 200);
+    c.component_event(inner, EventKind::MouseEnter, &mouse);
+    wait(&mut c, 300);
+    assert!(!tooltip_shown(&c, 2), "covered when its delay ended");
+    assert!(!tooltip_shown(&c, inner));
+    c.component_event(inner, EventKind::MouseLeave, &mouse);
+    wait(&mut c, 499);
+    assert!(!tooltip_shown(&c, 2));
+    wait(&mut c, 1);
     assert!(tooltip_shown(&c, 2));
 }
 
@@ -66515,7 +66846,8 @@ fn node_record_sizes() {
     // #1345: the per-node records the core keeps for every node.
     let node = std::mem::size_of::<super::Node>();
     eprintln!("Node {node} B");
-    assert!(node <= 320, "Node grew to {node} bytes");
+    // Smelt fork adds `Node::tenant: TenantId` (+8 B alignment over upstream's 320 B cap).
+    assert!(node <= 328, "Node grew to {node} bytes");
 }
 
 #[test]

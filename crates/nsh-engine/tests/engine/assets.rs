@@ -520,7 +520,7 @@ fn js_reads_the_files_the_app_ships_with_fetch() {
         Bundle::bytecode(nsh_js::compile_bytecode(&bundle.code, false).unwrap())
     });
     let read = Arc::new(Mutex::new(Vec::new()));
-    let (_engine, rx) = start(app, Some(Arc::new(LocaleAssets(read.clone()))), None);
+    let (engine, rx) = start(app, Some(Arc::new(LocaleAssets(read.clone()))), None);
     let expected = concat!(
         r#"200 17 application/json asset:/@app/locales/en.json {"hello":"Hello"}; "#,
         r#"200 17 application/json asset:/@app/locales/en.json?v=2 {"hello":"Hello"}; "#,
@@ -528,6 +528,11 @@ fn js_reads_the_files_the_app_ships_with_fetch() {
     );
     let texts = until(&rx, expected);
     assert_eq!(texts.last().map(String::as_str), Some(expected));
+    let (tx, done) = crossbeam_channel::bounded(1);
+    engine.control().flush(move |idle| {
+        let _ = tx.send(idle);
+    });
+    assert!(done.recv_timeout(Duration::from_secs(5)).unwrap());
     let read = read.lock().unwrap();
     assert_eq!(read.len(), 3);
     assert_eq!(

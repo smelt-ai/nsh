@@ -284,6 +284,7 @@ events! {
     BackProgress = "onBackProgress" as "": "A step of the system's back gesture that no modal takes, while the app listens (root only; Android 14 and later; payload: [`BackProgressEvent::payload`], `phase`, `progress` and `edge`).",
     FloatingCursor = "onFloatingCursor" as "": "The keyboard's trackpad (UIKit's floating cursor: the space bar held, two fingers on an iPad's keyboard) started, moved or ended on an input that listens, and leaves the input's own caret where it is: a Rust component that draws the caret itself, such as `RichEditor`, moves it (iOS 17 and later; payload: `phase`, `\"start\"`, `\"move\"` or `\"end\"`; `position`, but at the end, the trackpad's point in the input, which moves as the finger does).",
     Ready = "onReady": "A shader fill or effect drew its first frame for the current source (no payload; reported by the backend, once per source).",
+    CanvasShown = "onCanvasShown" as "": "A canvas came into the viewports of the scroll views around it or left them, or its view was made or held back as they scrolled (payload: [`PayloadValue::Bool`], whether it shows; raised by the core for canvases listening, `core/shown.rs`). `<Canvas>` runs `draw` only while it shows.",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -3957,6 +3958,10 @@ pub enum Prop {
     /// `watchScroll`.
     #[prop(js = "nativeID")]
     NativeId(Option<Box<str>>),
+    /// `slotTarget`: names a container view that guest plugin VMs may mount
+    /// isolated subtrees into (`mountSlot(name, ...)`).
+    #[prop(js = "slotTarget")]
+    SlotTarget(Option<Box<str>>),
     /// The highlight of an input's or a selectable text's selection (Rust
     /// components; TS sets the `selectionColor` style key or
     /// `selection:bg-*`).
@@ -4560,6 +4565,19 @@ pub enum Op {
     /// posted during a synchronous call ([`crate::element::RustCall`]). Never
     /// reaches a platform.
     Rust(crate::element::RustOp),
+    /// Attaches guest wrapper node `child` into the view carrying
+    /// `slotTarget = name` (or queues it until such a view mounts).
+    AttachSlot {
+        /// Named target declared via `slotTarget`.
+        name: Arc<str>,
+        /// Wrapper view owned by the mounting tenant.
+        child: NodeId,
+    },
+    /// Detaches and unregisters guest slot wrapper node `child`.
+    DetachSlot {
+        /// Wrapper view previously passed to [`Op::AttachSlot`].
+        child: NodeId,
+    },
 }
 
 #[cfg(test)]

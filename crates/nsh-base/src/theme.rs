@@ -287,6 +287,15 @@ impl Theme {
         self.edit(|t| t.set_font(name, family));
     }
 
+    /// Sets the shadow named `name` ([`Tokens::set_shadow`]: `shadow-card`,
+    /// CSS `box-shadow` layers per appearance). `false`, changing nothing,
+    /// when it is none.
+    pub fn set_shadow(&mut self, name: &str, light: &str, dark: &str) -> bool {
+        let mut set = false;
+        self.edit(|t| set = t.set_shadow(name, light, dark));
+        set
+    }
+
     /// Its design tokens.
     pub fn tokens(&self) -> &Tokens {
         &self.tokens
@@ -883,14 +892,16 @@ fn apply_onto(
 /// `light`'s in the light one (and the dark one when `dark` leaves them
 /// out), `dark`'s in the dark one. Colors and numbers may name other tokens
 /// (`var(--ring)`, in `color-mix()` and `calc()` too): the file's or the one
-/// under it. Values of no kind a token has (shadows, letter spacing) are left
-/// out, as they are of no Tailwind utility NSH draws with a token. A value
-/// written as a color, `var()`, or `calc()` that cannot be read is left out,
-/// and one that is no color where the other appearance has a color gives way
-/// to that color; both are listed in `ignored`. A color naming others, or an
-/// override's given in `dark` only, keeps how it was written
-/// ([`Tokens::set_color_source`]), so it follows the tokens laid over or
-/// under these, per appearance.
+/// under it. A `shadow-*` whose values are `box-shadow`s is a shadow
+/// (Tailwind 4's `--shadow-*`); one that is not (`shadow-color`,
+/// `shadow-blur`) is read as any other. Values of no kind a token has
+/// (letter spacing) are left out, as they are of no Tailwind utility NSH
+/// draws with a token. A value written as a color, `var()`, or `calc()` that
+/// cannot be read is left out, and one that is no color where the other
+/// appearance has a color gives way to that color; both are listed in
+/// `ignored`. A color naming others, or an override's given in `dark` only,
+/// keeps how it was written ([`Tokens::set_color_source`]), so it follows
+/// the tokens laid over or under these, per appearance.
 fn apply_css_vars(
     tokens: &mut Tokens,
     base: &Tokens,
@@ -933,6 +944,12 @@ fn apply_css_vars(
     names.sort();
     names.dedup();
     for name in names {
+        if name.starts_with("shadow-")
+            && let Some(value) = dark_vars.get(name).or_else(|| light_vars.get(name))
+            && tokens.set_shadow(name, light_vars.get(name).unwrap_or(value), value)
+        {
+            continue;
+        }
         if name.starts_with("font-") {
             if let Some(family) = dark_vars.get(name).and_then(|v| font_family(v)) {
                 tokens.set_font(name, family);
@@ -1376,6 +1393,36 @@ mod tests {
             assert!(ignored.is_empty(), "{value}: {ignored:?}");
             assert_eq!(theme.tokens().get("shadow-sm"), None);
         }
+    }
+
+    #[test]
+    fn box_shadows_named_shadow_are_shadows_per_appearance() {
+        let (theme, ignored) = Theme::from_json_lenient(
+            r##"{ "cssVars": {
+                "theme": { "shadow-blur": "3px" },
+                "light": { "shadow-card": "0 1px 2px #0000001a", "shadow-color": "#000000" },
+                "dark": { "shadow-card": "0 1px 2px #00000066" }
+            } }"##,
+        )
+        .unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        let card = theme.tokens().shadow("shadow-card").unwrap();
+        assert_eq!(
+            (&*card.light, &*card.dark),
+            ("0 1px 2px #0000001a", "0 1px 2px #00000066")
+        );
+        // Tweakcn's parts of a shadow stay what they were.
+        assert_eq!(theme.number("shadow-blur"), Some(3.0));
+        assert!(theme.color("shadow-color").is_some());
+        assert!(theme.tokens().shadow("shadow-color").is_none());
+        let mut set = Theme::default();
+        assert!(set.set_shadow(
+            "shadow-floating",
+            "0 4px 12px #0000001f",
+            "0 4px 12px #00000066"
+        ));
+        assert!(!set.set_shadow("shadow-floating", "#000", "#000"));
+        assert!(set.tokens().shadow("shadow-floating").is_some());
     }
 
     #[test]

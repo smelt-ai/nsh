@@ -125,6 +125,31 @@ pub(crate) enum Instrumentation<'a> {
     },
 }
 
+/// A module that does not compile.
+#[derive(Debug)]
+pub(crate) struct CompileError {
+    /// What is wrong, on one line.
+    #[cfg_attr(not(feature = "bundle"), expect(dead_code))]
+    pub(crate) message: String,
+    /// The message with its code frame.
+    pub(crate) report: String,
+}
+
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.report)
+    }
+}
+
+impl CompileError {
+    pub(crate) fn new(error: oxc::diagnostics::OxcDiagnostic, source: &str) -> Self {
+        Self {
+            message: error.to_string(),
+            report: error.render_with_source_code(source.to_owned()),
+        }
+    }
+}
+
 /// TSX -> JS with nsh's JSX compiler ([`crate::jsx`]), TypeScript removed
 /// in the same pass; `prologue` runs first. With `meta_path` (the module's
 /// path in the app) its `import.meta.url` is its own. Errors are rendered
@@ -143,7 +168,7 @@ pub(crate) fn compile_native(
     #[cfg_attr(not(feature = "bundle"), expect(unused_variables))] classes: Option<
         &nsh_core::tailwind::Theme,
     >,
-) -> Result<Compiled, String> {
+) -> Result<Compiled, CompileError> {
     let allocator = Allocator::default();
     let parser = Parser::new(&allocator, source, source_type);
     #[cfg(feature = "bundle")]
@@ -163,7 +188,7 @@ pub(crate) fn compile_native(
     };
     let parsed = parser.parse();
     if let Some(err) = parsed.diagnostics.into_iter().next() {
-        return Err(err.render_with_source_code(source.to_owned()));
+        return Err(CompileError::new(err, source));
     }
     let mut program = parsed.program;
     let destructured = crate::props::check(&program, source);
@@ -196,7 +221,7 @@ pub(crate) fn compile_native(
     let ret =
         Transformer::new(&allocator, path, &options).build_with_scoping(scoping, &mut program);
     if let Some(err) = ret.diagnostics.into_iter().next() {
-        return Err(err.render_with_source_code(source.to_owned()));
+        return Err(CompileError::new(err, source));
     }
     match instrumentation {
         Instrumentation::Build { hot_key: None } => {}
@@ -233,7 +258,7 @@ pub(crate) fn compile_native(
         .semantic
         .into_scoping();
     if let Some(err) = check_named_imports(&program, &scoping, modules) {
-        return Err(err.render_with_source_code(source.to_owned()));
+        return Err(CompileError::new(err, source));
     }
     // Plain JS keeps imports that may be present for their side effects.
     if source_type.is_typescript() || source_type.is_jsx() {

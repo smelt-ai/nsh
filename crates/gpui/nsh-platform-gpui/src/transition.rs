@@ -84,14 +84,18 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
     let live = s.live.get_or_insert_with(Box::default);
     f(live);
     if live.ticking() {
-        // The tick drops it once idle.
+        // The tick drops it once idle; it may wait out a delay, and what
+        // changed may not.
+        drop(s);
+        surface.wake_frame_clients();
     } else if live.idle() {
         s.live = None;
     } else {
         live.set_ticking(true);
         drop(s);
         let view = view.clone();
-        surface.on_frame(move |surface, now| tick(surface, &view, now * 1000.0));
+        let mut rested = false;
+        surface.on_frame(move |surface, now| tick(surface, &view, now * 1000.0, &mut rested));
     }
 }
 
@@ -229,9 +233,10 @@ fn ancestor_dying(view: &NshView) -> bool {
 }
 
 /// One frame of `view`'s animations at `now` (ms): what it has left, its
-/// next end in seconds ([`Live::deadline`]); done once nothing is left to
-/// animate (the frame client is dropped).
-fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
+/// next end in seconds ([`Live::deadline`]), or when its delays end
+/// ([`Live::rests_until`]); done once nothing is left to animate (the frame
+/// client is dropped). `rested`: the last step waited out the delays.
+fn tick(surface: &Rc<Surface>, view: &NshView, now: f64, rested: &mut bool) -> Next {
     if !view.attached() {
         // Out of the tree: a deleted subtree stops for good (dropping the
         // client releases it); a view only moved out resumes when it is
@@ -256,7 +261,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     let starting_out = view.state().live.as_ref().is_some_and(|l| l.leaving());
     let inherited = starting_out && ancestor_dying(view);
 
-    let (step, deadline) = {
+    let (step, deadline, rests) = {
         let mut s = view.state_mut();
         let s = &mut *s;
         let Some(mut live) = s.live.take() else {
@@ -269,10 +274,11 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         // client.
         let step = live.step(now, &mut s.frame, &mut s.style);
         let deadline = live.deadline(now);
+        let rests = live.rests_until(now);
         if !live.idle() {
             s.live = Some(live);
         }
-        (step, deadline)
+        (step, deadline, rests)
     };
 
     if step.removed {
@@ -284,9 +290,19 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         }
         return Next::Done;
     }
-    view.moved();
+    // Waiting out a delay, a step draws what the last one drew (the first
+    // may still have changed it).
+    let waited = std::mem::replace(rested, rests.is_some());
+    if !(waited && rests.is_some()) {
+        view.moved();
+    }
+    if step.finished {
+        return Next::Done;
+    }
+    if let Some(ms) = rests {
+        return Next::Wait(ms / 1000.0);
+    }
     match deadline {
-        _ if step.finished => Next::Done,
         Some(ms) => Next::At(ms / 1000.0),
         // Only what loops forever is left (a spinning keyframe).
         None => Next::Frame,

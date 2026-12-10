@@ -63,7 +63,10 @@
   bounded decay every `CHECK_SECONDS`; `now` for what has to be stepped to start; none for loops without an end,
   which only frames move), `transition::Live::deadline` (a view's transitions and finite keyframes),
   `navigation::Transitions::deadline` and `scroll::deadline` (a glide's or an eased move's end, a wheel's rest), each
-  a millisecond past the end so the step there finds it ended. A backend keeps the earliest with one timer a little
+  a millisecond past the end so the step there finds it ended. What only waits draws nothing until its time:
+  `Live::rests_until` (every transition and keyframe animation of the view in its delay) tells when that ends, and a
+  backend draws no frames for it until then; the scroll indicator holding before it fades stops ticking until a timer
+  (`ScrollHost::wake_after`) ends the hold. A backend keeps the earliest with one timer a little
   past it, which steps everything once if no frame ran since it came due, and does nothing while frames come: no
   second clock beside the display's, and no work for a hidden window whose animations only draw. The one exception is
   a test's app (`nsh test --target macos|windows`): it runs as on screen whatever covers its window (the test windows

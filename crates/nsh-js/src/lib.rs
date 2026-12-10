@@ -74,7 +74,7 @@ pub use crate::{
     declarations::type_definitions,
     env::Release,
     error::JsError,
-    host::{ErrorHandler, Host, HostOptions, LineExtentMeasurer, TextMeasurer},
+    host::{ErrorHandler, Host, HostOptions, LineExtentMeasurer, SharedIds, TextMeasurer},
     net::{FetchEvent, FetchOp, HttpBody, HttpHead, HttpRequest, NetworkQueue, RequestId},
 };
 

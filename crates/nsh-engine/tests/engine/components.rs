@@ -498,6 +498,53 @@ fn the_topmost_page_or_dialog_decides_the_status_bar() {
     );
 }
 
+const DIALOG_KEEPS_CHILDREN: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Dialog } from "nsh/base";
+
+// `open` reads a state that changes while it stays true, as a rename
+// dialog's does with each key typed.
+const state = signal<{ n: number } | null>({ n: 0 });
+setTimeout(() => state.set({ n: 1 }), 20);
+setTimeout(() => state.set({ n: 2 }), 40);
+setTimeout(() => state.set(null), 60);
+
+mount(() => (
+  <View>
+    <Dialog open={state() != null}>
+      <Text>content</Text>
+    </Dialog>
+    <Text>{`n ${state()?.n ?? "closed"}`}</Text>
+  </View>
+));
+"#;
+
+#[test]
+fn a_dialog_keeps_its_children_while_open_stays_true() {
+    let (_engine, rx) = start(DIALOG_KEEPS_CHILDREN);
+    let mut contents = std::collections::BTreeSet::new();
+    loop {
+        let batch = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the dialog closes");
+        for item in &batch.items {
+            if let MountItem::Text { id, text, .. } = item
+                && text.text == "content"
+            {
+                contents.insert(*id);
+            }
+        }
+        if text_ids(&batch, "n closed").is_some() {
+            break;
+        }
+    }
+    // An input in it would lose its text, caret and focus with each.
+    assert_eq!(
+        contents.len(),
+        1,
+        "the dialog made its children again: {contents:?}"
+    );
+}
+
 #[test]
 fn nsh_json_gives_the_status_bar_its_default() {
     let (_engine, rx) = start_with(
@@ -877,6 +924,141 @@ fn slot_content_lays_out_in_the_components_layout() {
         "after the control: {holder:?}"
     );
     assert_eq!(text.0, 8.0, "in the holder's padding");
+}
+
+const DIFF_BLOB: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { DiffView, type DiffViewRef } from "nsh/base";
+
+const patch =
+  "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -10,2 +10,2 @@\n one\n-two\n+TWO\n" +
+  "diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -5 +5 @@\n-x\n+y\n";
+const url = URL.createObjectURL(new Blob([patch]));
+const shown = signal("waiting");
+let view!: DiffViewRef;
+setTimeout(async () => {
+  const files = (await view.files()).map((f) => f.path).join(",");
+  const hunk = await view.hunkPatch(1);
+  const line = await view.fileLine("new", 2);
+  const past = await view.fileLine("new", 3);
+  shown.set(`got ${files} | ${JSON.stringify(hunk)} | ${line?.path}:${line?.number} | ${past}`);
+}, 0);
+
+mount(() => (
+  <View>
+    <DiffView ref={view} patchUrl={url} style={{ height: 300 }} />
+    <Text>{shown()}</Text>
+  </View>
+));
+"#;
+
+/// A patch given by a `blob:` URL shows as one given as text, and the ref
+/// cuts a hunk's patch out of it and finds a line's file and number.
+#[test]
+fn a_diff_view_reads_its_patch_from_a_blob() {
+    let (_engine, rx) = start(DIFF_BLOB);
+    let mut got = None;
+    while let Ok(batch) = rx.recv_timeout(Duration::from_secs(2)) {
+        for item in batch.items {
+            if let MountItem::Text { text, .. } = item
+                && text.text.starts_with("got")
+            {
+                got = Some(text.text.clone());
+            }
+        }
+        if got.is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        got.as_deref(),
+        Some(
+            "got a.rs,b.rs | \"diff --git a/b.rs b/b.rs\\n--- a/b.rs\\n+++ b/b.rs\\n@@ -5 +5 @@\\n-x\\n+y\\n\" \
+             | b.rs:5 | null"
+        )
+    );
+}
+
+const EDITOR_BLOB: &str = r##"import { mount, signal, Text, View } from "nsh";
+import { Editor, type EditorRef, TextView } from "nsh/base";
+
+const first = URL.createObjectURL(new Blob(["one\r\ntwo\n"]));
+const opened = signal(first);
+const saved = signal(first);
+const reports: boolean[] = [];
+const blobs: Blob[] = [];
+const shown = signal("waiting");
+const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
+let editor!: EditorRef;
+setTimeout(async () => {
+  await tick();
+  await editor.insert("x");
+  await tick();
+  const blob = blobs[blobs.length - 1];
+  const text = await blob.text();
+  await editor.run("undo");
+  await tick();
+  // Saved elsewhere: the text it holds now is not the saved one.
+  saved.set(URL.createObjectURL(blob));
+  await tick();
+  // Read again from disk: the text and the saved text change together,
+  // told once, never modified on the way.
+  const reread = URL.createObjectURL(new Blob(["fresh"]));
+  opened.set(reread);
+  saved.set(reread);
+  await tick();
+  const now = await editor.value();
+  shown.set(
+    `got ${blobs.length} ${blob instanceof Blob} ${blob.type} ${JSON.stringify(text)} ${now} ${reports.join(",")}`,
+  );
+}, 0);
+
+const doc = URL.createObjectURL(new Blob(["# From a blob"]));
+mount(() => (
+  <View>
+    <Editor
+      ref={editor}
+      valueUrl={opened()}
+      savedValueUrl={saved()}
+      onModifiedChange={({ modified }) => reports.push(modified)}
+      onBlobChange={({ blob }) => blobs.push(blob)}
+      style={{ height: 200 }}
+    />
+    <TextView markdownUrl={doc} />
+    <Text>{shown()}</Text>
+  </View>
+));
+"##;
+
+/// An editor takes its text and the saved one by `blob:` URLs, tells when
+/// its text is not the saved one (undoing back is unmodified again, a new
+/// saved text is told at once, a new text and saved text together are told
+/// once), and gives its text as a `Blob` at each edit (an undo is one, a
+/// text the app gives none); a text view shows Markdown from a blob.
+#[test]
+fn an_editor_and_a_text_view_take_texts_from_blobs() {
+    let (_engine, rx) = start(EDITOR_BLOB);
+    let (mut got, mut heading) = (None, false);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while (got.is_none() || !heading) && std::time::Instant::now() < deadline {
+        let Ok(batch) = rx.recv_timeout(Duration::from_millis(100)) else {
+            continue;
+        };
+        for item in batch.items {
+            if let MountItem::Text { text, .. } = item {
+                if text.text.starts_with("got") {
+                    got = Some(text.text.clone());
+                }
+                heading |= text.text == "From a blob";
+            }
+        }
+    }
+    assert!(heading, "the text view shows the blob's Markdown");
+    assert_eq!(
+        got.as_deref(),
+        Some(
+            "got 2 true text/plain;charset=utf-8 \"xone\\ntwo\\n\" fresh false,true,false,true,false"
+        )
+    );
 }
 
 const METHODS: &str = r#"import { mount, signal, Text, View } from "nsh";
