@@ -2213,10 +2213,19 @@ fn down(
         gate,
         ..
     } = grab;
-    let press = if native {
+    // A text field takes its own clicks (focus, caret, selection drags);
+    // the `Input` itself hears them as a press too (a combobox opens its
+    // list), but no view around it does.
+    let input_view = matches!(item, Some(Item::Input(_)));
+    let press = if native && !input_view {
         None
     } else {
-        find_press(surface, &hit.view, &views, x, y, modifiers, clicks)
+        let pressable = if input_view {
+            std::slice::from_ref(&hit.view)
+        } else {
+            &views[..]
+        };
+        find_press(surface, &hit.view, pressable, x, y, modifiers, clicks)
     };
     let id = input.next_id.get();
     input.next_id.set(id.wrapping_add(1));
@@ -2514,6 +2523,60 @@ fn report(surface: &Surface, phase: TouchPhase, changed: &Pointer, activated: Op
         EventKind::Touch,
         EventPayload::Touch(Box::new(event)),
     );
+}
+
+/// SMELT: a press at `(x, y)` that a native component takes. The core hears
+/// it as a touch that is cancelled at once, with the watchers around the
+/// component: overlays it is outside of hear `onPressOutside`, those it is in
+/// do not.
+pub(crate) fn component_pressed(surface: &Surface, x: f32, y: f32, modifiers: Modifiers) {
+    let Some(hit) = pick(&surface.input_root(), x, y, false) else {
+        return;
+    };
+    let path: Vec<NodeId> = chain(&hit.view)
+        .iter()
+        .filter_map(|view| {
+            let s = view.state();
+            s.events.contains(EventKind::Touch).then_some(s.id)
+        })
+        .collect();
+    if path.is_empty() {
+        return;
+    }
+    let id = surface.input.next_id.get();
+    surface.input.next_id.set(id.wrapping_add(1));
+    let (lx, ly) = local(&hit.view, x, y);
+    let send = |phase, path| {
+        let point = TouchPoint {
+            id,
+            target: hit.view.id(),
+            path,
+            page: nsh_core::geometry::point(Points(x), Points(y)),
+            location: nsh_core::geometry::point(Points(lx), Points(ly)),
+            changed: true,
+            pointer_type: nsh_core::PointerType::Mouse,
+            pressure: TouchPoint::default_pressure(phase, true),
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            coalesced: Vec::new(),
+            eraser: false,
+            barrel: false,
+        };
+        let event = TouchEvent {
+            phase,
+            timestamp: surface.clock(),
+            points: vec![point],
+            modifiers: modifiers.core(),
+            activated: None,
+        };
+        surface.event(
+            ROOT_ID,
+            EventKind::Touch,
+            EventPayload::Touch(Box::new(event)),
+        );
+    };
+    send(TouchPhase::Start, path);
+    send(TouchPhase::Cancel, Vec::new());
 }
 
 /// Runs `f` on pointer `key` after `ms` unless its press `generation` ended.
@@ -4621,6 +4684,38 @@ mod tests {
         focused.state_mut().props.focusable = Some(true);
         crate::key_focus::focus(&surface, &focused);
         (surface, focused)
+    }
+
+    /// A click on a text field starts a press on its `Input` when it
+    /// listens (a combobox opens its list), never on a view around it.
+    #[test]
+    fn a_click_on_an_input_presses_only_the_input() {
+        let surface = Surface::new(nsh_engine::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let row = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 400.0, 100.0),
+        );
+        row.state_mut().events.set(EventKind::Press, true);
+        let listening = view(&row, 4, ViewKind::Input, rect(0.0, 0.0, 200.0, 40.0));
+        listening.state_mut().events.set(EventKind::Press, true);
+        view(&row, 6, ViewKind::Input, rect(0.0, 50.0, 200.0, 40.0));
+        let pressed = |y: f32| {
+            down(&surface, Key::Mouse, 10.0, y, 0.0, 1, Modifiers::default());
+            let node = surface
+                .input
+                .pointers
+                .borrow()
+                .first()
+                .and_then(|p| p.press.as_ref().map(|press| press.node));
+            up(&surface, Key::Mouse, Some((10.0, y)), 0.1, false);
+            node
+        };
+        assert_eq!(pressed(10.0), Some(4));
+        // A field that does not listen: the row around it is not pressed.
+        assert_eq!(pressed(60.0), None);
     }
 
     #[test]

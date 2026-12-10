@@ -344,6 +344,9 @@ fn windows(cx: &mut TestAppContext) {
     // The tests' JS imports all of `nsh/base` (Popover etc.), not only the
     // core part a host serves by default.
     crate::set_ui_sets(vec![nsh_base::registry()]);
+    // SMELT: what is drawn over native components takes their pointer.
+    what_is_drawn_over_a_native_component_takes_the_pointer(cx);
+    a_press_on_a_native_component_closes_a_popover(cx);
     plain_js_root_respects_inline_opt_in(cx);
     crate::surface::tests::committed_content_height_reaches_host_observers(cx);
     keys_reach_the_fields_of_a_surface_showing_a_native_component(cx);
@@ -376,6 +379,15 @@ fn windows(cx: &mut TestAppContext) {
     a_secondary_click_on_a_drag_area_reaches_its_on_context_menu(cx);
     props_and_commands_reach_a_native_component_whose_view_is_not_drawn(cx);
     a_command_without_a_search_field_takes_the_keyboard_on_focus(cx);
+    // SMELT: guest plugin VMs + pointerEvents: none share `crate::rt`.
+    crate::plugin_tests::guest_plugins(cx);
+    crate::plugin_tests::native_component_pointer_events_none_passes_clicks_to_parent(cx);
+    // Layer 2: GPU tile-cached layers for static sibling runs & subtrees.
+    static_sibling_run_caches_while_sibling_animates_and_invalidates_on_change(cx);
+    canvas_subtree_settles_and_caches_while_sibling_animates(cx);
+    a_canvas_scrolled_out_of_view_draws_again_only_back_in_view(cx);
+    hiding_ancestor_releases_descendant_cached_layers(cx);
+    image_placeholder_releases_and_tinted_variant_caches(cx);
 }
 
 /// These cases exercise window state or attributes through `currentWindow()`.
@@ -424,15 +436,17 @@ fn views_over_a_component_that_leaves_the_pointer_take_presses(cx: &mut TestAppC
     cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
     wait_for(&view, cx, "none");
     let (x, y) = view.read_with(cx, |view, _| view.surface().origin.get());
-    // The square keeps its box: the view over it hears nothing. The
-    // screen leaves its box to nsh: the view over it is pressed.
+    // SMELT: what nsh draws over a component takes the pointer there, so
+    // the view over the square is pressed too (upstream: the square keeps
+    // its box). The screen leaves its box to nsh: the view over it is
+    // pressed.
     for top in [20.0, 60.0] {
         cx.simulate_click(
             gpui::point(gpui::px(x + 20.0), gpui::px(y + top)),
             gpui::Modifiers::default(),
         );
     }
-    wait_for(&view, cx, "none screen");
+    wait_for(&view, cx, "none square screen");
 }
 
 mod captured_keys {
@@ -2662,4 +2676,902 @@ fn a_background_app_s_hidden_main_window_is_not_focused(cx: &mut TestAppContext)
     request(WindowRequest::Show, cx);
     wait_for(&view, cx, "focused=true");
     cx.update(|_, cx| crate::window::set_in_background(false, cx));
+}
+
+// SMELT: native components under NSH content (the rest of the file is upstream's).
+
+/// A native component that logs the presses and wheels it gets.
+struct Pad {
+    log: Rc<std::cell::RefCell<Vec<String>>>,
+    name: String,
+}
+
+impl NativeComponent for Pad {
+    fn render(&mut self, _: &mut Window, _: &mut GpuiApp) -> Option<AnyElement> {
+        use gpui::InteractiveElement as _;
+        let (pressed, scrolled) = (self.log.clone(), self.log.clone());
+        let (press, scroll) = (self.name.clone(), self.name.clone());
+        Some(
+            div()
+                .size_full()
+                .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
+                    pressed.borrow_mut().push(format!("press {press}"));
+                })
+                .on_scroll(move |_, _, _| {
+                    scrolled.borrow_mut().push(format!("wheel {scroll}"));
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn set_prop(
+        &mut self,
+        name: &str,
+        value: Option<&serde_json::Value>,
+        _: &mut Window,
+        _: &mut GpuiApp,
+    ) {
+        let value = value.and_then(|v| v.as_str()).unwrap_or_default();
+        match name {
+            "name" => self.name = value.to_owned(),
+            // What the app heard.
+            "heard" => self.log.borrow_mut().push(value.to_owned()),
+            _ => {}
+        }
+    }
+}
+
+const OVER_COMPONENT: &str = r##"
+import { mount, nativeComponent, signal, View } from "nsh";
+import { Scroll } from "nsh";
+
+const Pad = nativeComponent<{ name: string; heard?: string }, {}>("test.pad", { props: ["name", "heard"], events: [] });
+
+function App() {
+  const heard = signal("");
+  const late = signal(false);
+  const closed = signal(false);
+  setTimeout(() => {
+    late.set(true);
+    heard.set("ready");
+  }, 0);
+  let n = 0;
+  const hear = (what) => () => heard.set(`${what} ${++n}`);
+  const at = (left, top, width, height) => ({ position: "absolute", left, top, width, height });
+  return (
+    <View style={{ flex: 1 }}>
+      <View style={at(0, 0, 400, 300)}>
+        <Pad name="under" heard={heard()} style={at(0, 0, 400, 300)} />
+      </View>
+      <View style={{ ...at(0, 0, 400, 300), pointerEvents: "box-none" }}>
+        <View role="button" onPress={hear("button")} onMouseEnter={hear("enter")} style={at(20, 20, 60, 40)} />
+        <View role="button" hitSlop={10} onPress={hear("slop")} style={at(120, 20, 40, 20)} />
+        {closed() ? null : <View role="button" onPress={() => { closed.set(true); hear("close")(); }} style={at(20, 100, 60, 30)} />}
+      </View>
+      <View style={{ ...at(20, 150, 60, 30), pointerEvents: "none" }} />
+      <View style={{ ...at(100, 100, 40, 40), overflow: "hidden", pointerEvents: "box-none" }}>
+        <View role="button" onPress={hear("clipped")} style={at(0, 0, 100, 40)} />
+      </View>
+      <Scroll style={at(20, 200, 100, 60)}>
+        <View role="button" onPress={hear("row")} style={{ height: 500 }} />
+      </Scroll>
+      <View role="button" onPress={hear("below")} style={at(180, 10, 100, 60)} />
+      <Pad name="above" style={at(180, 20, 40, 40)} />
+      <View role="button" onPress={hear("panel")} style={at(300, 20, 60, 60)}>
+        <Pad name="inner" style={at(0, 0, 60, 30)} />
+        <View role="button" onPress={hear("nested")} style={at(0, 0, 20, 30)} />
+        <View role="button" onPress={hear("overhang")} style={at(0, 70, 40, 30)} />
+      </View>
+      {late() ? <Pad name="late" style={at(300, 200, 100, 100)} /> : null}
+      <Pad name="top" style={at(300, 200, 50, 100)} />
+    </View>
+  );
+}
+mount(App);
+"##;
+
+fn what_is_drawn_over_a_native_component_takes_the_pointer(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", OVER_COMPONENT, &[]).unwrap();
+    let log = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    let component_log = log.clone();
+    view.update(cx, |view, _| {
+        view.register_component(
+            "test.pad",
+            Rc::new(move |_| {
+                Box::new(Pad {
+                    log: component_log.clone(),
+                    name: String::new(),
+                })
+            }),
+        );
+        view.load(App::Js(Bundle::source(code)));
+    });
+    wait_until_window(cx, "the pads are drawn", |cx| {
+        cx.update(|window, _| window.refresh());
+        log.borrow().iter().any(|line| line == "ready")
+    });
+    cx.run_until_parked();
+    let at = |x: f32, y: f32| gpui::point(gpui::px(x), gpui::px(y));
+    let expect = |cx: &mut VisualTestContext, wanted: &str| {
+        wait_until_window(cx, wanted, |_| {
+            log.borrow().iter().any(|line| line.starts_with(wanted))
+        });
+        let wrong = log
+            .borrow()
+            .iter()
+            .find(|line| {
+                let press = line.starts_with("press ") || line.starts_with("wheel ");
+                press && !line.starts_with(wanted)
+            })
+            .cloned();
+        assert_eq!(wrong, None, "wanted {wanted}");
+        log.borrow_mut().clear();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    };
+    let none = gpui::Modifiers::default();
+    log.borrow_mut().clear();
+
+    cx.simulate_mouse_move(at(50.0, 40.0), None, none);
+    expect(cx, "enter");
+    cx.simulate_click(at(50.0, 40.0), none);
+    expect(cx, "button");
+    // Where the box-none layer has nothing, and through `none`.
+    cx.simulate_click(at(250.0, 120.0), none);
+    expect(cx, "press under");
+    cx.simulate_click(at(40.0, 165.0), none);
+    expect(cx, "press under");
+    cx.simulate_click(at(115.0, 30.0), none);
+    expect(cx, "slop");
+    cx.simulate_click(at(120.0, 120.0), none);
+    expect(cx, "clipped");
+    // Clipped away, the component has it.
+    cx.simulate_click(at(170.0, 120.0), none);
+    expect(cx, "press under");
+    // A component drawn over a view keeps it.
+    cx.simulate_click(at(200.0, 40.0), none);
+    expect(cx, "press above");
+    cx.simulate_click(at(260.0, 40.0), none);
+    expect(cx, "below");
+    // A component within what covers another, what covers it in turn, and
+    // what reaches out of its parent's box.
+    cx.simulate_click(at(330.0, 70.0), none);
+    expect(cx, "panel");
+    cx.simulate_click(at(340.0, 30.0), none);
+    expect(cx, "press inner");
+    cx.simulate_click(at(310.0, 30.0), none);
+    expect(cx, "nested");
+    cx.simulate_click(at(310.0, 105.0), none);
+    expect(cx, "overhang");
+    // Components stack as they are drawn, not as they were made.
+    cx.simulate_click(at(325.0, 250.0), none);
+    expect(cx, "press top");
+    cx.simulate_click(at(375.0, 250.0), none);
+    expect(cx, "press late");
+    // A scroll view over the component takes the wheel.
+    cx.simulate_mouse_move(at(70.0, 230.0), None, none);
+    cx.run_until_parked();
+    log.borrow_mut().clear();
+    cx.simulate_event(gpui::ScrollEvent {
+        position: at(70.0, 230.0),
+        delta: gpui::ScrollDelta::Pixels(at(0.0, -20.0)),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        *log.borrow(),
+        Vec::<String>::new(),
+        "the wheel went through"
+    );
+    cx.simulate_click(at(70.0, 230.0), none);
+    expect(cx, "row");
+    // Gone, it leaves the component its box.
+    cx.simulate_click(at(50.0, 115.0), none);
+    expect(cx, "close");
+    cx.simulate_click(at(50.0, 115.0), none);
+    expect(cx, "press under");
+    view.update(cx, |view, _| view.stop());
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+const POPOVER_OVER_COMPONENT: &str = r##"
+import { mount, nativeComponent, signal, View } from "nsh";
+import { Popover } from "nsh/base";
+
+const Pad = nativeComponent<{ name: string; heard?: string }, {}>("test.pad", { props: ["name", "heard"], events: [] });
+
+function App() {
+  const heard = signal("");
+  const open = signal(false);
+  setTimeout(() => {
+    open.set(true);
+    heard.set("open");
+  }, 0);
+  return (
+    <View style={{ flex: 1, alignItems: "flex-start" }}>
+      <Popover
+        open={open()}
+        onOpenChange={(next) => { open.set(next.open ?? next); heard.set("closed"); }}
+        align="start"
+        trigger={<View style={{ width: 100, height: 20 }} />}
+      >
+        <View>
+          <View role="button" onPress={() => heard.set("item")} style={{ width: 100, height: 120 }} />
+          <Pad name="inside" style={{ width: 100, height: 30 }} />
+        </View>
+      </Popover>
+      <Pad name="under" heard={heard()} style={{ width: 400, height: 300 }} />
+    </View>
+  );
+}
+mount(App);
+"##;
+
+fn a_press_on_a_native_component_closes_a_popover(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", POPOVER_OVER_COMPONENT, &[]).unwrap();
+    let log = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    let component_log = log.clone();
+    view.update(cx, |view, _| {
+        view.register_component(
+            "test.pad",
+            Rc::new(move |_| {
+                Box::new(Pad {
+                    log: component_log.clone(),
+                    name: String::new(),
+                })
+            }),
+        );
+        view.load(App::Js(Bundle::source(code)));
+    });
+    let heard = |cx: &mut VisualTestContext, wanted: &str| {
+        wait_until_window(cx, wanted, |cx| {
+            cx.update(|window, _| window.refresh());
+            log.borrow().iter().any(|line| line == wanted)
+        });
+    };
+    heard(cx, "open");
+    let settle = |cx: &mut VisualTestContext| {
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_millis(300) {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            // 轮询例外：用例等引擎线程排好浮层、或确认它没关，没有事件可等；周期 10ms，上限 300ms。
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // The popup is placed once it is measured, a frame or so after it mounts.
+    settle(cx);
+    log.borrow_mut().clear();
+    // A component in the popover is not outside it.
+    cx.simulate_click(
+        gpui::point(gpui::px(50.0), gpui::px(155.0)),
+        gpui::Modifiers::default(),
+    );
+    settle(cx);
+    assert_eq!(
+        *log.borrow(),
+        ["press inside"],
+        "a press in the popover's component"
+    );
+    log.borrow_mut().clear();
+    cx.simulate_click(
+        gpui::point(gpui::px(50.0), gpui::px(70.0)),
+        gpui::Modifiers::default(),
+    );
+    heard(cx, "item");
+    assert!(!log.borrow().iter().any(|line| line.starts_with("press")));
+    log.borrow_mut().clear();
+    cx.simulate_click(
+        gpui::point(gpui::px(300.0), gpui::px(250.0)),
+        gpui::Modifiers::default(),
+    );
+    heard(cx, "closed");
+    assert!(log.borrow().iter().any(|line| line == "press under"));
+    view.update(cx, |view, _| view.stop());
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+const LAYER_CACHE_APP: &str = r##"
+import { mount, nativeComponent, signal, Text, View } from "nsh";
+
+const Pad = nativeComponent<{ name: string; heard?: string }, {}>("test.pad", { props: ["name", "heard"], events: [] });
+const ROWS = [0, 1, 2, 3, 4, 5];
+
+function App() {
+  const pulse = signal(0);
+  const label = signal("Static 0");
+  const showRows = signal(true);
+  const heard = signal("ready");
+
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      <View
+        role="button"
+        onPress={() => {
+          const next = pulse() + 1;
+          pulse.set(next);
+          heard.set(`pulse ${next}`);
+        }}
+        style={{
+          width: 300,
+          height: 30,
+          backgroundColor: pulse() % 2 === 0 ? "#114488" : "#884411",
+        }}
+      >
+        <Text>Pulse {pulse()}</Text>
+      </View>
+      <View
+        role="button"
+        onPress={() => {
+          label.set("Updated 0");
+          heard.set("mutated");
+        }}
+        style={{ width: 140, height: 30, backgroundColor: "#eeeeee" }}
+      />
+      <View
+        role="button"
+        onPress={() => {
+          showRows.set(false);
+          heard.set("unmounted");
+        }}
+        style={{ width: 140, height: 30, backgroundColor: "#dddddd" }}
+      />
+      {showRows() ? (
+        <View style={{ width: 320, height: 260 }}>
+          {ROWS.map((i) => (
+            <View key={i} style={{ width: 300, height: 36, backgroundColor: "#223344" }}>
+              <Text>{i === 0 ? label() : `Static ${i}`}</Text>
+            </View>
+          ))}
+          <Pad name="sibling" heard={heard()} style={{ width: 300, height: 40 }} />
+        </View>
+      ) : (
+        <Pad name="sibling" heard={heard()} style={{ width: 300, height: 40 }} />
+      )}
+    </View>
+  );
+}
+mount(App);
+"##;
+
+fn static_sibling_run_caches_while_sibling_animates_and_invalidates_on_change(
+    cx: &mut TestAppContext,
+) {
+    let code = nsh_bundler::compile_module("App.tsx", LAYER_CACHE_APP, &[]).unwrap();
+    let log = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    let component_log = log.clone();
+    view.update(cx, |view, _| {
+        view.register_component(
+            "test.pad",
+            Rc::new(move |_| {
+                Box::new(Pad {
+                    log: component_log.clone(),
+                    name: String::new(),
+                })
+            }),
+        );
+        view.load(App::Js(Bundle::source(code)));
+    });
+    let draw_frame = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    };
+    let wait_msg = |cx: &mut VisualTestContext, wanted: &str| {
+        wait_until_window(cx, wanted, |cx| {
+            draw_frame(cx);
+            log.borrow().iter().any(|line| line == wanted)
+        });
+    };
+
+    wait_msg(cx, "ready");
+    // Step through several pulses of the top button so the 6 static sibling rows
+    // surpass STABLE_FRAMES, populate the GPU cached layer, and hit cache while
+    // the sibling button and native Pad change on every step.
+    let none = gpui::Modifiers::default();
+    let at = |x: f32, y: f32| gpui::point(gpui::px(x), gpui::px(y));
+    for step in 1..=5 {
+        cx.simulate_click(at(50.0, 15.0), none);
+        wait_msg(cx, &format!("pulse {step}"));
+    }
+    let stats_hit = view.read_with(cx, |v, _| v.surface().last_layer_cache_stats.get());
+    assert!(
+        stats_hit.0 >= 1 && stats_hit.1 == 0,
+        "expected static sibling run cache hit with 0 misses after warmup, got {stats_hit:?}"
+    );
+
+    // Mutate Row 0 inside the static sibling run: cache must invalidate cleanly.
+    cx.simulate_click(at(50.0, 45.0), none);
+    wait_msg(cx, "mutated");
+    // Next pulse re-stabilizes and hits cache again.
+    for step in 6..=9 {
+        cx.simulate_click(at(50.0, 15.0), none);
+        wait_msg(cx, &format!("pulse {step}"));
+    }
+    let stats_rehit = view.read_with(cx, |v, _| v.surface().last_layer_cache_stats.get());
+    assert!(
+        stats_rehit.0 >= 1 && stats_rehit.1 == 0,
+        "expected static sibling run to re-cache after mutation, got {stats_rehit:?}"
+    );
+
+    // Native component (Hosted) right after the cached sibling run must still be
+    // placed and receive pointer events normally.
+    log.borrow_mut().clear();
+    cx.simulate_click(at(50.0, 315.0), none);
+    wait_msg(cx, "press sibling");
+
+    // Unmount the cached container: retired layer ids must flush cleanly.
+    cx.simulate_click(at(50.0, 75.0), none);
+    wait_msg(cx, "unmounted");
+    draw_frame(cx);
+    draw_frame(cx);
+    let stats_after_unmount = view.read_with(cx, |v, _| v.surface().last_layer_cache_stats.get());
+    assert_eq!(stats_after_unmount, (0, 0));
+
+    view.update(cx, |view, _| view.stop());
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+const CANVAS_CACHE_APP: &str = r##"
+import { Canvas, mount, nativeComponent, signal, Text, View } from "nsh";
+
+const Pad = nativeComponent<{ name: string; heard?: string }, {}>("test.pad", { props: ["name", "heard"], events: [] });
+
+function App() {
+  const pulse = signal(0);
+  const heard = signal("ready");
+
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      <View
+        role="button"
+        onPress={() => {
+          const next = pulse() + 1;
+          pulse.set(next);
+          heard.set(`pulse ${next}`);
+        }}
+        style={{
+          width: 300,
+          height: 30,
+          backgroundColor: pulse() % 2 === 0 ? "#114488" : "#884411",
+        }}
+      >
+        <Text>Pulse {pulse()}</Text>
+      </View>
+      <View style={{ width: 320, height: 140 }}>
+        <Canvas
+          style={{ width: 120, height: 120 }}
+          draw={(c) => {
+            c.fillStyle = "#cc3311";
+            c.fillRect(10, 10, 80, 80);
+          }}
+        />
+        <Text>Static Canvas</Text>
+      </View>
+      <Pad name="sibling" heard={heard()} style={{ width: 300, height: 40 }} />
+    </View>
+  );
+}
+mount(App);
+"##;
+
+fn canvas_subtree_settles_and_caches_while_sibling_animates(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", CANVAS_CACHE_APP, &[]).unwrap();
+    let log = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    let component_log = log.clone();
+    view.update(cx, |view, _| {
+        view.register_component(
+            "test.pad",
+            Rc::new(move |_| {
+                Box::new(Pad {
+                    log: component_log.clone(),
+                    name: String::new(),
+                })
+            }),
+        );
+        view.load(App::Js(Bundle::source(code)));
+    });
+    let draw_frame = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    };
+    let wait_msg = |cx: &mut VisualTestContext, wanted: &str| {
+        wait_until_window(cx, wanted, |cx| {
+            draw_frame(cx);
+            log.borrow().iter().any(|line| line == wanted)
+        });
+    };
+
+    wait_msg(cx, "ready");
+    let none = gpui::Modifiers::default();
+    let at = |x: f32, y: f32| gpui::point(gpui::px(x), gpui::px(y));
+    for step in 1..=5 {
+        cx.simulate_click(at(50.0, 15.0), none);
+        wait_msg(cx, &format!("pulse {step}"));
+    }
+    let stats = view.read_with(cx, |v, _| v.surface().last_layer_cache_stats.get());
+    assert!(
+        stats.0 >= 1 && stats.1 == 0,
+        "expected canvas subtree to settle and hit cache while sibling updates, got {stats:?}"
+    );
+
+    view.update(cx, |view, _| view.stop());
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+/// A canvas below a scroll view's fold whose `draw` reads a value that
+/// changes ten times while it is out of view; the field tells how many
+/// times it was drawn and what it read last.
+const CANVAS_OUT_OF_VIEW_APP: &str = r##"
+import { Canvas, mount, Scroll, signal, View } from "nsh";
+import { Input } from "nsh/base";
+
+const n = signal(0);
+const report = signal("start");
+let draws = 0;
+let last = -1;
+setTimeout(() => {
+  let ticks = 0;
+  setInterval(() => {
+    ticks += 1;
+    if (ticks <= 10) n.set(ticks);
+    else report.set(`drawn ${draws} at ${last}`);
+  }, 20);
+}, 300);
+
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <Input autoFocus value={report()} style={{ height: 30 }} />
+      <Scroll style={{ width: 100, height: 60 }}>
+        <View style={{ height: 500 }} />
+        <Canvas
+          style={{ width: 10, height: 10 }}
+          draw={(c) => {
+            draws += 1;
+            last = n();
+            c.fillRect(0, 0, 10, 10);
+          }}
+        />
+      </Scroll>
+    </View>
+  );
+}
+mount(App);
+"##;
+
+fn a_canvas_scrolled_out_of_view_draws_again_only_back_in_view(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", CANVAS_OUT_OF_VIEW_APP, &[]).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    view.update(cx, |view, _| view.load(App::Js(Bundle::source(code))));
+    let drawn = |cx: &mut VisualTestContext| {
+        let start = Instant::now();
+        loop {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+            if let Some(text) = field_text(&view, cx).filter(|t| t.starts_with("drawn")) {
+                return text;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "never reported");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // Drawn once when made; what it reads changes while it is out of view.
+    assert_eq!(drawn(cx), "drawn 1 at 0");
+    // Scrolled into view: drawn once more, with what it reads now.
+    cx.simulate_event(gpui::ScrollEvent {
+        position: gpui::point(gpui::px(50.0), gpui::px(60.0)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-1000.0))),
+        ..Default::default()
+    });
+    let start = Instant::now();
+    loop {
+        let text = drawn(cx);
+        if text == "drawn 2 at 10" {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10) && text == "drawn 1 at 0",
+            "the field reads {text:?}"
+        );
+    }
+
+    view.update(cx, |view, _| view.stop());
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+const HIDE_ANCESTOR_CACHE_APP: &str = r##"
+import { mount, nativeComponent, signal, Text, View } from "nsh";
+
+const Pad = nativeComponent<{ name: string; heard?: string }, {}>("test.pad", { props: ["name", "heard"], events: [] });
+const ROWS = [0, 1, 2, 3, 4, 5];
+
+function App() {
+  const pulse = signal(0);
+  const hideParent = signal(false);
+  const heard = signal("ready");
+
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      <View
+        role="button"
+        onPress={() => {
+          const next = pulse() + 1;
+          pulse.set(next);
+          heard.set(`pulse ${next}`);
+        }}
+        style={{
+          width: 300,
+          height: 30,
+          backgroundColor: pulse() % 2 === 0 ? "#114488" : "#884411",
+        }}
+      >
+        <Text>Pulse {pulse()}</Text>
+      </View>
+      <View
+        role="button"
+        onPress={() => {
+          const next = !hideParent();
+          hideParent.set(next);
+          heard.set(next ? "hidden" : "shown");
+        }}
+        style={{ width: 140, height: 30, backgroundColor: "#eeeeee" }}
+      />
+      <View
+        style={{
+          width: 340,
+          height: 260,
+          visibility: hideParent() ? "hidden" : "visible",
+        }}
+      >
+        <View style={{ width: 320, height: 200 }}>
+          {ROWS.map((i) => (
+            <View key={i} style={{ width: 300, height: 30, backgroundColor: "#223344" }}>
+              <Text>Row {i}</Text>
+            </View>
+          ))}
+        </View>
+        <Pad name="inner" heard={heard()} style={{ width: 300, height: 40 }} />
+      </View>
+    </View>
+  );
+}
+mount(App);
+"##;
+
+fn hiding_ancestor_releases_descendant_cached_layers(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", HIDE_ANCESTOR_CACHE_APP, &[]).unwrap();
+    let log = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    let component_log = log.clone();
+    view.update(cx, |view, _| {
+        view.register_component(
+            "test.pad",
+            Rc::new(move |_| {
+                Box::new(Pad {
+                    log: component_log.clone(),
+                    name: String::new(),
+                })
+            }),
+        );
+        view.load(App::Js(Bundle::source(code)));
+    });
+    let draw_frame = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    };
+    let wait_msg = |cx: &mut VisualTestContext, wanted: &str| {
+        wait_until_window(cx, wanted, |cx| {
+            draw_frame(cx);
+            log.borrow().iter().any(|line| line == wanted)
+        });
+    };
+
+    wait_msg(cx, "ready");
+    let none = gpui::Modifiers::default();
+    let at = |x: f32, y: f32| gpui::point(gpui::px(x), gpui::px(y));
+    for step in 1..=5 {
+        cx.simulate_click(at(50.0, 15.0), none);
+        wait_msg(cx, &format!("pulse {step}"));
+    }
+    let stats_hit = view.read_with(cx, |v, _| v.surface().last_layer_cache_stats.get());
+    assert!(
+        stats_hit.0 >= 1 && stats_hit.1 == 0,
+        "expected descendant cached layer hit before hiding, got {stats_hit:?}"
+    );
+    assert!(
+        view.read_with(cx, |v, _| v
+            .surface()
+            .root
+            .has_any_cached_layer_in_subtree()),
+        "expected root tree to track descendant cached layer"
+    );
+
+    // Hide the ancestor container: descendant cached layers must release on the very first paint.
+    cx.simulate_click(at(50.0, 45.0), none);
+    wait_msg(cx, "hidden");
+    let stats_hidden = view.read_with(cx, |v, _| v.surface().last_layer_cache_stats.get());
+    assert_eq!(stats_hidden, (0, 0));
+    fn find_hidden_flag(v: &crate::view::NshView) -> Option<bool> {
+        if v.state().style.hidden {
+            return Some(v.has_cached_in_subtree_flag());
+        }
+        v.with_children(|children| children.iter().find_map(find_hidden_flag))
+    }
+    let (any_cached, hidden_flag) = view.read_with(cx, |v, _| {
+        let r = &v.surface().root;
+        (r.has_any_cached_layer_in_subtree(), find_hidden_flag(r))
+    });
+    assert!(
+        !any_cached,
+        "hiding ancestor leaked descendant cached layer"
+    );
+    assert_eq!(
+        hidden_flag,
+        Some(false),
+        "hiding ancestor left has_cached_in_subtree set"
+    );
+
+    // Re-show the ancestor: descendant re-stabilizes and hits cache cleanly.
+    cx.simulate_click(at(50.0, 45.0), none);
+    wait_msg(cx, "shown");
+    for step in 6..=10 {
+        cx.simulate_click(at(50.0, 15.0), none);
+        wait_msg(cx, &format!("pulse {step}"));
+    }
+    let stats_reshown = view.read_with(cx, |v, _| v.surface().last_layer_cache_stats.get());
+    assert!(
+        stats_reshown.0 >= 1 && stats_reshown.1 == 0,
+        "expected descendant to re-cache after unhide, got {stats_reshown:?}"
+    );
+
+    view.update(cx, |view, _| view.stop());
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+const IMAGE_CACHE_APP: &str = r##"
+import { Image, mount, nativeComponent, signal, Text, View } from "nsh";
+
+const Pad = nativeComponent<{ name: string; heard?: string }, {}>("test.pad", { props: ["name", "heard"], events: [] });
+const PLACEHOLDER_SVG =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64'%3E%3Crect width='64' height='64' fill='%23ff0000'/%3E%3C/svg%3E";
+const MAIN_SVG =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64'%3E%3Crect width='64' height='64' fill='%2300ff00'/%3E%3C/svg%3E";
+
+function App() {
+  const pulse = signal(0);
+  const useMain = signal(false);
+  const heard = signal("ready");
+
+  return (
+    <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+      <View
+        role="button"
+        onPress={() => {
+          const next = pulse() + 1;
+          pulse.set(next);
+          heard.set(`pulse ${next}`);
+        }}
+        style={{
+          width: 300,
+          height: 30,
+          backgroundColor: pulse() % 2 === 0 ? "#114488" : "#884411",
+        }}
+      >
+        <Text>Pulse {pulse()}</Text>
+      </View>
+      <View
+        role="button"
+        onPress={() => {
+          useMain.set(true);
+          heard.set("load main");
+        }}
+        style={{ width: 140, height: 30, backgroundColor: "#eeeeee" }}
+      />
+      <View style={{ width: 320, height: 180 }}>
+        <Image
+          placeholder={PLACEHOLDER_SVG}
+          src={useMain() ? MAIN_SVG : undefined}
+          style={{ width: 120, height: 120, tintColor: "#2288ff" }}
+        />
+        <Text>Image Title</Text>
+        <Text>Image Subtitle</Text>
+      </View>
+      <Pad name="sibling" heard={heard()} style={{ width: 300, height: 40 }} />
+    </View>
+  );
+}
+mount(App);
+"##;
+
+fn image_placeholder_releases_and_tinted_variant_caches(cx: &mut TestAppContext) {
+    let code = nsh_bundler::compile_module("App.tsx", IMAGE_CACHE_APP, &[]).unwrap();
+    let log = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    let component_log = log.clone();
+    view.update(cx, |view, _| {
+        view.register_component(
+            "test.pad",
+            Rc::new(move |_| {
+                Box::new(Pad {
+                    log: component_log.clone(),
+                    name: String::new(),
+                })
+            }),
+        );
+        view.load(App::Js(Bundle::source(code)));
+    });
+    let draw_frame = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    };
+    let wait_msg = |cx: &mut VisualTestContext, wanted: &str| {
+        wait_until_window(cx, wanted, |cx| {
+            draw_frame(cx);
+            log.borrow().iter().any(|line| line == wanted)
+        });
+    };
+
+    wait_msg(cx, "ready");
+    wait_until_window(cx, "placeholder texture retained in slot 0", |cx| {
+        draw_frame(cx);
+        view.read_with(cx, |v, _| {
+            v.surface().root.find_image_textures_present() == Some([true, false])
+        })
+    });
+
+    let none = gpui::Modifiers::default();
+    let at = |x: f32, y: f32| gpui::point(gpui::px(x), gpui::px(y));
+    cx.simulate_click(at(50.0, 45.0), none);
+    wait_msg(cx, "load main");
+
+    // Wait for main image decode + tinted variant worker to settle and release slot 0.
+    wait_until_window(cx, "main settled and placeholder slot released", |cx| {
+        draw_frame(cx);
+        view.read_with(cx, |v, _| {
+            v.surface().root.find_image_textures_present() == Some([false, true])
+        })
+    });
+
+    for step in 1..=6 {
+        cx.simulate_click(at(50.0, 15.0), none);
+        wait_msg(cx, &format!("pulse {step}"));
+    }
+    let stats = view.read_with(cx, |v, _| v.surface().last_layer_cache_stats.get());
+    assert!(
+        stats.0 >= 1 && stats.1 == 0,
+        "expected tinted image subtree to settle and cache while sibling updates, got {stats:?}"
+    );
+    assert_eq!(
+        view.read_with(cx, |v, _| v.surface().root.find_image_textures_present()),
+        Some([false, true])
+    );
+
+    view.update(cx, |view, _| view.stop());
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
 }

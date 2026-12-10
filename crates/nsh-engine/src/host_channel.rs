@@ -40,8 +40,8 @@ use crossbeam_channel::{Receiver, SendError, Sender};
 #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
 use nsh_core::host_channel::HostBridge;
 use nsh_core::{
-    JsonValue,
-    host_channel::{HostError, HostInbox, HostRequest, ModuleFake, check_name},
+    JsonValue, SHELL_TENANT, TenantId,
+    host_channel::{HostAnswer, HostError, HostInbox, HostRequest, ModuleFake, check_name},
 };
 
 use crate::Message;
@@ -210,9 +210,11 @@ impl HostChannel {
         // The event moves to the engine; a closed queue hands it back to be
         // kept for the next app.
         let (name, data) = match &inner.engine {
-            Some((_, engine)) => match engine.tx.send(Message::HostEvent(name, data)) {
+            Some((_, engine)) => match engine.tx.send(engine.host_event(name, data)) {
                 Ok(()) => return Ok(()),
-                Err(SendError(Message::HostEvent(name, data))) => (name, data),
+                Err(SendError(
+                    Message::HostEvent(name, data) | Message::PluginHostEvent(_, name, data),
+                )) => (name, data),
                 Err(SendError(_)) => unreachable!("send hands back the message it was given"),
             },
             None => (name, data),
@@ -284,13 +286,15 @@ impl HostChannel {
     }
 
     /// The handler of `name` (of the stand-ins' calls with `fake`) with the
-    /// caller its call would see from the engine whose queue is `tx`, and
+    /// caller its call would see from VM `tenant` of the engine whose queue
+    /// is `tx`, and
     /// whether the channel is configured: one lock for all three.
     #[allow(clippy::type_complexity)]
     fn lookup(
         &self,
         name: &str,
         fake: bool,
+        tenant: TenantId,
         tx: &Sender<Message>,
     ) -> (Option<(Handler, Option<Arc<Caller>>)>, bool) {
         let inner = self.lock();
@@ -301,15 +305,17 @@ impl HostChannel {
         };
         let found = handlers
             .get(name)
-            .map(|handler| (handler.clone(), self.caller_locked(&inner, tx)));
+            .map(|handler| (handler.clone(), self.caller_locked(&inner, tenant, tx)));
         (found, inner.configured)
     }
 
-    /// Runs `handler` with call `id` of `name`, answered back through `tx`:
-    /// to the core (`Message::CoreHostReply`) with `to_core`, else to JS.
+    /// Runs `handler` with call `id` of `name` of VM `tenant`, answered back
+    /// through `tx`: to the core (`Message::CoreHostReply`) with `to_core`,
+    /// else to JS.
     fn start_call(
         &self,
         (handler, caller): (Handler, Option<Arc<Caller>>),
+        tenant: TenantId,
         id: u64,
         name: String,
         data: JsonValue,
@@ -319,6 +325,7 @@ impl HostChannel {
         self.calls.in_flight.fetch_add(1, Ordering::SeqCst);
         let reply = HostReply {
             id,
+            tenant,
             name: name.clone(),
             tx: Some(tx.clone()),
             calls: Some(self.calls.clone()),
@@ -348,7 +355,7 @@ impl HostChannel {
     ) -> Result<(), HostRefusal> {
         let (found, configured) = match &request {
             HostRequest::Call { name, .. } | HostRequest::Post { name, .. } => {
-                self.lookup(name, false, tx)
+                self.lookup(name, false, SHELL_TENANT, tx)
             }
             _ => return Err(HostRefusal::Unconfigured(request)),
         };
@@ -365,7 +372,7 @@ impl HostChannel {
                         )),
                     ));
                 };
-                self.start_call(found, id, name, args, tx, true);
+                self.start_call(found, SHELL_TENANT, id, name, args, tx, true);
             }
             HostRequest::Post { name, args } => match found {
                 Some((handler, caller)) => run_handler(
@@ -394,7 +401,7 @@ impl HostChannel {
         let caller = {
             let inner = self.lock();
             let _ = tx.send(Message::Shutdown);
-            self.caller_locked(&inner, tx)
+            self.caller_locked(&inner, SHELL_TENANT, tx)
         };
         // The app is leaving: its calls' senders close.
         if let Some(caller) = caller {
@@ -410,26 +417,33 @@ impl HostChannel {
             let inner = self.lock();
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = tx.send(Message::Shutdown);
-            self.caller_locked(&inner, tx)
+            self.caller_locked(&inner, SHELL_TENANT, tx)
         };
         if let Some(caller) = caller {
             caller.close();
         }
     }
 
-    /// The attached engine as the calls of the engine whose queue is `tx`
-    /// see it: `None` (their senders closed) when another engine runs the
-    /// view, or none does.
+    /// The attached engine as the calls of VM `tenant` on the engine whose
+    /// queue is `tx` see it: `None` (their senders closed) when another
+    /// engine or VM runs the view, or none does.
     #[cfg(test)]
-    fn caller(&self, tx: &Sender<Message>) -> Option<Arc<Caller>> {
-        self.caller_locked(&self.lock(), tx)
+    fn caller(&self, tenant: TenantId, tx: &Sender<Message>) -> Option<Arc<Caller>> {
+        self.caller_locked(&self.lock(), tenant, tx)
     }
 
-    fn caller_locked(&self, inner: &Inner, tx: &Sender<Message>) -> Option<Arc<Caller>> {
+    fn caller_locked(
+        &self,
+        inner: &Inner,
+        tenant: TenantId,
+        tx: &Sender<Message>,
+    ) -> Option<Arc<Caller>> {
         inner
             .engine
             .as_ref()
-            .filter(|(_, engine)| engine.tx.same_channel(tx) && !engine.is_closed())
+            .filter(|(_, engine)| {
+                engine.tenant == tenant && engine.tx.same_channel(tx) && !engine.is_closed()
+            })
             .map(|(_, engine)| engine.clone())
     }
 
@@ -482,7 +496,9 @@ impl HostChannel {
             for (name, data) in inner.pending.take_all() {
                 let _ = tx.send(Message::HostEvent(name, data));
             }
-            let replaced = inner.engine.replace((id, Arc::new(Caller::new(tx))));
+            let replaced = inner
+                .engine
+                .replace((id, Arc::new(Caller::new(SHELL_TENANT, tx))));
             (id, replaced)
         };
         // The engine this one replaces no longer gets its calls' events.
@@ -492,7 +508,33 @@ impl HostChannel {
         HostAttachment {
             channel: self.clone(),
             id,
-            rx,
+            rx: Some(rx),
+        }
+    }
+
+    /// Attaches a guest plugin VM (`tenant`) to this channel on the shared
+    /// engine queue `tx`. Dropping the returned attachment detaches without
+    /// draining the shared engine receiver.
+    pub(crate) fn attach_tenant(&self, tenant: TenantId, tx: Sender<Message>) -> HostAttachment {
+        let (id, replaced) = {
+            let mut inner = self.lock();
+            inner.next_engine += 1;
+            let id = inner.next_engine;
+            for (name, data) in inner.pending.take_all() {
+                let _ = tx.send(Message::PluginHostEvent(tenant, name, data));
+            }
+            let replaced = inner
+                .engine
+                .replace((id, Arc::new(Caller::new(tenant, tx))));
+            (id, replaced)
+        };
+        if let Some((_, engine)) = replaced {
+            engine.close();
+        }
+        HostAttachment {
+            channel: self.clone(),
+            id,
+            rx: None,
         }
     }
 
@@ -501,11 +543,18 @@ impl HostChannel {
     /// as they are now.
     #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
     pub(crate) fn bridge(&self, tx: Sender<Message>) -> EngineBridge {
+        self.bridge_tenant(SHELL_TENANT, tx)
+    }
+
+    /// Like [`HostChannel::bridge`], routing call replies back to `tenant`.
+    #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+    pub(crate) fn bridge_tenant(&self, tenant: TenantId, tx: Sender<Message>) -> EngineBridge {
         let inner = self.lock();
         EngineBridge {
             params: JsonValue::Object(inner.params.clone()),
             module_fakes: inner.module_fakes.clone(),
             channel: self.clone(),
+            tenant,
             tx,
         }
     }
@@ -515,8 +564,8 @@ impl HostChannel {
 pub(crate) struct HostAttachment {
     channel: HostChannel,
     id: u64,
-    /// Events behind a shutdown message still belong to this channel.
-    rx: Receiver<Message>,
+    /// Events behind a shutdown message still belong to this channel (shell only).
+    rx: Option<Receiver<Message>>,
 }
 
 impl Drop for HostAttachment {
@@ -530,8 +579,13 @@ impl Drop for HostAttachment {
             // Detach and drain under the same lock as `send`: every event
             // either waits here or is kept by `send` for the next app. The
             // events of its calls' senders (`Message::CallerEvent`) were for
-            // this app alone: they go with the rest.
-            let mut messages: Vec<_> = self.rx.try_iter().collect();
+            // this app alone: they go with the rest. A guest VM shares its
+            // engine's queue, which it has nothing of its own to drain from.
+            let mut messages: Vec<_> = self
+                .rx
+                .as_ref()
+                .map(|rx| rx.try_iter().collect())
+                .unwrap_or_default();
             for message in &mut messages {
                 if let Message::HostEvent(name, data) = message
                     && let Some((dropped, _)) = inner
@@ -562,6 +616,7 @@ pub(crate) struct EngineBridge {
     // A copy, so making a module's exports takes no lock.
     module_fakes: Vec<(String, String, ModuleFake)>,
     channel: HostChannel,
+    tenant: TenantId,
     tx: Sender<Message>,
 }
 
@@ -570,11 +625,18 @@ impl EngineBridge {
     /// Runs the handler of call `id` of `name` (of the stand-ins' calls
     /// with `fake`), answered back to this engine; `false` without one.
     fn start(&self, fake: bool, id: u64, name: &str, data: JsonValue) -> bool {
-        let (Some(found), _) = self.channel.lookup(name, fake, &self.tx) else {
+        let (Some(found), _) = self.channel.lookup(name, fake, self.tenant, &self.tx) else {
             return false;
         };
-        self.channel
-            .start_call(found, id, name.to_owned(), data, &self.tx, false);
+        self.channel.start_call(
+            found,
+            self.tenant,
+            id,
+            name.to_owned(),
+            data,
+            &self.tx,
+            false,
+        );
         true
     }
 }
@@ -614,7 +676,7 @@ impl HostBridge for EngineBridge {
     }
 
     fn post(&self, name: &str, data: JsonValue) {
-        match self.channel.lookup(name, false, &self.tx).0 {
+        match self.channel.lookup(name, false, self.tenant, &self.tx).0 {
             Some((handler, caller)) => run_handler(
                 &handler,
                 HostCall {
@@ -694,6 +756,15 @@ impl HostCall {
         }
     }
 
+    /// Answers the call with `answer`: its value, with its blobs at their
+    /// places as `Blob`s whose bytes stay out of the app's heap
+    /// ([`HostBlob`](nsh_core::host_channel::HostBlob)).
+    pub fn answer(mut self, answer: HostAnswer) {
+        if let Some(reply) = self.reply.take() {
+            reply.answer(answer);
+        }
+    }
+
     /// The reply alone, to answer from elsewhere (`None` for a post).
     pub fn into_reply(mut self) -> Option<HostReply> {
         self.reply.take()
@@ -716,6 +787,9 @@ impl HostCall {
 /// An engine's queue as the calls it makes see it: open while it runs the
 /// view ([`HostCall::sender`]).
 struct Caller {
+    /// The VM on the engine that runs the app: the shell's, or a guest
+    /// plugin's on the same queue.
+    tenant: TenantId,
     tx: Sender<Message>,
     closed: AtomicBool,
     /// The [`HostSenderClosed`] futures waiting, by id, and the next id.
@@ -723,8 +797,9 @@ struct Caller {
 }
 
 impl Caller {
-    fn new(tx: Sender<Message>) -> Self {
+    fn new(tenant: TenantId, tx: Sender<Message>) -> Self {
         Self {
+            tenant,
             tx,
             closed: AtomicBool::new(false),
             waiting: Mutex::default(),
@@ -733,6 +808,24 @@ impl Caller {
 
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Event `name` for the channel's app ([`HostChannel::send`]).
+    fn host_event(&self, name: String, data: JsonValue) -> Message {
+        if self.tenant == SHELL_TENANT {
+            Message::HostEvent(name, data)
+        } else {
+            Message::PluginHostEvent(self.tenant, name, data)
+        }
+    }
+
+    /// Event `name` for the app that made a call ([`HostSender::send`]).
+    fn caller_event(&self, name: String, data: JsonValue) -> Message {
+        if self.tenant == SHELL_TENANT {
+            Message::CallerEvent(name, data)
+        } else {
+            Message::PluginHostEvent(self.tenant, name, data)
+        }
     }
 
     fn waiting(&self) -> MutexGuard<'_, (u64, HashMap<u64, Waker>)> {
@@ -782,7 +875,7 @@ impl HostSender {
         let Some(caller) = self.caller.as_ref().filter(|c| !c.is_closed()) else {
             return Ok(false);
         };
-        Ok(caller.tx.send(Message::CallerEvent(name, data)).is_ok())
+        Ok(caller.tx.send(caller.caller_event(name, data)).is_ok())
     }
 
     /// Whether the app that made the call stopped or was replaced: its
@@ -928,6 +1021,7 @@ impl Drop for OpenUrlRequest {
 pub struct HostReply {
     id: u64,
     name: String,
+    tenant: TenantId,
     /// The queue of the engine that made the call; `None` once answered.
     tx: Option<Sender<Message>>,
     /// Its channel's count of calls, until answered.
@@ -958,18 +1052,29 @@ impl HostReply {
 
     /// Answers with `result`. An app that stopped meanwhile drops it.
     pub fn reply(mut self, result: Result<JsonValue, String>) {
-        self.send(result);
+        self.send(result.map(HostAnswer::from));
+        self.answered();
+    }
+
+    /// The app's promise resolves with `answer` ([`HostCall::answer`]).
+    pub fn answer(mut self, answer: HostAnswer) {
+        self.send(Ok(answer));
         self.answered();
     }
 
     /// Puts `result` on the queue of the engine that made the call, once.
-    fn send(&mut self, result: Result<JsonValue, String>) {
+    fn send(&mut self, result: Result<HostAnswer, String>) {
         if let Some(tx) = self.tx.take() {
-            let _ = tx.send(if self.to_core {
+            // Boxed: the blobs make an answer too big to ride in every message.
+            let result = Box::new(result);
+            let msg = if self.to_core {
                 Message::CoreHostReply(self.id, result)
-            } else {
+            } else if self.tenant == SHELL_TENANT {
                 Message::HostReply(self.id, result)
-            });
+            } else {
+                Message::PluginHostReply(self.tenant, self.id, result)
+            };
+            let _ = tx.send(msg);
         }
     }
 
@@ -1148,7 +1253,7 @@ mod tests {
     fn call_from(channel: &HostChannel, tx: &Sender<Message>) -> HostCall {
         HostCall {
             name: "progress".into(),
-            caller: channel.caller(tx),
+            caller: channel.caller(SHELL_TENANT, tx),
             ..HostCall::default()
         }
     }

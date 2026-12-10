@@ -28,6 +28,12 @@ fn svg(attrs: &str) -> Vec<u8> {
         .into_bytes()
 }
 
+/// Parses `bytes` as drawing them does, keeping only the outcome: the safety
+/// bounds apply there ([`size`] reads a sized root without converting it).
+fn parsed(bytes: &[u8]) -> Result<(), Error> {
+    guarded(|| parse(bytes).map(drop))
+}
+
 fn gzip(bytes: &[u8]) -> Vec<u8> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(bytes).unwrap();
@@ -158,6 +164,53 @@ fn svg_raster_size_percentages() {
         pt(22.0, 13.0)
     );
     assert_eq!(size(&drawing("")).unwrap(), pt(22.0, 13.0));
+}
+
+#[test]
+fn svg_raster_size_is_read_off_the_root() {
+    // A root that gives its size settles it without the text being laid
+    // out: a document whose text is refused when drawn still reports it.
+    let text = "a".repeat(super::MAX_TEXT_CHARS + 1);
+    let doc = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20"><text x="0" y="9">{text}</text></svg>"#
+    );
+    assert_eq!(size(doc.as_bytes()).unwrap(), pt(40.0, 20.0));
+    assert_eq!(rasterize(doc.as_bytes(), 10), Err(Error::TooMuchText));
+    // Without a size or a viewBox it is the extent of what the document
+    // draws, which takes converting it.
+    let drawn =
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="0" y="9">{text}</text></svg>"#);
+    assert_eq!(size(drawn.as_bytes()), Err(Error::TooMuchText));
+}
+
+#[test]
+fn svg_raster_size_off_the_root_is_usvg_s() {
+    for attrs in [
+        r#"width="30" height="20""#,
+        r#"width="30px" height="1in""#,
+        r#"width="2cm" height="10mm""#,
+        r#"width="12pt" height="3pc""#,
+        r#"width="1e1" height="+5""#,
+        r#"viewBox="0 0 32 64""#,
+        r#"viewBox="-5,-5,10,10""#,
+        r#"width="16" viewBox="0 0 32 64""#,
+        r#"height="10" viewBox="0 0 32 64""#,
+        r#"width="50%" viewBox="0 0 24 12""#,
+        r#"width="50%" height="25%" viewBox="0 0 24 12""#,
+        r#"width="30" height="50%" viewBox="0 0 24 12""#,
+        r#"width="abc" height="20" viewBox="0 0 10 40""#,
+        r#"width="30" height="20" viewBox="0 0 0 10""#,
+        r#"width="30" height="20" viewBox="0 0 10""#,
+        r#"width="0" height="10" viewBox="0 0 1 1""#,
+        r#"width="-3" height="10""#,
+        r#"width="2em" height="1ex" viewBox="0 0 1 1""#,
+        r#"width="30""#,
+        r#"width="30" height="20%""#,
+    ] {
+        let doc = svg(attrs);
+        let converted = guarded(|| parse(&doc).map(|tree| points(tree.size())));
+        assert_eq!(size(&doc), converted, "{attrs}");
+    }
 }
 
 #[test]
@@ -596,7 +649,7 @@ fn svg_safety_text_length_is_bounded() {
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><text x="0" y="9">{text}</text></svg>"#
     );
     assert_eq!(rasterize(doc.as_bytes(), 10), Err(Error::TooMuchText));
-    assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+    assert_eq!(parsed(doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -609,7 +662,7 @@ fn svg_safety_text_use_is_bounded() {
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><text id="t">{text}</text></defs>{uses}</svg>"#
     );
     assert_eq!(rasterize(doc.as_bytes(), 10), Err(Error::TooMuchText));
-    assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+    assert_eq!(parsed(doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -622,7 +675,7 @@ fn svg_safety_text_tref_is_bounded() {
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><g id="d">{text}</g></defs>{refs}</svg>"#
     );
     assert_eq!(rasterize(doc.as_bytes(), 10), Err(Error::TooMuchText));
-    assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+    assert_eq!(parsed(doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -633,7 +686,7 @@ fn svg_safety_text_references_under_the_bound_still_parse() {
     let doc = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><text id="t">ok</text></defs>{uses}</svg>"#
     );
-    assert!(size(doc.as_bytes()).is_ok());
+    assert!(parsed(doc.as_bytes()).is_ok());
 }
 
 #[test]
@@ -652,7 +705,7 @@ fn svg_safety_text_reference_fan_out_is_bounded() {
     );
     let tree = xml(&doc).unwrap();
     assert_eq!(check_text(&tree), Err(Error::TooManyNodes));
-    assert_eq!(size(doc.as_bytes()), Err(Error::TooManyNodes));
+    assert_eq!(parsed(doc.as_bytes()), Err(Error::TooManyNodes));
 }
 
 #[test]
@@ -671,7 +724,7 @@ fn svg_safety_text_reference_spelling_matches_usvg() {
         r##"<use href="#t "/>"##.repeat(100),
         r##"<use href="#e" xlink:href="#t"/>"##.repeat(100),
     ] {
-        assert_eq!(size(doc(&uses).as_bytes()), Err(Error::TooMuchText));
+        assert_eq!(parsed(doc(&uses).as_bytes()), Err(Error::TooMuchText));
     }
 }
 
@@ -685,7 +738,7 @@ fn svg_safety_text_tref_does_not_stop_at_a_cycle() {
     let doc = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><g id="A">{text}<text x="0" y="9"><tref href="#A"/></text></g></defs>{uses}</svg>"##
     );
-    assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+    assert_eq!(parsed(doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -700,18 +753,18 @@ fn svg_safety_text_in_clip_paths_is_bounded() {
         )
     };
     assert_eq!(
-        size(doc("objectBoundingBox").as_bytes()),
+        parsed(doc("objectBoundingBox").as_bytes()),
         Err(Error::TooMuchText)
     );
     // A userSpaceOnUse clip path is converted once, so the same text is under
     // the bound however many elements reference it.
-    assert!(size(doc("userSpaceOnUse").as_bytes()).is_ok());
+    assert!(parsed(doc("userSpaceOnUse").as_bytes()).is_ok());
     // One clip path over the bound is refused even with a single reference.
     let big = "a".repeat(super::MAX_TEXT_CHARS + 1);
     let one = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><clipPath id="c"><text x="0" y="9">{big}</text></clipPath></defs><rect width="10" height="10" clip-path="url(#c)"/></svg>"#
     );
-    assert_eq!(size(one.as_bytes()), Err(Error::TooMuchText));
+    assert_eq!(parsed(one.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -723,7 +776,7 @@ fn svg_safety_text_in_markers_is_bounded() {
     let doc = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><marker id="m" markerWidth="1" markerHeight="1"><text x="0" y="9">{text}</text></marker></defs><path d="M0 0{path}" fill="none" stroke="black" marker-mid="url(#m)"/></svg>"#
     );
-    assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+    assert_eq!(parsed(doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -737,7 +790,7 @@ fn svg_safety_inherited_markers_are_bounded() {
     let doc = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><marker id="m" markerWidth="1" markerHeight="1"><text x="0" y="9">{text}</text></marker></defs><g marker-mid="url(#m)">{paths}</g></svg>"#
     );
-    assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+    assert_eq!(parsed(doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -748,7 +801,7 @@ fn svg_safety_linked_resources_are_bounded() {
     let doc = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><clipPath id="b"><text x="0" y="9">{big}</text></clipPath><clipPath id="a" clip-path="url(#b)"/></defs><rect width="10" height="10" clip-path="url(#a)"/></svg>"##
     );
-    assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+    assert_eq!(parsed(doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -760,7 +813,7 @@ fn svg_safety_text_in_masks_is_bounded() {
     let doc = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><mask id="m"><text x="0" y="9">{text}</text></mask></defs>{rects}</svg>"#
     );
-    assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+    assert_eq!(parsed(doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -771,7 +824,7 @@ fn svg_safety_filter_lists_are_bounded() {
     let doc = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><filter id="a"><feImage href="#t"/></filter><filter id="b"><feImage href="#t"/></filter><text id="t" x="0" y="9">{text}</text></defs><rect width="10" height="10" filter="url(#a) url(#b)"/></svg>"##
     );
-    assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+    assert_eq!(parsed(doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -784,7 +837,7 @@ fn svg_safety_text_in_filters_is_bounded_per_reference() {
     let doc = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><filter id="f"><feImage href="#t"/></filter><text id="t" x="0" y="9">{text}</text></defs>{rects}</svg>"##
     );
-    assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+    assert_eq!(parsed(doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -796,7 +849,7 @@ fn svg_safety_stylesheet_resources_follow_use_copies() {
     let doc = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><style>.m{{mask:url(#m)}}</style><defs><mask id="m"><text x="0" y="9">{text}</text></mask><g id="g"><rect class="m" width="10" height="10"/></g></defs>{uses}</svg>"##
     );
-    assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+    assert_eq!(parsed(doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -809,12 +862,12 @@ fn svg_safety_text_in_patterns_is_bounded() {
     let small_doc = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="10" height="10"><text x="0" y="9">{small}</text></pattern></defs>{fills}</svg>"#
     );
-    assert!(size(small_doc.as_bytes()).is_ok());
+    assert!(parsed(small_doc.as_bytes()).is_ok());
     let big = "a".repeat(super::MAX_TEXT_CHARS + 1);
     let big_doc = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="10" height="10"><text x="0" y="9">{big}</text></pattern></defs><rect width="10" height="10" fill="url(#p)"/></svg>"#
     );
-    assert_eq!(size(big_doc.as_bytes()), Err(Error::TooMuchText));
+    assert_eq!(parsed(big_doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -824,7 +877,7 @@ fn svg_safety_text_in_filters_is_bounded() {
     let doc = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><filter id="f"><feImage href="#t"/></filter><text id="t" x="0" y="9">{big}</text></defs><rect width="10" height="10" filter="url(#f)"/></svg>"##
     );
-    assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+    assert_eq!(parsed(doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -847,7 +900,7 @@ fn svg_safety_resource_chains_do_not_overflow_the_stack() {
     let doc = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><clipPath id="c0"><text x="0" y="9">SALE</text></clipPath>{chain}</defs><rect width="10" height="10" clip-path="url(#c4999)"/></svg>"##
     );
-    assert_eq!(size(doc.as_bytes()), Err(Error::TooManyNodes));
+    assert_eq!(parsed(doc.as_bytes()), Err(Error::TooManyNodes));
 }
 
 #[test]
@@ -861,7 +914,7 @@ fn svg_safety_use_chains_do_not_overflow_the_stack() {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><rect id="g0" width="1" height="1"/>{chain}</defs><use href="#g49999"/></svg>"##
     );
     assert!(doc.len() < super::MAX_BYTES);
-    assert_eq!(size(doc.as_bytes()), Err(Error::TooManyNodes));
+    assert_eq!(parsed(doc.as_bytes()), Err(Error::TooManyNodes));
 }
 
 #[test]
@@ -982,7 +1035,7 @@ fn svg_safety_text_free_stylesheet_marker_still_parses() {
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><style>path{{marker-end:url(#a)}}</style><defs><marker id="a" markerWidth="4" markerHeight="4"><path d="M0 0L4 2L0 4z"/></marker></defs>{paths}</svg>"#
     );
     assert_eq!(check(&doc), Ok(false));
-    assert!(size(doc.as_bytes()).is_ok());
+    assert!(parsed(doc.as_bytes()).is_ok());
 }
 
 #[test]

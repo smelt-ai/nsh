@@ -375,6 +375,11 @@ pub(crate) struct State {
     /// `reported` is a text `onChange` reported (not the app's `value`)
     /// that the app has not passed back yet.
     pub(crate) reported_pending: bool,
+    /// The text as last saved (`savedValueUrl`), line breaks as the
+    /// buffer's: what `onModifiedChange` compares the text with.
+    pub(crate) saved: Option<ropey::Rope>,
+    /// Whether the text was other than `saved` when last reported.
+    pub(crate) modified: bool,
     /// The selections last reported (`onSelectionChange`).
     pub(crate) reported_selections: Vec<EditorSelection>,
     /// What a search in the selection searches, carried through edits
@@ -451,6 +456,8 @@ impl State {
             unechoed: std::collections::VecDeque::new(),
             echoes: false,
             reported_pending: false,
+            saved: None,
+            modified: false,
             reported_selections: Vec::new(),
             search_scope: None,
         }
