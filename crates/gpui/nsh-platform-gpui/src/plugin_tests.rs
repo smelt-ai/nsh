@@ -18,7 +18,10 @@ use gpui::{
     VisualTestContext, Window, div, point, px, size,
 };
 use nsh_core::access::Capabilities;
-use nsh_engine::{HostChannel, PluginConfig, Policy};
+use nsh_engine::{
+    FetchEvent, FetchEvents, FetchTask, HostChannel, HttpHead, HttpRequest, Network, PluginConfig,
+    Policy,
+};
 
 use crate::{App, AppOptions, AppView, Bundle, NativeComponent, view::NshView};
 
@@ -195,6 +198,82 @@ fn build_a11y_tree(view: &Entity<AppView>, cx: &mut VisualTestContext) -> (usize
         );
         built.summary()
     })
+}
+
+struct NetworkTask;
+
+impl FetchTask for NetworkTask {
+    fn send(&mut self, _: Vec<u8>) {}
+    fn finish(&mut self) {}
+    fn pause(&mut self, _: bool) {}
+    fn cancel(self: Box<Self>) {}
+}
+
+struct TestNetwork(Arc<Mutex<Vec<String>>>);
+
+impl Network for TestNetwork {
+    fn fetch(&self, request: HttpRequest, mut events: FetchEvents) -> Box<dyn FetchTask> {
+        self.0.lock().unwrap().push(request.url.clone());
+        events(FetchEvent::Head(HttpHead {
+            status: 200,
+            url: request.url,
+            ..HttpHead::default()
+        }));
+        events(FetchEvent::Data(b"from host".to_vec()));
+        events(FetchEvent::End);
+        Box::new(NetworkTask)
+    }
+}
+
+#[gpui::test]
+fn guest_fetch_uses_host_network(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    crate::set_ui_sets(vec![nsh_base::registry()]);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let posts = Posts::default();
+    let (view, cx) = cx.add_window_view(|window, cx| AppView::new(inline_options(), window, cx));
+    view.update(cx, |v, _| {
+        v.set_network(Some(Arc::new(TestNetwork(requests.clone()))));
+    });
+    let shell_host = view.read_with(cx, |v, _| v.host());
+    attach_probe(&shell_host, &posts);
+    let start = Instant::now();
+    view.update(cx, |v, _| {
+        v.load(App::Js(bundle_tsx(
+            r#"import { host, mount, View } from "nsh";
+               host.post("probe", "shell.ready"); mount(() => <View />);"#,
+            true,
+            &["probe"],
+        )));
+    });
+    assert!(wait_probe(cx, &posts, "shell.ready", start, 5.0).is_some());
+
+    let plugin_host = HostChannel::new();
+    attach_probe(&plugin_host, &posts);
+    let start = Instant::now();
+    view.update(cx, |v, _| {
+        v.load_plugin(
+            PluginConfig::new(
+                "fetch-plugin",
+                bundle_tsx(
+                    r#"import { host } from "nsh";
+                       fetch("https://example.com/guest")
+                         .then(response => response.text())
+                         .then(text => host.post("probe", text))
+                         .catch(error => host.post("probe", `error: ${error}`));"#,
+                    true,
+                    &["probe"],
+                ),
+            )
+            .with_host(plugin_host),
+        );
+    });
+    assert!(
+        wait_probe(cx, &posts, "from host", start, 5.0).is_some(),
+        "guest fetch did not receive the injected response: {:?}",
+        posts.lock().unwrap()
+    );
+    assert_eq!(&*requests.lock().unwrap(), &["https://example.com/guest"]);
 }
 
 pub(crate) fn guest_plugins(cx: &mut TestAppContext) {

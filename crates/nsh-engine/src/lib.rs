@@ -3085,6 +3085,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 network: config.network.clone(),
                 tx,
                 queue: NetworkQueue::default(),
+                deferred: FxHashMap::default(),
                 inflight: FxHashMap::default(),
                 tasks: Vec::new(),
                 abandoned: Vec::new(),
@@ -3249,7 +3250,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             sink.root_resized(id, size);
         }
         state.report_handled(&**sink);
-        state.net.pump(script, &mut state.core);
+        state.net.pump(script, &mut state.core, &mut state.plugins);
         state.load_chunks(script, &**sink);
         state.request_frame(script, &**sink);
         driver.check_stopped();
@@ -3347,7 +3348,9 @@ impl<M: TextEngine + 'static> Driver<M> {
                 true
             }
             Message::UnloadPlugin(id) => {
-                self.state.plugins.unload(&id, &mut self.state.core);
+                self.state
+                    .plugins
+                    .unload(&id, &mut self.state.core, &mut self.state.net);
                 true
             }
             Message::SnapshotStats(done) => {
@@ -3563,7 +3566,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         let tasks = turn_start.map(|s| s.elapsed());
         state.load_fonts(script, assets.as_deref(), &**sink);
         let mut batch = state.commit(script);
-        if state.plugins.reap_stopped(&mut state.core, &**sink)
+        if state
+            .plugins
+            .reap_stopped(&mut state.core, &**sink, &mut state.net)
             && let Some(cleanup) = state.commit(script)
         {
             match &mut batch {
@@ -3590,7 +3595,18 @@ impl<M: TextEngine + 'static> Driver<M> {
             sink.root_resized(id, size);
         }
         state.report_handled(&**sink);
-        state.net.pump(script, &mut state.core);
+        state.net.pump(script, &mut state.core, &mut state.plugins);
+        // A rejection callback can stop a guest after the first reap.
+        if state
+            .plugins
+            .reap_stopped(&mut state.core, &**sink, &mut state.net)
+        {
+            let cleanup = state.commit(script);
+            if !self.quitting {
+                state.submit_mount(&**sink, cleanup);
+            }
+            state.run_on_main_thread(&**sink);
+        }
         state.load_chunks(script, &**sink);
         state.request_frame(script, &**sink);
         self.check_stopped();
@@ -3848,8 +3864,13 @@ struct State<M: TextEngine> {
 /// (`nsh_core::element::fetch`, [`Core::take_fetches`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Requester {
-    Js(RequestId),
+    Js(TenantId, RequestId),
     Task(u32),
+}
+
+enum FetchRefusal {
+    PluginAsset,
+    Access(access::Refused),
 }
 
 /// Requests between the app (JS and Rust components' tasks) and the
@@ -3858,6 +3879,8 @@ struct Net {
     network: Option<Arc<dyn Network>>,
     tx: Sender<Message>,
     queue: NetworkQueue,
+    /// Operations following an inline rejection wait for its JS reactions.
+    deferred: FxHashMap<TenantId, Vec<(RequestId, FetchOp)>>,
     inflight: FxHashMap<Requester, Inflight>,
     /// The tasks' requests taken from the core, and those they gave up
     /// (reused buffers).
@@ -3876,11 +3899,10 @@ struct Net {
     runtime: tokio::runtime::Handle,
 }
 
-/// The task of a request for a bundled file while it is read: the read
-/// finishes on its own, and a cancelled request drops what it gives.
-struct AssetTask;
+/// A request that finishes without a platform network task.
+struct NoopTask;
 
-impl FetchTask for AssetTask {
+impl FetchTask for NoopTask {
     fn send(&mut self, _: Vec<u8>) {}
     fn finish(&mut self) {}
     fn pause(&mut self, _: bool) {}
@@ -3917,6 +3939,7 @@ struct Inflight {
     task: Box<dyn FetchTask>,
     /// The hop the task is.
     hop: u64,
+    access: Arc<nsh_core::access::Access>,
     /// Requests whose redirects the engine follows (to check each hop).
     followed: Option<access::Followed>,
     /// The `asset:/` URL a download of a bundled file answers at
@@ -3933,7 +3956,12 @@ impl Net {
 
     /// Hands what JS and the components' tasks asked of their requests to
     /// the network.
-    fn pump<M: TextEngine>(&mut self, script: Option<&Script>, core: &mut Core<M>) {
+    fn pump<M: TextEngine>(
+        &mut self,
+        script: Option<&Script>,
+        core: &mut Core<M>,
+        plugins: &mut plugins::Plugins,
+    ) {
         let mut abandoned = std::mem::take(&mut self.abandoned);
         core.take_fetches(&mut self.tasks, &mut abandoned);
         for id in abandoned.drain(..) {
@@ -3942,19 +3970,88 @@ impl Net {
         self.abandoned = abandoned;
         let mut tasks = std::mem::take(&mut self.tasks);
         for (id, request) in tasks.drain(..) {
-            if let Err(refused) = self.request(Requester::Task(id), request) {
+            if let Err(refused) = self.request(Requester::Task(id), request, self.access.clone()) {
                 core.fetch_refused(id, refused.message, refused.url);
             }
         }
         self.tasks = tasks;
-        let Some(script) = script else { return };
-        script.take_network(&mut self.queue);
-        for (id, op) in std::mem::take(&mut self.queue.ops) {
-            let who = Requester::Js(id);
+        if let Some(script) = script {
+            script.take_network(&mut self.queue);
+            self.pump_script(SHELL_TENANT, self.access.clone(), |id, refusal| {
+                Self::refuse(script, id, refusal);
+            });
+        }
+        for tenant in plugins.tenants() {
+            if let Some(vm) = plugins.get_mut(tenant) {
+                vm.script.take_network(&mut self.queue);
+                let access = vm.access.clone();
+                self.pump_script(tenant, access, |id, refusal| {
+                    vm.run_charged(|script| Self::refuse(script, id, refusal));
+                });
+            }
+        }
+    }
+
+    fn refuse(script: &Script, id: RequestId, refusal: FetchRefusal) {
+        match refusal {
+            FetchRefusal::PluginAsset => script.fetch_event(
+                id,
+                FetchEvent::Failed("plugins have no bundled assets".into()),
+            ),
+            FetchRefusal::Access(refused) => {
+                script.fetch_refused(id, &refused.message, &refused.url)
+            }
+        }
+    }
+
+    fn pump_script(
+        &mut self,
+        tenant: TenantId,
+        access: Arc<nsh_core::access::Access>,
+        mut reject: impl FnMut(RequestId, FetchRefusal),
+    ) {
+        let mut ops = std::mem::take(&mut self.queue.ops);
+        if let Some(mut deferred) = self.deferred.remove(&tenant) {
+            // A reaction to the refusal can abort a start already taken from
+            // JS. It must never reach the platform, even though its cancel was
+            // queued after that start.
+            let cancelled: rustc_hash::FxHashSet<_> = ops
+                .iter()
+                .filter_map(|(id, op)| matches!(op, FetchOp::Cancel).then_some(*id))
+                .collect();
+            let unstarted: rustc_hash::FxHashSet<_> = deferred
+                .iter()
+                .filter_map(|(id, op)| {
+                    (cancelled.contains(id) && matches!(op, FetchOp::Start(_))).then_some(*id)
+                })
+                .collect();
+            deferred.retain(|(id, _)| !unstarted.contains(id));
+            ops.retain(|(id, _)| !unstarted.contains(id));
+            deferred.append(&mut ops);
+            ops = deferred;
+        }
+        let mut ops = ops.into_iter();
+        while let Some((id, op)) = ops.next() {
+            let who = Requester::Js(tenant, id);
             match op {
                 FetchOp::Start(request) => {
-                    if let Err(refused) = self.request(who, request) {
-                        script.fetch_refused(id, &refused.message, &refused.url);
+                    let refusal = if tenant != SHELL_TENANT && is_asset(&request.url) {
+                        Some(FetchRefusal::PluginAsset)
+                    } else {
+                        self.request(who, request, access.clone())
+                            .err()
+                            .map(FetchRefusal::Access)
+                    };
+                    if let Some(refusal) = refusal {
+                        reject(id, refusal);
+                        let remaining: Vec<_> = ops.collect();
+                        if !remaining.is_empty() {
+                            self.deferred.insert(tenant, remaining);
+                        }
+                        // The callback ran microtasks after the commit. Their
+                        // ops, host calls and network work need another turn.
+                        let _ = self.tx.send(Message::Wake);
+                        break;
                     }
                 }
                 FetchOp::Send(chunk) => {
@@ -3984,52 +4081,81 @@ impl Net {
         }
     }
 
+    fn cancel_tenant(&mut self, tenant: TenantId) {
+        self.deferred.remove(&tenant);
+        let requests: Vec<_> = self
+            .inflight
+            .keys()
+            .copied()
+            .filter(|who| matches!(who, Requester::Js(owner, _) if *owner == tenant))
+            .collect();
+        for who in requests {
+            self.cancel(who);
+        }
+    }
+
     /// Makes `who`'s request, if the app may (else why not). Bundled files
     /// are the app's own: their requests need no capability.
-    fn request(&mut self, who: Requester, mut request: HttpRequest) -> Result<(), access::Refused> {
+    fn request(
+        &mut self,
+        who: Requester,
+        mut request: HttpRequest,
+        access: Arc<nsh_core::access::Access>,
+    ) -> Result<(), access::Refused> {
         if is_asset(&request.url) {
-            self.asset(who, request);
+            self.asset(who, request, access);
             return Ok(());
         }
-        if self.access.is_unrestricted() {
-            self.start(who, request, None);
+        if access.is_unrestricted() {
+            self.start(who, request, None, access);
             return Ok(());
         }
         // The request goes out with the URL the check granted: Rust's and
         // `registerFont`'s URLs come as written, `fetch`'s already parsed.
-        match self.access.http_url(&request.method, &request.url) {
+        match access.http_url(&request.method, &request.url) {
             Some(url) => request.url = url.into_owned(),
             None => return Err(access::refused(&request.method, &request.url)),
         }
         if request.follow_redirects {
             let hop = access::hop(&request);
             let followed = access::Followed { request, hops: 0 };
-            self.start(who, hop, Some(followed));
+            self.start(who, hop, Some(followed), access);
         } else {
-            self.start(who, request, None);
+            self.start(who, request, None, access);
         }
         Ok(())
     }
 
     /// Hands one request (or redirect hop) to the network.
-    fn start(&mut self, id: Requester, request: HttpRequest, followed: Option<access::Followed>) {
+    fn start(
+        &mut self,
+        id: Requester,
+        request: HttpRequest,
+        followed: Option<access::Followed>,
+        access: Arc<nsh_core::access::Access>,
+    ) {
         self.hops += 1;
         let hop = self.hops;
-        let Some(network) = &self.network else {
-            let failed = FetchEvent::Failed("this host has no network stack".to_owned());
-            let _ = self.tx.send(Message::Fetch(id, hop, failed));
-            return;
+        let task: Box<dyn FetchTask> = match &self.network {
+            Some(network) => {
+                let tx = self.tx.clone();
+                let events: FetchEvents = Box::new(move |event| {
+                    let _ = tx.send(Message::Fetch(id, hop, event));
+                });
+                network.fetch(request, events)
+            }
+            None => {
+                let failed = FetchEvent::Failed("this host has no network stack".to_owned());
+                let _ = self.tx.send(Message::Fetch(id, hop, failed));
+                Box::new(NoopTask)
+            }
         };
-        let tx = self.tx.clone();
-        let events: FetchEvents = Box::new(move |event| {
-            let _ = tx.send(Message::Fetch(id, hop, event));
-        });
-        let task = network.fetch(request, events);
         self.inflight.insert(
             id,
             Inflight {
                 task,
                 hop,
+                access,
                 followed,
                 asset: None,
             },
@@ -4040,7 +4166,12 @@ impl Net {
     /// the host's assets: read on the runtime's blocking pool, which reports
     /// with [`Message::AssetRead`] (in WebAssembly, which has no threads,
     /// here).
-    fn asset(&mut self, who: Requester, mut request: HttpRequest) {
+    fn asset(
+        &mut self,
+        who: Requester,
+        mut request: HttpRequest,
+        access: Arc<nsh_core::access::Access>,
+    ) {
         request.url = asset_response_url(&request.url);
         let file = asset_file(&request.url).to_owned();
         self.hops += 1;
@@ -4048,8 +4179,9 @@ impl Net {
         self.inflight.insert(
             who,
             Inflight {
-                task: Box::new(AssetTask),
+                task: Box::new(NoopTask),
                 hop,
+                access,
                 followed: None,
                 asset: None,
             },
@@ -4137,9 +4269,11 @@ impl Net {
             Err(error) => {
                 match (self.assets.as_ref()).and_then(|a| a.url(asset_file(&request.url))) {
                     Some(url) => {
-                        self.inflight.remove(&who);
+                        let Some(inflight) = self.inflight.remove(&who) else {
+                            return;
+                        };
                         let uri = request.url.clone();
-                        self.start(who, HttpRequest { url, ..request }, None);
+                        self.start(who, HttpRequest { url, ..request }, None, inflight.access);
                         if let Some(download) = self.inflight.get_mut(&who) {
                             download.asset = Some(uri);
                         }
@@ -4163,9 +4297,6 @@ impl Net {
         hop: u64,
         event: FetchEvent,
     ) -> Option<Result<FetchEvent, access::Refused>> {
-        if self.network.is_none() {
-            return Some(Ok(event));
-        }
         let inflight = self.inflight.get_mut(&id).filter(|i| i.hop == hop)?;
         match event {
             FetchEvent::Head(mut head) => {
@@ -4196,7 +4327,7 @@ impl Net {
                 let Some(followed) = &mut inflight.followed else {
                     return Some(Ok(FetchEvent::Head(head)));
                 };
-                match access::next(&self.access, followed, head) {
+                match access::next(&inflight.access, followed, head) {
                     access::Next::Done(head) => Some(Ok(FetchEvent::Head(head))),
                     access::Next::Fail(message) => {
                         if let Some(i) = self.inflight.remove(&id) {
@@ -4214,7 +4345,7 @@ impl Net {
                         let i = self.inflight.remove(&id)?;
                         let followed = i.followed;
                         i.task.cancel();
-                        self.start(id, request, followed);
+                        self.start(id, request, followed, i.access);
                         None
                     }
                 }
@@ -5123,12 +5254,17 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         Message::Remount => state.core.remount(),
         Message::Fetch(who, hop, event) => match (who, state.net.event(who, hop, event)) {
             (_, None) => {}
-            (Requester::Js(id), Some(event)) => {
-                if let Some(script) = script {
-                    match event {
-                        Ok(event) => script.fetch_event(id, event),
-                        Err(refused) => script.fetch_refused(id, &refused.message, &refused.url),
+            (Requester::Js(tenant, id), Some(event)) => {
+                let deliver = |script: &Script| match event {
+                    Ok(event) => script.fetch_event(id, event),
+                    Err(refused) => script.fetch_refused(id, &refused.message, &refused.url),
+                };
+                if tenant == SHELL_TENANT {
+                    if let Some(script) = script {
+                        deliver(script);
                     }
+                } else if let Some(vm) = state.plugins.get_mut(tenant) {
+                    vm.run_charged(deliver);
                 }
             }
             (Requester::Task(id), Some(Ok(event))) => {

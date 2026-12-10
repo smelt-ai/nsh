@@ -8,8 +8,8 @@ use std::{
 
 use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Size, geometry::px};
 use nsh_engine::{
-    Bundle, Engine, EngineConfig, FetchEvent, FetchEvents, FetchTask, HttpBody, HttpHead,
-    HttpRequest, MountSink, Network,
+    App, Bundle, Engine, EngineConfig, FetchEvent, FetchEvents, FetchTask, HostChannel, HttpBody,
+    HttpHead, HttpRequest, MountSink, Network, PluginConfig, Policy,
 };
 
 struct Sink(mpsc::Sender<MountBatch>);
@@ -172,6 +172,425 @@ fn fetch_round_trips_through_the_platform_network() {
     assert_eq!(*cancelled.lock().unwrap(), ["https://example.com/slow"]);
 }
 
+#[test]
+fn plugin_fetch_responses_return_to_the_requesting_vm() {
+    fn bundle(name: &str) -> Bundle {
+        let source = format!(
+            r#"import {{ host }} from "nsh";
+fetch("https://example.com/{name}").then(r => r.text())
+  .then(text => host.post("probe", text));"#
+        );
+        let code = nsh_bundler::compile_module("App.tsx", &source, &[]).unwrap();
+        let mut capabilities = nsh_core::access::Capabilities::all();
+        capabilities.host = vec!["probe".into()];
+        let mut policy = Policy::default();
+        policy.declared = Some(capabilities);
+        Bundle::source(code).with_policy(policy)
+    }
+    let (tx, rx) = mpsc::channel();
+    let channel = |name: &'static str| {
+        let host = HostChannel::new();
+        let tx = tx.clone();
+        host.handle("probe", move |call| {
+            tx.send((name, call.data().as_str().unwrap().to_owned()))
+                .unwrap();
+        });
+        host
+    };
+    let mut config = EngineConfig::new(App::Js(bundle("shell")));
+    config.network = Some(Arc::new(EchoNetwork::default()));
+    config.host = channel("shell");
+    let (mounts, _) = mpsc::channel();
+    let engine = Engine::start(config, || ApproxTextEngine, Sink(mounts)).unwrap();
+    for name in ["one", "two"] {
+        engine
+            .control()
+            .load_plugin(PluginConfig::new(name, bundle(name)).with_host(channel(name)));
+    }
+    let mut responses = Vec::new();
+    for _ in 0..3 {
+        let response = rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|err| panic!("fetch response: {err}, received {responses:?}"));
+        responses.push(response);
+    }
+    responses.sort();
+    assert_eq!(
+        responses,
+        [
+            ("one", "GET https://example.com/one ".into()),
+            ("shell", "GET https://example.com/shell ".into()),
+            ("two", "GET https://example.com/two ".into()),
+        ]
+    );
+}
+
+#[test]
+fn plugin_fetch_without_network_rejects() {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+import { host } from "nsh";
+fetch("https://example.com/").then(
+  () => host.post("probe", "unexpected success"),
+  error => host.post("probe", error.message),
+);
+"#,
+        &[],
+    )
+    .unwrap();
+    let mut capabilities = nsh_core::access::Capabilities::all();
+    capabilities.host = vec!["probe".into()];
+    let mut policy = Policy::default();
+    policy.declared = Some(capabilities);
+    let (tx, rx) = mpsc::channel();
+    let host = HostChannel::new();
+    host.handle("probe", move |call| tx.send(call.data().clone()).unwrap());
+    let config = EngineConfig::new(App::Js(Bundle::source(String::new())));
+    let (mounts, _) = mpsc::channel();
+    let engine = Engine::start(config, || ApproxTextEngine, Sink(mounts)).unwrap();
+    engine.control().load_plugin(
+        PluginConfig::new("plugin", Bundle::source(code).with_policy(policy)).with_host(host),
+    );
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "Network request failed: this host has no network stack"
+    );
+}
+
+#[test]
+fn plugin_fetch_cannot_read_the_shells_bundled_assets() {
+    struct ShellAssets;
+    impl nsh_engine::Assets for ShellAssets {
+        fn read(&self, _: &str) -> Result<Vec<u8>, String> {
+            Ok(b"shell-only".to_vec())
+        }
+    }
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+import { host } from "nsh";
+fetch("asset:/shell-secret").then(r => r.text())
+  .then(text => host.post("probe", text), () => host.post("probe", "refused"));
+"#,
+        &[],
+    )
+    .unwrap();
+    let mut capabilities = nsh_core::access::Capabilities::all();
+    capabilities.host = vec!["probe".into()];
+    let mut policy = Policy::default();
+    policy.declared = Some(capabilities);
+    let (tx, rx) = mpsc::channel();
+    let host = HostChannel::new();
+    host.handle("probe", move |call| tx.send(call.data().clone()).unwrap());
+    let mut config = EngineConfig::new(App::Js(Bundle::source(String::new())));
+    config.assets = Some(Arc::new(ShellAssets));
+    let (mounts, _) = mpsc::channel();
+    let engine = Engine::start(config, || ApproxTextEngine, Sink(mounts)).unwrap();
+    engine.control().load_plugin(
+        PluginConfig::new("plugin", Bundle::source(code).with_policy(policy)).with_host(host),
+    );
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "refused");
+}
+
+#[test]
+fn plugin_fetch_is_cancelled_when_the_plugin_is_replaced() {
+    struct HeldNetwork {
+        started: mpsc::Sender<(String, FetchEvents)>,
+        cancelled: mpsc::Sender<String>,
+    }
+    impl Network for HeldNetwork {
+        fn fetch(&self, request: HttpRequest, events: FetchEvents) -> Box<dyn FetchTask> {
+            self.started.send((request.url.clone(), events)).unwrap();
+            let cancelled = self.cancelled.clone();
+            Box::new(Task(Some(Box::new(move || {
+                cancelled.send(request.url).unwrap();
+            }))))
+        }
+    }
+    let (started_tx, started_rx) = mpsc::channel();
+    let (cancel_tx, cancel_rx) = mpsc::channel();
+    let mut config = EngineConfig::new(App::Js(Bundle::source(String::new())));
+    config.network = Some(Arc::new(HeldNetwork {
+        started: started_tx,
+        cancelled: cancel_tx,
+    }));
+    let (mounts, _) = mpsc::channel();
+    let engine = Engine::start(config, || ApproxTextEngine, Sink(mounts)).unwrap();
+    let (posts_tx, posts_rx) = mpsc::channel();
+    let load = |name: &str| {
+        let code = nsh_bundler::compile_module(
+            "App.tsx",
+            &format!(
+                r#"
+import {{ host }} from "nsh";
+fetch("https://example.com/{name}").then(r => r.text()).then(t => host.post("probe", t));
+"#
+            ),
+            &[],
+        )
+        .unwrap();
+        let host = HostChannel::new();
+        let tx = posts_tx.clone();
+        host.handle("probe", move |call| tx.send(call.data().clone()).unwrap());
+        let mut capabilities = nsh_core::access::Capabilities::all();
+        capabilities.host = vec!["probe".into()];
+        let mut policy = Policy::default();
+        policy.declared = Some(capabilities);
+        engine.control().load_plugin(
+            PluginConfig::new("plugin", Bundle::source(code).with_policy(policy)).with_host(host),
+        );
+    };
+    load("old");
+    let (old_url, mut old_events) = started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    load("new");
+    let (new_url, mut new_events) = started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        cancel_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("old request cancelled"),
+        old_url
+    );
+    for (events, url, text) in [
+        (&mut old_events, old_url, "stale"),
+        (&mut new_events, new_url, "fresh"),
+    ] {
+        events(FetchEvent::Head(HttpHead {
+            status: 200,
+            url,
+            ..HttpHead::default()
+        }));
+        events(FetchEvent::Data(text.as_bytes().to_vec()));
+        events(FetchEvent::End);
+    }
+    assert_eq!(
+        posts_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "fresh"
+    );
+    assert!(posts_rx.try_recv().is_err());
+}
+
+fn settle_startup(engine: &Engine) {
+    let (tx, rx) = mpsc::channel();
+    engine.control().flush(move |_| tx.send(()).unwrap());
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
+fn restricted_plugin(source: &str, host: HostChannel) -> PluginConfig {
+    let code = nsh_bundler::compile_module("App.tsx", source, &[]).unwrap();
+    let mut capabilities = nsh_core::access::Capabilities::from_json(&serde_json::json!({
+        "network": { "hosts": ["api.example.com"] }
+    }))
+    .unwrap();
+    capabilities.host = vec!["probe".into()];
+    let policy = Policy {
+        declared: Some(capabilities),
+        ..Policy::default()
+    };
+    PluginConfig::new("restricted", Bundle::source(code).with_policy(policy)).with_host(host)
+}
+
+#[test]
+fn plugin_fetch_from_refusal_catch_starts_without_an_external_wake() {
+    let (tx, rx) = mpsc::channel();
+    let host = HostChannel::new();
+    host.handle("probe", move |call| tx.send(call.data().clone()).unwrap());
+    let mut config = EngineConfig::new(App::Js(Bundle::source(String::new())));
+    config.network = Some(Arc::new(EchoNetwork::default()));
+    let (mounts, _) = mpsc::channel();
+    let engine = Engine::start(config, || ApproxTextEngine, Sink(mounts)).unwrap();
+    settle_startup(&engine);
+    engine.control().load_plugin(restricted_plugin(
+        r#"import { host } from "nsh";
+fetch("https://evil.io/").catch(() => fetch("https://api.example.com/retry"))
+  .then(r => r.text()).then(text => host.post("probe", text));"#,
+        host,
+    ));
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).expect("retry hung"),
+        "GET https://api.example.com/retry "
+    );
+}
+
+#[test]
+fn shell_refusal_reactions_commit_and_start_the_next_request() {
+    let source = r#"import { host } from "nsh";
+fetch("https://evil.io/").catch(() => {
+  host.post("probe", "refused");
+  return fetch("https://api.example.com/retry");
+}).then(r => r.text()).then(text => host.post("probe", text));"#;
+    let code = nsh_bundler::compile_module("App.tsx", source, &[]).unwrap();
+    let mut capabilities = nsh_core::access::Capabilities::from_json(&serde_json::json!({
+        "network": { "hosts": ["api.example.com"] }
+    }))
+    .unwrap();
+    capabilities.host = vec!["probe".into()];
+    let policy = Policy {
+        declared: Some(capabilities),
+        ..Policy::default()
+    };
+    let (tx, rx) = mpsc::channel();
+    let host = HostChannel::new();
+    host.handle("probe", move |call| tx.send(call.data().clone()).unwrap());
+    let mut config = EngineConfig::new(App::Js(Bundle::source(code).with_policy(policy)));
+    config.network = Some(Arc::new(EchoNetwork::default()));
+    config.host = host;
+    let (mounts, _) = mpsc::channel();
+    let _engine = Engine::start(config, || ApproxTextEngine, Sink(mounts)).unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "refused");
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "GET https://api.example.com/retry "
+    );
+}
+
+#[test]
+fn local_engine_drains_refusal_reactions_in_its_pump() {
+    struct Immediate;
+    impl Network for Immediate {
+        fn fetch(&self, request: HttpRequest, mut events: FetchEvents) -> Box<dyn FetchTask> {
+            events(FetchEvent::Head(HttpHead {
+                status: 200,
+                url: request.url,
+                ..HttpHead::default()
+            }));
+            events(FetchEvent::Data(b"ok".to_vec()));
+            events(FetchEvent::End);
+            Box::new(Task(None))
+        }
+    }
+    let source = r#"import { host } from "nsh";
+fetch("https://evil.io/").catch(() => fetch("https://api.example.com/retry"))
+  .then(r => r.text()).then(text => host.post("probe", text));"#;
+    let code = nsh_bundler::compile_module("App.tsx", source, &[]).unwrap();
+    let mut capabilities = nsh_core::access::Capabilities::from_json(&serde_json::json!({
+        "network": { "hosts": ["api.example.com"] }
+    }))
+    .unwrap();
+    capabilities.host = vec!["probe".into()];
+    let policy = Policy {
+        declared: Some(capabilities),
+        ..Policy::default()
+    };
+    let (tx, rx) = mpsc::channel();
+    let host = HostChannel::new();
+    host.handle("probe", move |call| tx.send(call.data().clone()).unwrap());
+    let mut config = EngineConfig::new(App::Js(Bundle::source(code).with_policy(policy)));
+    config.network = Some(Arc::new(Immediate));
+    config.host = host;
+    let (mounts, _) = mpsc::channel();
+    let mut engine =
+        nsh_engine::LocalEngine::start(config, ApproxTextEngine, Sink(mounts)).unwrap();
+    engine.pump();
+    assert_eq!(rx.try_recv().expect("retry was not drained"), "ok");
+}
+
+#[test]
+fn plugin_asset_refusal_catch_starts_an_allowed_request() {
+    let (tx, rx) = mpsc::channel();
+    let host = HostChannel::new();
+    host.handle("probe", move |call| tx.send(call.data().clone()).unwrap());
+    let mut config = EngineConfig::new(App::Js(Bundle::source(String::new())));
+    config.network = Some(Arc::new(EchoNetwork::default()));
+    let (mounts, _) = mpsc::channel();
+    let engine = Engine::start(config, || ApproxTextEngine, Sink(mounts)).unwrap();
+    settle_startup(&engine);
+    engine.control().load_plugin(restricted_plugin(
+        r#"import { host } from "nsh";
+fetch("asset:/secret").catch(() => fetch("https://api.example.com/retry"))
+  .then(r => r.text()).then(text => host.post("probe", text));"#,
+        host,
+    ));
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "GET https://api.example.com/retry "
+    );
+}
+
+#[test]
+fn plugin_refusal_catch_can_cancel_a_request_in_the_same_batch() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = mpsc::channel();
+    let host = HostChannel::new();
+    host.handle("probe", move |call| tx.send(call.data().clone()).unwrap());
+    let mut config = EngineConfig::new(App::Js(Bundle::source(String::new())));
+    config.network = Some(Arc::new(RedirectNetwork { seen: seen.clone() }));
+    let (mounts, _) = mpsc::channel();
+    let engine = Engine::start(config, || ApproxTextEngine, Sink(mounts)).unwrap();
+    settle_startup(&engine);
+    engine.control().load_plugin(restricted_plugin(
+        r#"import { host } from "nsh";
+const controller = new AbortController();
+fetch("https://evil.io/").catch(() => controller.abort());
+fetch("https://api.example.com/cancelled", { signal: controller.signal })
+  .catch(e => host.post("probe", e.name));"#,
+        host,
+    ));
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "AbortError"
+    );
+    // Wait until the engine has completed the turn that delivered the rejection.
+    let (done, finished) = mpsc::channel();
+    engine.control().flush(move |_| done.send(()).unwrap());
+    finished.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(*seen.lock().unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn slow_platform_start_is_not_charged_as_plugin_cpu() {
+    struct SlowStart {
+        started: mpsc::Sender<()>,
+        cancelled: mpsc::Sender<()>,
+    }
+    impl Network for SlowStart {
+        fn fetch(&self, _: HttpRequest, _: FetchEvents) -> Box<dyn FetchTask> {
+            std::thread::sleep(Duration::from_millis(150));
+            self.started.send(()).unwrap();
+            let cancelled = self.cancelled.clone();
+            Box::new(Task(Some(Box::new(move || {
+                cancelled.send(()).unwrap();
+            }))))
+        }
+    }
+    struct Reports(mpsc::Sender<String>);
+    impl MountSink for Reports {
+        fn submit(&self, _: MountBatch) {}
+        fn report_error(&self, message: &str) {
+            self.0.send(message.to_owned()).unwrap();
+        }
+    }
+    let (started_tx, started_rx) = mpsc::channel();
+    let (cancel_tx, cancel_rx) = mpsc::channel();
+    let (report_tx, report_rx) = mpsc::channel();
+    let mut config = EngineConfig::new(App::Js(Bundle::source(String::new())));
+    config.network = Some(Arc::new(SlowStart {
+        started: started_tx,
+        cancelled: cancel_tx,
+    }));
+    let engine = Engine::start(config, || ApproxTextEngine, Reports(report_tx)).unwrap();
+    settle_startup(&engine);
+    engine.control().load_plugin(
+        restricted_plugin("fetch('https://api.example.com/held');", HostChannel::new())
+            .with_cpu_window_budget(Some(Duration::from_millis(50))),
+    );
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_else(|err| {
+            panic!(
+                "request not started: {err}; report: {:?}",
+                report_rx.try_recv()
+            )
+        });
+    settle_startup(&engine);
+    assert!(report_rx.try_recv().is_err(), "platform time stopped plugin");
+    assert!(cancel_rx.try_recv().is_err(), "request cancelled prematurely");
+    engine.control().unload_plugin("restricted");
+    cancel_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("request not cancelled on unload");
+}
+
 /// Redirects `/hop/<url>` to `<url>`; answers everything else.
 struct RedirectNetwork {
     seen: Arc<Mutex<Vec<String>>>,
@@ -206,6 +625,60 @@ impl Network for RedirectNetwork {
         answer(events, head, body);
         Box::new(Task(None))
     }
+}
+
+#[test]
+fn plugin_fetch_enforces_its_own_capabilities_on_redirects() {
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+import { host } from "nsh";
+const outcome = p => p.then(r => r.text(), e => `${e.name} ${e.code} ${e.resource}`);
+Promise.all([
+  outcome(fetch("https://evil.io/")),
+  outcome(fetch("https://api.example.com/hop/https://evil.io/steal")),
+  outcome(fetch("https://api.example.com/ok")),
+]).then(results => host.post("probe", results));
+"#,
+        &[],
+    )
+    .unwrap();
+    let mut capabilities = nsh_core::access::Capabilities::from_json(&serde_json::json!({
+        "network": { "hosts": ["api.example.com"] }
+    }))
+    .unwrap();
+    capabilities.host = vec!["probe".into()];
+    let mut policy = Policy::default();
+    policy.declared = Some(capabilities);
+    let plugin = Bundle::source(code).with_policy(policy);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = mpsc::channel();
+    let host = HostChannel::new();
+    host.handle("probe", move |call| tx.send(call.data().clone()).unwrap());
+    let mut config = EngineConfig::new(App::Js(Bundle::source(String::new())));
+    config.network = Some(Arc::new(RedirectNetwork { seen: seen.clone() }));
+    let (mounts, _) = mpsc::channel();
+    let engine = Engine::start(config, || ApproxTextEngine, Sink(mounts)).unwrap();
+    engine
+        .control()
+        .load_plugin(PluginConfig::new("restricted", plugin).with_host(host));
+    let result = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("plugin results");
+    let results = result.as_array().unwrap();
+    assert_eq!(results[0], "TypeError ERR_ACCESS_DENIED https://evil.io/");
+    assert_eq!(
+        results[1],
+        "TypeError ERR_ACCESS_DENIED https://evil.io/steal"
+    );
+    assert_eq!(results[2], "ok");
+    assert!(
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|url| url.starts_with("https://evil.io/"))
+    );
 }
 
 const CHECKED_APP: &str = r#"

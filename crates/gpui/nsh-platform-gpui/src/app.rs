@@ -357,6 +357,7 @@ pub struct AppView {
     /// Answers the apps' picks in place of GPUI's open dialog
     /// ([`AppView::set_picker`]).
     picker: RefCell<Option<Arc<dyn nsh_core::picker::PickerBackend>>>,
+    network: RefCell<Option<Arc<dyn nsh_engine::Network>>>,
     #[cfg(feature = "dev")]
     pub(crate) dev: RefCell<Option<crate::dev::DevSession>>,
 }
@@ -414,6 +415,7 @@ impl AppView {
             options: RefCell::new(options),
             tabbed: std::cell::Cell::new(false),
             picker: RefCell::new(None),
+            network: RefCell::new(None),
             _keystrokes: cx.observe_keystrokes(Self::tab_entered),
             #[cfg(feature = "dev")]
             dev: RefCell::new(None),
@@ -430,6 +432,9 @@ impl AppView {
         self.surface.native.set_access(Arc::new(access));
         let options = self.options.borrow();
         let mut config = engine_config(&options, app);
+        if let Some(network) = self.network.borrow().clone() {
+            config.network = Some(network);
+        }
         config.environment = self.surface.environment.get();
         config.picker = self.picker.borrow().clone();
         // The new engine hears the displays with its first frame.
@@ -495,6 +500,13 @@ impl AppView {
     /// instead of showing GPUI's open dialog; `None`: the dialog again.
     pub fn set_picker(&self, picker: Option<Arc<dyn nsh_core::picker::PickerBackend>>) {
         *self.picker.borrow_mut() = picker;
+    }
+
+    /// Uses `network` for the apps loaded from now on. `None` restores the
+    /// built-in network when the `net` feature is enabled, or no network
+    /// otherwise. A running app keeps the network it was loaded with.
+    pub fn set_network(&self, network: Option<Arc<dyn nsh_engine::Network>>) {
+        *self.network.borrow_mut() = network;
     }
 
     /// Development: loads the app from a `nsh dev` server (`ws://host:port/ws`)

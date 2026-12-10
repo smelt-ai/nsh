@@ -214,6 +214,7 @@ pub(crate) struct PluginVm {
     pub(crate) id: String,
     pub(crate) tenant: TenantId,
     pub(crate) script: Script,
+    pub(crate) access: Arc<nsh_core::access::Access>,
     pub(crate) posts: nsh_core::element::Posts,
     pub(crate) _host: HostAttachment,
     pub(crate) ops_since_gc: u32,
@@ -753,8 +754,14 @@ impl Plugins {
     }
 
     /// Unloads a guest plugin VM by id and cleans its entire tenant subtree.
-    pub(crate) fn unload<M: TextEngine>(&mut self, id: &str, core: &mut Core<M>) {
+    pub(crate) fn unload<M: TextEngine>(
+        &mut self,
+        id: &str,
+        core: &mut Core<M>,
+        net: &mut crate::Net,
+    ) {
         if let Some(vm) = self.remove_by_id(id) {
+            net.cancel_tenant(vm.tenant);
             teardown_vm(vm, core);
         }
     }
@@ -790,6 +797,7 @@ impl Plugins {
         &mut self,
         core: &mut Core<M>,
         sink: &dyn MountSink,
+        net: &mut crate::Net,
     ) -> bool {
         let stopped: Vec<TenantId> = self
             .order
@@ -806,6 +814,7 @@ impl Plugins {
         }
         for tenant in stopped {
             if let Some(vm) = self.remove_tenant(tenant) {
+                net.cancel_tenant(tenant);
                 let reason = vm.script.fatal().unwrap_or_default();
                 let message = format!("[plugin:{}] {reason}", vm.id);
                 sink.report(
@@ -825,6 +834,7 @@ impl Plugins {
         id: String,
         tenant: TenantId,
         script: Script,
+        access: Arc<nsh_core::access::Access>,
         posts: nsh_core::element::Posts,
         host: HostAttachment,
         cpu_window_budget: Option<Duration>,
@@ -833,6 +843,7 @@ impl Plugins {
             id,
             tenant,
             script,
+            access,
             posts,
             _host: host,
             ops_since_gc: 0,
@@ -849,7 +860,9 @@ pub(crate) fn load_plugin<M: TextEngine + 'static>(
     sink: &Rc<dyn MountSink>,
     plugin: PluginConfig,
 ) {
-    state.plugins.unload(&plugin.id, &mut state.core);
+    state
+        .plugins
+        .unload(&plugin.id, &mut state.core, &mut state.net);
     let Some(tenant) = state.plugins.alloc_tenant() else {
         log::error!(
             "too many concurrent plugins loaded; refused `{}`",
@@ -931,6 +944,7 @@ pub(crate) fn load_plugin<M: TextEngine + 'static>(
         plugin.id,
         tenant,
         script,
+        Arc::new(plugin.bundle.policy.access()),
         posts,
         attachment,
         plugin.cpu_window_budget,
@@ -1678,7 +1692,15 @@ mountSlot("fill", () => (
                 system,
             )
             .expect("script start");
-            Plugins::make_vm(id.to_owned(), tenant, script, posts, attachment, None)
+            Plugins::make_vm(
+                id.to_owned(),
+                tenant,
+                script,
+                Arc::new(Default::default()),
+                posts,
+                attachment,
+                None,
+            )
         };
 
         plugins.insert(make_vm("vm-a", 1));
