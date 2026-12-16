@@ -38,7 +38,9 @@
 //! its focused field (with no caret) and gets it back when focused again.
 //! Text typed after Enter, a binding, or a focus move waits until the
 //! engine has handled that key, then goes to the field that has the
-//! keyboard.
+//! keyboard. Pointer input made while that text waits for the engine waits
+//! behind it, and all input made after that pointer input waits behind it
+//! too: the app hears input in the order it was made.
 //!
 //! Return follows the config's `submit()`: a single line submits; a
 //! multiline input whose return submits does so on a plain return (or
@@ -684,12 +686,56 @@ fn xalign(config: &InputConfig) -> f32 {
 
 // --- Focus -------------------------------------------------------------------
 
-/// What waits for the next field.
+/// What waits for the next field, and the pointer input made after it.
 enum Held {
     Text(String),
     /// A key, with the key as the source reported it (when the focus
-    /// hears raw keys).
-    Key(KeyEvent, Option<crate::keys::RawKey>),
+    /// hears raw keys), and the window it was pressed in (its bindings are
+    /// that window's).
+    Key(
+        KeyEvent,
+        Option<crate::keys::RawKey>,
+        crate::window::InputWindow,
+    ),
+    /// Waits only for the engine, not for a field, and is never dropped (a
+    /// lost press or release would leave the app with a half-made gesture),
+    /// nor is what came after it.
+    Pointer(HeldPointer),
+}
+
+impl Held {
+    fn is_pointer(&self) -> bool {
+        matches!(self, Held::Pointer(_))
+    }
+}
+
+/// Pointer input, and the window it was made in: it is replayed from the
+/// engine's messages, whichever window is entered then.
+struct HeldPointer {
+    window: crate::window::InputWindow,
+    input: PointerInput,
+}
+
+enum PointerInput {
+    Event(crate::input::PointerEvent),
+    /// A press a native component took ([`crate::input::component_pressed`]).
+    ComponentPress {
+        x: f32,
+        y: f32,
+        modifiers: crate::input::Modifiers,
+    },
+}
+
+impl HeldPointer {
+    fn replay(self, surface: &Rc<Surface>) {
+        let _in = crate::window::reenter(surface, self.window);
+        match self.input {
+            PointerInput::Event(event) => crate::input::pointer_now(surface, event),
+            PointerInput::ComponentPress { x, y, modifiers } => {
+                crate::input::component_pressed_now(surface, x, y, modifiers);
+            }
+        }
+    }
 }
 
 /// A surface's focused field, and whether the surface has the window's
@@ -698,9 +744,10 @@ enum Held {
 struct Focus {
     view: Option<NshView>,
     inactive: bool,
-    /// Text typed after an action that can move focus, and the editing
-    /// keys typed after that text. The field that has the keyboard when
-    /// the engine catches up takes them, in order.
+    /// Text typed after an action that can move focus, the editing keys
+    /// typed after that text, and pointer input made after them, with all
+    /// input after that. The field that has the keyboard when the engine
+    /// catches up takes the text and keys, in order with the rest.
     pending: VecDeque<Held>,
     /// [`Surface::clock`] time after which `pending` is dropped. None when
     /// nothing armed the queue.
@@ -801,7 +848,7 @@ fn window_active(surface: &Surface) -> bool {
 
 /// How long text waits for a field after the action that armed it, in
 /// seconds of [`Surface::clock`].
-const HOLD: f64 = 3.0;
+pub(crate) const HOLD: f64 = 3.0;
 
 /// Moves the surface's focus to `view` (or nowhere), reporting the blur of
 /// the field that had it, then the focus of the new one. Text typed while
@@ -915,20 +962,94 @@ fn behind(surface: &Surface) -> bool {
 /// they changed is applied. What waits goes to the field that now has the
 /// keyboard.
 pub(crate) fn engine_caught_up(surface: &Rc<Surface>) {
-    if armed(surface) && !behind(surface) {
+    if behind(surface) {
+        return;
+    }
+    if armed(surface) || holds_pointer(surface) {
         flush_pending(surface);
     }
+}
+
+fn holds_pointer(surface: &Surface) -> bool {
+    FOCUS.with(|f| {
+        f.borrow()
+            .get(&surface.key())
+            .is_some_and(|focus| focus.pending.iter().any(Held::is_pointer))
+    })
+}
+
+/// Keeps pointer input behind what waits for the engine to catch up, so
+/// the app hears it after the text typed before it. True when kept.
+pub(crate) fn hold_pointer(surface: &Surface, event: &crate::input::PointerEvent) -> bool {
+    hold_behind(surface, PointerInput::Event(*event))
+}
+
+/// [`hold_pointer`] for a press a native component took.
+pub(crate) fn hold_component_press(
+    surface: &Surface,
+    x: f32,
+    y: f32,
+    modifiers: crate::input::Modifiers,
+) -> bool {
+    hold_behind(surface, PointerInput::ComponentPress { x, y, modifiers })
+}
+
+fn hold_behind(surface: &Surface, input: PointerInput) -> bool {
+    let behind = behind(surface);
+    FOCUS.with(|f| {
+        let mut map = f.borrow_mut();
+        let Some(focus) = map.get_mut(&surface.key()) else {
+            return false;
+        };
+        let waits =
+            focus.pending.iter().any(Held::is_pointer) || (behind && !focus.pending.is_empty());
+        if !waits {
+            return false;
+        }
+        focus.pending.push_back(Held::Pointer(HeldPointer {
+            window: crate::window::current(surface),
+            input,
+        }));
+        true
+    })
 }
 
 /// Keeps a key down for the next field when text typed before it waits
 /// there. The key comes after that text. True when kept. A key that types
 /// a character is not kept. Its text comes through the input method, and
-/// waits as text.
+/// waits as text. After pointer input that waits, every key waits, down or
+/// up. A release waits behind its own key: handled first, the key replayed
+/// after it would stay held, and its next press would count as an
+/// auto-repeat.
 pub(crate) fn hold_key(
     surface: &Surface,
     event: &KeyEvent,
     raw: Option<&crate::keys::RawKey>,
 ) -> bool {
+    let after = FOCUS.with(|f| {
+        f.borrow().get(&surface.key()).is_some_and(|focus| {
+            focus.pending.iter().any(|held| match held {
+                Held::Pointer(_) => true,
+                Held::Key(key, ..) => !event.down && key.down && key.vk == event.vk,
+                Held::Text(_) => false,
+            })
+        })
+    });
+    if after {
+        FOCUS.with(|f| {
+            let mut map = f.borrow_mut();
+            let focus = map.entry(surface.key()).or_default();
+            focus.pending.push_back(Held::Key(
+                *event,
+                raw.cloned(),
+                crate::window::current(surface),
+            ));
+        });
+        return true;
+    }
+    if !event.down {
+        return false;
+    }
     let m = event.modifiers;
     let edits = matches!(
         event.vk,
@@ -957,7 +1078,11 @@ pub(crate) fn hold_key(
         if focus.pending.is_empty() {
             return false;
         }
-        focus.pending.push_back(Held::Key(*event, raw.cloned()));
+        focus.pending.push_back(Held::Key(
+            *event,
+            raw.cloned(),
+            crate::window::current(surface),
+        ));
         true
     })
 }
@@ -1003,10 +1128,19 @@ pub(crate) fn removing(surface: &Surface, view: &NshView) {
 pub(crate) fn disarm(surface: &Surface) {
     FOCUS.with(|f| {
         if let Some(focus) = f.borrow_mut().get_mut(&surface.key()) {
-            focus.pending.clear();
+            drop_typed_ahead(&mut focus.pending);
             focus.until = None;
         }
     });
+}
+
+/// Drops the text and keys waiting for a field: those before the first
+/// pointer input. From there on input waits for the engine only, and still
+/// goes when it catches up.
+fn drop_typed_ahead(pending: &mut VecDeque<Held>) {
+    while pending.front().is_some_and(|held| !held.is_pointer()) {
+        pending.pop_front();
+    }
 }
 
 /// Drops the queue when its time has passed. True while `set_focus` is
@@ -1024,7 +1158,7 @@ fn armed(surface: &Surface) -> bool {
         match focus.until {
             Some(until) if now < until => true,
             Some(_) => {
-                focus.pending.clear();
+                drop_typed_ahead(&mut focus.pending);
                 focus.until = None;
                 false
             }
@@ -1040,6 +1174,10 @@ fn queue_if_unsettled(surface: &Surface, text: &str) -> bool {
     let plain: String = text.chars().filter(|c| !c.is_control()).collect();
     if plain.is_empty() {
         return false;
+    }
+    if holds_pointer(surface) {
+        push_text(surface, plain);
+        return true;
     }
     let waiting = armed(surface);
     if wants_text(surface) && !waiting {
@@ -1062,6 +1200,11 @@ fn queue_if_unsettled(surface: &Surface, text: &str) -> bool {
     if !waiting {
         return false;
     }
+    push_text(surface, plain);
+    true
+}
+
+fn push_text(surface: &Surface, plain: String) {
     FOCUS.with(|f| {
         let mut map = f.borrow_mut();
         let pending = &mut map.entry(surface.key()).or_default().pending;
@@ -1070,7 +1213,6 @@ fn queue_if_unsettled(surface: &Surface, text: &str) -> bool {
             _ => pending.push_back(Held::Text(plain)),
         }
     });
-    true
 }
 
 /// Gives what waits to the focused field, in order. Text is inserted. A
@@ -1099,6 +1241,12 @@ fn flush_pending(surface: &Rc<Surface>) {
                 let Some((view, input)) =
                     ime::field(surface).filter(|(_, input)| input.config.borrow().editable)
                 else {
+                    // Pointer input made after it waits behind it. It does
+                    // not wait for a field: once the app has it, the text has
+                    // nowhere to go, as typing with no field.
+                    if holds_pointer(surface) {
+                        continue;
+                    }
                     if armed(surface) {
                         FOCUS.with(|f| {
                             let mut map = f.borrow_mut();
@@ -1110,9 +1258,11 @@ fn flush_pending(surface: &Rc<Surface>) {
                 };
                 insert(surface, &view, &input, &text, true);
             }
-            Held::Key(event, raw) => {
+            Held::Key(event, raw, window) => {
+                let _in = crate::window::reenter(surface, window);
                 crate::input::key_now_raw(surface, event, raw);
             }
+            Held::Pointer(pointer) => pointer.replay(surface),
         }
         taken = true;
     }
@@ -1174,6 +1324,10 @@ pub(crate) fn window_visibility(surface: &Rc<Surface>, visible: bool) {
         view.changed();
     }
     blink::update();
+    // The pacer stopped while it was hidden ([`Surface::ensure_ticking`]).
+    if visible {
+        surface.ensure_ticking();
+    }
 }
 
 /// The surface with `key` stopped (its app or its view went): its focus
@@ -2339,6 +2493,9 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     match vk {
         // The input method takes the keys it composes with.
         _ if input.composing() => false,
+        _ if mac && m.ctrl && !m.meta && !m.alt && (0x41..=0x5A).contains(&vk) => {
+            emacs(surface, &view, &input, event)
+        }
         // Alt+Left goes back, from a field too (`navigation::key_pressed`),
         // except on macOS where Option moves by words.
         _ if (vk == VK_LEFT || vk == VK_RIGHT) && !edge && (!m.alt || mac) => {
@@ -2461,6 +2618,83 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         }
         _ => false,
     }
+}
+
+/// Control+letter on macOS: Cocoa's Emacs keys, as AppKit's text views and
+/// nsh's editor take them. A and E go to the paragraph's start and end, B,
+/// F, P and N are Left, Right, Up and Down (Shift selecting), H and D are
+/// Backspace and Delete, K deletes to the paragraph's end, T swaps the
+/// characters around the caret. The other letters stay the app's.
+fn emacs(surface: &Rc<Surface>, view: &NshView, input: &InputState, event: &KeyEvent) -> bool {
+    let shift = event.modifiers.shift;
+    let as_key = |vk, shift, meta| {
+        let mut event = *event;
+        event.vk = vk;
+        event.modifiers = Modifiers {
+            shift,
+            meta,
+            ..Modifiers::default()
+        };
+        key(surface, &event)
+    };
+    match event.vk {
+        0x41 | 0x45 => {
+            let to = {
+                let model = input.model.borrow();
+                let (text, caret) = (model.text(), model.caret());
+                if event.vk == 0x41 {
+                    text[..caret].rfind('\n').map_or(0, |i| i + 1)
+                } else {
+                    text[caret..].find('\n').map_or(text.len(), |i| caret + i)
+                }
+            };
+            input.goal_x.set(None);
+            input.model.borrow_mut().move_to(to, shift);
+            after_edit(surface, view, input, false);
+            true
+        }
+        0x42 => as_key(VK_LEFT, shift, false),
+        0x46 => as_key(VK_RIGHT, shift, false),
+        0x50 => as_key(VK_UP, shift, false),
+        0x4E => as_key(VK_DOWN, shift, false),
+        0x48 => as_key(VK_BACK, false, false),
+        0x44 => as_key(VK_DELETE, false, false),
+        // Command+Delete: to the paragraph's end, or the line break there.
+        0x4B => as_key(VK_DELETE, false, true),
+        0x54 => transpose(surface, view, input),
+        _ => false,
+    }
+}
+
+/// Control+T: swaps the characters before and after the caret (the two
+/// before it at a paragraph's end) and moves past them, as AppKit's
+/// `transpose:`.
+fn transpose(surface: &Rc<Surface>, view: &NshView, input: &InputState) -> bool {
+    if !input.config.borrow().editable {
+        return true;
+    }
+    let edited = {
+        let mut model = input.model.borrow_mut();
+        let (text, caret) = (model.text(), model.caret());
+        let at_end = text[caret..].chars().next().is_none_or(|c| c == '\n');
+        let mid = if at_end {
+            model::prev_cluster(text, caret)
+        } else {
+            caret
+        };
+        let start = model::prev_cluster(text, mid);
+        let end = model::next_cluster(text, mid);
+        if model.has_selection() || start == mid || mid == end {
+            false
+        } else {
+            let swapped = format!("{}{}", &text[mid..end], &text[start..mid]);
+            model.select(start, end);
+            model.insert(&swapped, None).is_some()
+        }
+    };
+    input.goal_x.set(None);
+    after_edit(surface, view, input, edited);
+    true
 }
 
 /// True if there was a selection to copy. A password is never copied.
@@ -3264,6 +3498,75 @@ mod tests {
         });
         set_focus(&surface, Some(&second));
         assert_eq!(input_of(&second).unwrap().model.borrow().text(), "fresh");
+        surface_stopped(surface.key());
+    }
+
+    /// Control+`letter` (Shift too) on the focused field; true when handled.
+    #[cfg(target_os = "macos")]
+    fn control(surface: &Rc<Surface>, letter: u8, shift: bool) -> bool {
+        let modifiers = Modifiers {
+            ctrl: true,
+            shift,
+            ..Modifiers::default()
+        };
+        key(
+            surface,
+            &KeyEvent {
+                vk: u16::from(letter.to_ascii_uppercase()),
+                down: true,
+                repeat: false,
+                modifiers,
+            },
+        )
+    }
+
+    /// Cocoa's Emacs keys edit a field as they do AppKit's text views:
+    /// paragraph edges, character moves, deletions and transposition.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn emacs_keys() {
+        let surface = Surface::new(nsh_engine::Environment::default());
+        let field = NshView::new(4, nsh_core::ViewKind::Input);
+        field.insert_before(&surface.root, None);
+        focus_for_test(&surface, &field);
+        let input = input_of(&field).unwrap();
+        input.model.borrow_mut().set_text("ab\ncd");
+        input.model.borrow_mut().move_to(4, false);
+        let state = || {
+            let m = input.model.borrow();
+            (m.text().to_owned(), m.selection())
+        };
+        let text = |s: &str, start, end| (s.to_owned(), (start, end));
+        // A and E: the paragraph's start and end, Shift selecting.
+        assert!(control(&surface, b'a', false));
+        assert_eq!(state(), text("ab\ncd", 3, 3));
+        assert!(control(&surface, b'e', true));
+        assert_eq!(state(), text("ab\ncd", 3, 5));
+        // B and F: a character back and forward.
+        assert!(control(&surface, b'b', false));
+        assert_eq!(state(), text("ab\ncd", 3, 3));
+        assert!(control(&surface, b'f', false));
+        assert_eq!(state(), text("ab\ncd", 4, 4));
+        // K: to the paragraph's end, then its line break.
+        input.model.borrow_mut().move_to(1, false);
+        assert!(control(&surface, b'k', false));
+        assert_eq!(state(), text("a\ncd", 1, 1));
+        assert!(control(&surface, b'k', false));
+        assert_eq!(state(), text("acd", 1, 1));
+        // T: the characters around the caret, the two before it at the end.
+        assert!(control(&surface, b't', false));
+        assert_eq!(state(), text("cad", 2, 2));
+        input.model.borrow_mut().move_to(3, false);
+        assert!(control(&surface, b't', false));
+        assert_eq!(state(), text("cda", 3, 3));
+        // H and D: Backspace and Delete.
+        assert!(control(&surface, b'h', false));
+        assert_eq!(state(), text("cd", 2, 2));
+        input.model.borrow_mut().move_to(0, false);
+        assert!(control(&surface, b'd', false));
+        assert_eq!(state(), text("d", 0, 0));
+        // Other Control keys stay the app's.
+        assert!(!control(&surface, b'j', false));
         surface_stopped(surface.key());
     }
 }
