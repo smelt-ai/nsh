@@ -23,8 +23,10 @@ mod scrollbars;
 mod selection_ends;
 mod services;
 mod shared;
+mod shown;
 mod slots;
 mod sticky;
+mod tenant;
 mod terminal_layout;
 #[cfg(test)]
 mod tests;
@@ -56,6 +58,7 @@ use self::{
 pub use self::{
     measure::{ListScrollPosition, Measurement},
     phases::CommitPhases,
+    tenant::{SHELL_TENANT, TenantId, guest_writes_root},
 };
 use crate::{
     animation::AnimationProp,
@@ -113,6 +116,8 @@ struct Run {
     text: String,
     /// The block or span holding it; `NO_KEY` when it is not in the tree.
     block: Key,
+    /// Which tenant owns this run.
+    tenant: TenantId,
 }
 
 /// A view's built-in scroll bar (`scrollbars.rs`) and the theme of its own
@@ -793,6 +798,8 @@ impl std::ops::BitOrAssign for Positional {
 
 struct Node {
     id: NodeId,
+    /// Which JS VM tenant owns this node (`SHELL_TENANT` = 0 for shell / Rust).
+    tenant: TenantId,
     kind: Kind,
     /// Inside a text block: a nested `<text>` span or a raw text run.
     inline: bool,
@@ -1392,6 +1399,7 @@ impl Node {
     fn new(id: NodeId, kind: Kind, inherited: &Rc<Inherited>) -> Self {
         Self {
             id,
+            tenant: SHELL_TENANT,
             kind,
             inline: false,
             parent: NO_KEY,
@@ -1872,6 +1880,8 @@ pub enum ApplyError {
     /// A new id far beyond the ids in use (ids index a table, so they must
     /// stay dense).
     IdOutOfRange(NodeId),
+    /// A guest tenant attempted to reference `ROOT_ID` or another tenant's node.
+    TenantViolation(NodeId),
 }
 
 impl ApplyError {
@@ -1880,7 +1890,10 @@ impl ApplyError {
     pub fn is_fatal(&self) -> bool {
         matches!(
             self,
-            ApplyError::TooManyNodes(_) | ApplyError::TooDeep(_) | ApplyError::IdOutOfRange(_)
+            ApplyError::TooManyNodes(_)
+                | ApplyError::TooDeep(_)
+                | ApplyError::IdOutOfRange(_)
+                | ApplyError::TenantViolation(_)
         )
     }
 }
@@ -2033,6 +2046,12 @@ pub struct Core<M: TextEngine> {
     /// ids (a key may be another node's by now) and the size each had
     /// before it was last sized (`Core::size_placeholders`).
     placeholders: Vec<(Key, NodeId, Option<taffy::Size<taffy::Dimension>>)>,
+    /// The canvases listening for whether they show, with their ids and
+    /// whether they were last told they do (`shown.rs`).
+    shown: Vec<(Key, NodeId, bool)>,
+    /// What they show in may have changed: laid out, scrolled or made
+    /// views since they were looked at.
+    shown_dirty: bool,
     /// The placeholders whose rows JS is asked to render next
     /// ([`crate::element::JsEvent::Rows`]).
     asked_rows: Vec<NodeId>,
@@ -2228,8 +2247,19 @@ pub struct Core<M: TextEngine> {
     /// macOS and iOS, until the focus is reported: the pointer's focus,
     /// however the popup closed (`focus_by_pointer`).
     pointer_focus_back: Option<NodeId>,
-    /// Animates the layout changes of the next commit.
+    /// Animates the layout changes of the next commit: the shell's, all
+    /// of them.
     layout_animation: Option<LayoutAnimation>,
+    /// The plugins' layout animations of the next commit, each animating
+    /// its own views (`layout_scope.rs`); the shell's replaces them.
+    guest_layout: Vec<(TenantId, LayoutAnimation)>,
+    /// The plugins' layout animations that lead this batch.
+    guest_layout_batch: Vec<(TenantId, LayoutAnimation)>,
+    /// The shell's layout animation leads this batch.
+    shell_layout_batch: bool,
+    /// The plugins' views deleted in this batch, with their tenant: a
+    /// deletion's view is gone when the batch is split.
+    guest_deleted: Vec<(NodeId, TenantId)>,
     /// Nodes whose change animates the frames it moves in the next commit,
     /// or their own frame alone when true (`layout_scope.rs`).
     scoped_layout: Vec<(NodeId, crate::LayoutTransition, bool)>,
@@ -2482,6 +2512,8 @@ pub struct Core<M: TextEngine> {
     overlay_state: overlay::Overlays,
     /// Drag sources, drop destinations and the drag going on (`drag.rs`).
     drag: drag::DragState,
+    /// Multi-tenant ownership, per-tenant quotas and cross-tenant slots.
+    tenants: tenant::TenantState,
 }
 
 impl<M: TextEngine + 'static> Core<M> {
@@ -2589,6 +2621,8 @@ impl<M: TextEngine> Core<M> {
             pace: pace::Pace::default(),
             list_motion: list_motion::ListMotion::default(),
             placeholders: Vec::new(),
+            shown: Vec::new(),
+            shown_dirty: false,
             asked_rows: Vec::new(),
             rust_rows: rustc_hash::FxHashMap::default(),
             rust_asked: Vec::new(),
@@ -2660,6 +2694,10 @@ impl<M: TextEngine> Core<M> {
             focus_origins: Vec::new(),
             pointer_focus_back: None,
             layout_animation: None,
+            guest_layout: Vec::new(),
+            guest_layout_batch: Vec::new(),
+            shell_layout_batch: false,
+            guest_deleted: Vec::new(),
             scoped_layout: Vec::new(),
             resized: Vec::new(),
             restructured: Vec::new(),
@@ -2722,6 +2760,7 @@ impl<M: TextEngine> Core<M> {
             overlays: Vec::new(),
             overlay_state: overlay::Overlays::default(),
             drag: drag::DragState::default(),
+            tenants: tenant::TenantState::default(),
         }
     }
 
@@ -3298,6 +3337,7 @@ impl<M: TextEngine> Core<M> {
             self.edge_reported(key, applied);
         }
         self.cull_moved(key);
+        self.shown_dirty |= moved && !self.shown.is_empty();
         if dependents {
             self.dependents_dirty(key);
         }
@@ -4087,6 +4127,8 @@ impl<M: TextEngine> Core<M> {
             Op::CreateTemplate { id, template } => self.create_template(id, &template),
             Op::CreateText { id, text } => {
                 let idx = id as usize;
+                let tenant = self.tenants.current;
+                self.tenants.check_quota(tenant)?;
                 if self.slots.contains(idx) || self.runs.contains_key(&id) {
                     return Err(ApplyError::DuplicateNode(id));
                 }
@@ -4095,11 +4137,13 @@ impl<M: TextEngine> Core<M> {
                     if self.nodes.len().saturating_add(self.runs.len()) >= self.max_nodes {
                         return Err(ApplyError::TooManyNodes(self.max_nodes));
                     }
+                    self.tenants.inc(tenant);
                     self.runs.insert(
                         id,
                         Run {
                             text,
                             block: NO_KEY,
+                            tenant,
                         },
                     );
                     self.admitted_id_extent = self.admitted_id_extent.max(idx.saturating_add(1));
@@ -4181,6 +4225,9 @@ impl<M: TextEngine> Core<M> {
                         list.reported_content_size = None;
                     }
                 }
+                if event == EventKind::CanvasShown && enabled {
+                    self.track_shown(key);
+                }
                 let node = &self.nodes[key as usize];
                 let key_events = matches!(event, EventKind::KeyDown | EventKind::KeyUp);
                 if node.events != before {
@@ -4253,6 +4300,11 @@ impl<M: TextEngine> Core<M> {
                 Ok(())
             }
             Op::Release { id } => self.release(id),
+            Op::AttachSlot { name, child } => self.attach_slot(self.tenants.current, name, child),
+            Op::DetachSlot { child } => {
+                self.detach_slot(child);
+                Ok(())
+            }
             Op::Placeholder { id } => {
                 let key = self.key(id)?;
                 self.placeholder(key);
@@ -4320,11 +4372,19 @@ impl<M: TextEngine> Core<M> {
                 self.mark(key, flags);
                 Ok(())
             }
+            // A plugin's animates its own views (`layout_scope.rs`).
             Op::Command {
                 id: crate::ROOT_ID,
                 command: Command::LayoutAnimation(animation),
             } => {
-                self.layout_animation = Some(animation);
+                let tenant = self.tenants.current;
+                if tenant == SHELL_TENANT {
+                    self.layout_animation = Some(animation);
+                } else if let Some(g) = self.guest_layout.iter_mut().find(|g| g.0 == tenant) {
+                    g.1 = animation;
+                } else {
+                    self.guest_layout.push((tenant, animation));
+                }
                 Ok(())
             }
             // Sent to a node: the frames its change moves.
@@ -4383,6 +4443,20 @@ impl<M: TextEngine> Core<M> {
                 command: Command::MeasureScrollPosition { call },
             } if self.key(id).is_err() => {
                 self.answer_scroll_position(id, call);
+                Ok(())
+            }
+            // A plugin's context menu: its items report to it.
+            Op::Command {
+                id: crate::ROOT_ID,
+                command: Command::Desktop(mut desktop),
+            } if self.tenants.current != SHELL_TENANT
+                && matches!(*desktop, crate::desktop::DesktopCommand::PopupMenu { .. }) =>
+            {
+                if let crate::desktop::DesktopCommand::PopupMenu { items, .. } = &mut *desktop {
+                    *items = self.guest_menu_ids(self.tenants.current, items).into();
+                }
+                self.commands
+                    .push((crate::ROOT_ID, Command::Desktop(desktop)));
                 Ok(())
             }
             // A window's attributes go into its record, sent once per
@@ -4976,6 +5050,7 @@ impl<M: TextEngine> Core<M> {
         if !self.shared.zoom_changed.is_empty() {
             self.send_zoom_sources();
         }
+        self.sync_shown();
         self.split_scoped_frames();
         self.mark_shader_inputs();
         if !self.transition_starts.is_empty() {
@@ -5134,8 +5209,16 @@ impl<M: TextEngine> Core<M> {
         // in the batch; ops may already have queued some.
         self.sync_env();
         if let Some(animation) = self.layout_animation.take() {
+            self.guest_layout.clear();
+            self.guest_layout_batch.clear();
+            self.shell_layout_batch = true;
             self.note_list_motion(animation);
             self.mount.insert(0, MountItem::LayoutAnimation(animation));
+        } else if !self.guest_layout.is_empty() {
+            if let Some(lead) = self.lead_guest_layout() {
+                self.note_list_motion(lead);
+                self.mount.insert(0, MountItem::LayoutAnimation(lead));
+            }
         }
         self.flush_pointer_events();
         if !self.relators.is_empty() {
@@ -5144,6 +5227,7 @@ impl<M: TextEngine> Core<M> {
         self.flush_dirty();
         self.lap(Phase::Flush);
         let relayout = self.needs_layout;
+        self.shown_dirty |= relayout && !self.shown.is_empty();
         if relayout {
             self.needs_layout = false;
             self.cull_epoch += 1;
@@ -5626,6 +5710,8 @@ impl<M: TextEngine> Core<M> {
 
     fn alloc(&mut self, id: NodeId, kind: Kind) -> Result<Key, ApplyError> {
         let idx = id as usize;
+        let tenant = self.tenants.current;
+        self.tenants.check_quota(tenant)?;
         if self.nodes.len().saturating_add(self.runs.len()) >= self.max_nodes {
             return Err(ApplyError::TooManyNodes(self.max_nodes));
         }
@@ -5633,10 +5719,13 @@ impl<M: TextEngine> Core<M> {
         if self.slots.contains(idx) || self.runs.contains_key(&id) {
             return Err(ApplyError::DuplicateNode(id));
         }
-        let key = self.nodes.insert(Node::new(id, kind, &self.base_inherited)) as Key;
+        let mut node = Node::new(id, kind, &self.base_inherited);
+        node.tenant = tenant;
+        let key = self.nodes.insert(node) as Key;
         self.insert_key(idx, key);
         // An overlay's explicit anchor may name this id for the first time.
         self.note_explicit_anchor_id(id, false);
+        self.tenants.inc(tenant);
         Ok(key)
     }
 
@@ -6742,12 +6831,13 @@ impl<M: TextEngine> Core<M> {
                         image_rendering: node.view_style.image_rendering,
                         ..new_view.clone()
                     });
-        // A span's background and visibility are part of its block's text.
+        // A span's background, opacity and visibility are part of its block's text.
         let span_drawing_changed = !view_same
             && node.inline
             && node.kind == Kind::Text
             && (span_background(&node.view_style, node.id) != span_background(new_view, node.id)
-                || node.view_style.hidden != new_view.hidden);
+                || node.view_style.hidden != new_view.hidden
+                || node.view_style.opacity != new_view.opacity);
         // Clipping decides whether a nowrap line takes its ellipsis.
         let clip_changed = !view_same
             && !node.inline
@@ -9084,6 +9174,10 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
+            Prop::SlotTarget(name) => {
+                self.set_slot_target(id, name);
+                return Ok(());
+            }
             Prop::Modal(prop) => {
                 if let Some(root) = node.root.as_mut() {
                     let c = &mut root.modal;
@@ -9579,9 +9673,15 @@ impl<M: TextEngine> Core<M> {
         let Some(run) = self.runs.remove(&id) else {
             return Ok(());
         };
-        let key = match self.alloc(id, Kind::RawText) {
+        let prev = self.tenants.current;
+        self.tenants.current = run.tenant;
+        self.tenants.dec(run.tenant);
+        let allocated = self.alloc(id, Kind::RawText);
+        self.tenants.current = prev;
+        let key = match allocated {
             Ok(key) => key,
             Err(e) => {
+                self.tenants.inc(run.tenant);
                 self.runs.insert(id, run);
                 return Err(e);
             }
@@ -10582,6 +10682,7 @@ impl<M: TextEngine> Core<M> {
 
     fn release(&mut self, id: NodeId) -> Result<(), ApplyError> {
         if let Some(run) = self.runs.remove(&id) {
+            self.tenants.dec(run.tenant);
             if run.block != NO_KEY {
                 self.folded.remove(&run.block);
                 self.mark_text_block(run.block);
@@ -10600,6 +10701,7 @@ impl<M: TextEngine> Core<M> {
         if key == self.root {
             return Ok(());
         }
+        self.before_node_released(id);
         // What the core made for its `tooltip` goes first, out of it.
         if !self.overlay_state.tooltips.is_empty() {
             self.tooltip_released(id);
@@ -10648,6 +10750,7 @@ impl<M: TextEngine> Core<M> {
             self.shared_passes = None;
         }
         let node = self.nodes.remove(key as usize);
+        self.tenants.dec(node.tenant);
         self.ch_readers -= usize::from(node.reads_ch);
         self.slots.remove(id as usize);
         if node.rare().parent_corners {
@@ -10726,6 +10829,9 @@ impl<M: TextEngine> Core<M> {
             self.layout.remove(layout);
         }
         if node.created {
+            if node.tenant != SHELL_TENANT {
+                self.guest_deleted.push((id, node.tenant));
+            }
             self.mount.push(MountItem::Delete { id });
         }
         Ok(())
@@ -12972,7 +13078,7 @@ impl<M: TextEngine> Core<M> {
             baselines: &baselines,
             next_baseline: 0,
         };
-        self.collect_text(key, base, &mut text, &mut parts, false);
+        self.collect_text(key, base, 1.0, &mut text, &mut parts, false);
         // Kept for as long as the block shows it: no room past its runs.
         text.spans.shrink_to_fit();
         let TextAttachments {
@@ -13106,12 +13212,13 @@ impl<M: TextEngine> Core<M> {
         &self,
         key: Key,
         style: ResolvedTextStyle,
+        opacity: f32,
         out: &mut AttributedText,
         parts: &mut TextAttachments<'_>,
         in_press: bool,
     ) {
         if let Some(text) = self.folded_text(key) {
-            out.push(text, style);
+            out.push(text, style.with_opacity(opacity));
         }
         for &c in &self.nodes[key as usize].children {
             let child = &self.nodes[c as usize];
@@ -13119,7 +13226,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             match child.kind {
-                Kind::RawText => out.push(&child.text, style),
+                Kind::RawText => out.push(&child.text, style.with_opacity(opacity)),
                 Kind::Text => {
                     let start = out.len_utf16();
                     let mut inner = style.inherit(&child.text_style);
@@ -13142,6 +13249,7 @@ impl<M: TextEngine> Core<M> {
                     if inner.hidden || child.view_style.hidden {
                         inner = inner.hide();
                     }
+                    let inner_opacity = (opacity * child.view_style.opacity).clamp(0.0, 1.0);
                     let press = pressable(child.events);
                     let hinted = child.overlay_watched & overlay::watch::HINT != 0;
                     // Read from the classes, not `tracked`, which may be
@@ -13171,13 +13279,16 @@ impl<M: TextEngine> Core<M> {
                                 glue(out, spacers);
                             }
                             spacers.push(out.len_utf16());
-                            out.push_attachment(crate::geometry::size_pt(w, 0.0), inner);
+                            out.push_attachment(
+                                crate::geometry::size_pt(w, 0.0),
+                                inner.with_opacity(inner_opacity),
+                            );
                             if start {
                                 glue(out, spacers);
                             }
                         };
                     pad(out, &mut parts.spacers, first, true);
-                    self.collect_text(c, inner, out, parts, in_press || press);
+                    self.collect_text(c, inner, inner_opacity, out, parts, in_press || press);
                     pad(out, &mut parts.spacers, last, false);
                     // A link with a hint (its URL) hears the pointer come
                     // over its characters and leave them. A span that takes
@@ -13272,7 +13383,7 @@ impl<M: TextEngine> Core<M> {
                             out,
                             crate::geometry::size_pt(size.width, size.height),
                             align,
-                            style,
+                            style.with_opacity(opacity),
                         );
                     }
                 }
