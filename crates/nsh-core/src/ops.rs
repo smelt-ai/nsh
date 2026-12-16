@@ -294,6 +294,7 @@ events! {
     Drop = "onDrop": "A drag was let go over the view, a drop destination that takes it (payload: [`EventPayload::Drag`] with the pointer in it; raised by the core). Listening makes a view a drop destination.",
     ShareText = "onShareText": "Text another app shared to this app (root only; payload: `text`, `subject`, [`crate::share_text`]); the core keeps what came before the app listened ([`crate::element::next_open_text`]).",
     AuxClick = "onAuxClick": "A non-primary mouse button was pressed and released within the press slop without an existing action taking either transition, bubbling from the nearest live shared ancestor after `onMouseUp` (payload: [`EventPayload::AuxClick`]; desktops, the terminal and the web).",
+    CanvasShown = "onCanvasShown" as "": "A canvas came into the viewports of the scroll views around it or left them, or its view was made or held back as they scrolled (payload: [`PayloadValue::Bool`], whether it shows; raised by the core for canvases listening, `core/shown.rs`). `<Canvas>` runs `draw` only while it shows.",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -4152,6 +4153,10 @@ pub enum Prop {
     /// `watchScroll`.
     #[prop(js = "nativeID")]
     NativeId(Option<Box<str>>),
+    /// `slotTarget`: names a container view that guest plugin VMs may mount
+    /// isolated subtrees into (`mountSlot(name, ...)`).
+    #[prop(js = "slotTarget")]
+    SlotTarget(Option<Box<str>>),
     /// The highlight of an input's or a selectable text's selection (Rust
     /// components; TS sets the `selectionColor` style key or
     /// `selection:bg-*`).
@@ -4955,6 +4960,19 @@ pub enum Op {
     /// posted during a synchronous call ([`crate::element::RustCall`]). Never
     /// reaches a platform.
     Rust(crate::element::RustOp),
+    /// Attaches guest wrapper node `child` into the view carrying
+    /// `slotTarget = name` (or queues it until such a view mounts).
+    AttachSlot {
+        /// Named target declared via `slotTarget`.
+        name: Arc<str>,
+        /// Wrapper view owned by the mounting tenant.
+        child: NodeId,
+    },
+    /// Detaches and unregisters guest slot wrapper node `child`.
+    DetachSlot {
+        /// Wrapper view previously passed to [`Op::AttachSlot`].
+        child: NodeId,
+    },
 }
 
 #[cfg(test)]

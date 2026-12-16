@@ -361,6 +361,8 @@ transition::Live::opacity ->                                     # an opacity fa
 transition::Live::deadline ->                                    # time
 transition::Live::deadline(now)                                  # time
 transition::Live::frame_rate ->                                  # a frame rate (Hz)
+transition::Live::rests_until ->                                 # time
+transition::Live::rests_until(now)                               # time
 transition::Live::step(now)                                      # time
 transition::Live::step_frame(now)                                # time
 transition::TextColor::step(now)                                 # time

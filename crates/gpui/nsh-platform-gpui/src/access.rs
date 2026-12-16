@@ -656,6 +656,24 @@ pub(crate) struct Built {
 }
 
 impl Built {
+    #[cfg(test)]
+    pub(crate) fn summary(&self) -> (usize, Vec<String>) {
+        let mut labels = Vec::new();
+        for entry in &self.entries {
+            if let Some(val) = entry.node.value()
+                && !val.is_empty()
+            {
+                labels.push(val.to_owned());
+            }
+            if let Some(label) = entry.node.label()
+                && !label.is_empty()
+            {
+                labels.push(label.to_owned());
+            }
+        }
+        (self.entries.len(), labels)
+    }
+
     fn push(&mut self, entry: Entry) {
         let idx = self.entries.len();
         let id = entry.id;
