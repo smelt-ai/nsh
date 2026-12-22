@@ -2270,6 +2270,10 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
+            Prop::SlotTarget(name) => {
+                self.set_slot_target(id, name);
+                return Ok(());
+            }
             Prop::Modal(prop) => {
                 if let Some(root) = node.root.as_mut() {
                     let c = &mut root.modal;

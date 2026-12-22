@@ -1344,8 +1344,79 @@ fn points(size: usvg::Size) -> Size<Points> {
 /// (percentages of the `viewBox`; one of them alone takes the other from
 /// the `viewBox`'s aspect ratio), else the `viewBox`'s size. An SVG with
 /// neither a size nor a `viewBox` reaches as far as what it draws.
+///
+/// Read off the root element, as a bitmap's size is read off its header:
+/// the document is converted (its text laid out with the system fonts) only
+/// when the root leaves the size to what it draws or to its font.
 pub fn size(bytes: &[u8]) -> Result<Size<Points>, Error> {
-    guarded(|| Ok(points(parse(bytes)?.size())))
+    guarded(|| {
+        let text = text_of(bytes)?;
+        let doc = xml(&text)?;
+        if let Some(size) = root_size(doc.root_element()) {
+            return size.map(points);
+        }
+        let has_text = check_text(&doc)?;
+        Ok(points(parse_tree(doc, &text, &options(has_text))?.size()))
+    })
+}
+
+/// The size a root `<svg>` gives itself, worked out as usvg works it out
+/// (at its 96 dpi): `None` when the root does not settle it, for usvg to
+/// convert the document: no `viewBox` and a side missing or a percentage
+/// (the extent of what it draws), a side in `em` or `ex` (its font size,
+/// which a stylesheet may set), or a root usvg does not take as `<svg>`.
+fn root_size(root: roxmltree::Node<'_, '_>) -> Option<Result<usvg::Size, Error>> {
+    use std::str::FromStr;
+
+    use svgtypes::{Length, LengthUnit, ViewBox};
+
+    const SVG_NS: &str = "http://www.w3.org/2000/svg";
+    let in_svg = |namespace: Option<&str>| matches!(namespace, None | Some(SVG_NS));
+    if root.tag_name().name() != "svg" || !in_svg(root.tag_name().namespace()) {
+        return None;
+    }
+    let attribute = |name: &str| {
+        root.attributes()
+            .find(|a| a.name() == name && in_svg(a.namespace()))
+            .map(|a| a.value())
+    };
+    // A value usvg cannot parse counts as missing, as in usvg.
+    let width = attribute("width").and_then(|v| Length::from_str(v).ok());
+    let height = attribute("height").and_then(|v| Length::from_str(v).ok());
+    let view_box = attribute("viewBox")
+        .and_then(|v| ViewBox::from_str(v).ok())
+        .and_then(|b| {
+            tiny_skia::NonZeroRect::from_xywh(b.x as f32, b.y as f32, b.w as f32, b.h as f32)
+        });
+    let percent = |side: Option<Length>| side.is_none_or(|l| l.unit == LengthUnit::Percent);
+    if view_box.is_none() && (percent(width) || percent(height)) {
+        return None;
+    }
+    let (vw, vh) = view_box.map_or((0.0, 0.0), |b| (b.width(), b.height()));
+    // A missing side is 100% of the `viewBox`'s.
+    let side = |length: Option<Length>, of: f32| {
+        let Some(length) = length else {
+            return Some(of);
+        };
+        let n = length.number as f32;
+        Some(match length.unit {
+            LengthUnit::None | LengthUnit::Px => n,
+            LengthUnit::In => n * 96.0,
+            LengthUnit::Cm => n * 96.0 / 2.54,
+            LengthUnit::Mm => n * 96.0 / 25.4,
+            LengthUnit::Pt => n * 96.0 / 72.0,
+            LengthUnit::Pc => n * 96.0 / 6.0,
+            LengthUnit::Percent => of * n / 100.0,
+            LengthUnit::Em | LengthUnit::Ex => return None,
+        })
+    };
+    let (w, h) = (side(width, vw)?, side(height, vh)?);
+    let size = match (width, height) {
+        (Some(_), None) => usvg::Size::from_wh(w, vh * w / vw),
+        (None, Some(_)) => usvg::Size::from_wh(vw * h / vh, h),
+        _ => usvg::Size::from_wh(w, h),
+    };
+    Some(size.ok_or(Error::NoArea))
 }
 
 /// The size `onLoad` and `Image.getSize` report for an SVG of `size`

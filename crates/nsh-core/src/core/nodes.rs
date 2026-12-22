@@ -25,6 +25,8 @@ impl<M: TextEngine> Core<M> {
 
     pub(super) fn alloc(&mut self, id: NodeId, kind: Kind) -> Result<Key, ApplyError> {
         let idx = id as usize;
+        let tenant = self.tenants.current;
+        self.tenants.check_quota(tenant)?;
         if self.nodes.len().saturating_add(self.runs.len()) >= self.max_nodes {
             return Err(ApplyError::TooManyNodes(self.max_nodes));
         }
@@ -32,10 +34,13 @@ impl<M: TextEngine> Core<M> {
         if self.slots.contains(idx) || self.runs.contains_key(&id) {
             return Err(ApplyError::DuplicateNode(id));
         }
-        let key = self.nodes.insert(Node::new(id, kind, &self.base_inherited)) as Key;
+        let mut node = Node::new(id, kind, &self.base_inherited);
+        node.tenant = tenant;
+        let key = self.nodes.insert(node) as Key;
         self.insert_key(idx, key);
         // An overlay's explicit anchor may name this id for the first time.
         self.note_explicit_anchor_id(id, false);
+        self.tenants.inc(tenant);
         Ok(key)
     }
 

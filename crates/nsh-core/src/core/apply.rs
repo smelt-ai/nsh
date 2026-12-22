@@ -184,6 +184,8 @@ impl<M: TextEngine> Core<M> {
             Op::CreateTemplate { id, template } => self.create_template(id, &template),
             Op::CreateText { id, text } => {
                 let idx = id as usize;
+                let tenant = self.tenants.current;
+                self.tenants.check_quota(tenant)?;
                 if self.slots.contains(idx) || self.runs.contains_key(&id) {
                     return Err(ApplyError::DuplicateNode(id));
                 }
@@ -192,11 +194,13 @@ impl<M: TextEngine> Core<M> {
                     if self.nodes.len().saturating_add(self.runs.len()) >= self.max_nodes {
                         return Err(ApplyError::TooManyNodes(self.max_nodes));
                     }
+                    self.tenants.inc(tenant);
                     self.runs.insert(
                         id,
                         Run {
                             text,
                             block: NO_KEY,
+                            tenant,
                         },
                     );
                     self.admitted_id_extent = self.admitted_id_extent.max(idx.saturating_add(1));
@@ -278,6 +282,9 @@ impl<M: TextEngine> Core<M> {
                         list.reported_content_size = None;
                     }
                 }
+                if event == EventKind::CanvasShown && enabled {
+                    self.track_shown(key);
+                }
                 let node = &self.nodes[key as usize];
                 let key_events = matches!(event, EventKind::KeyDown | EventKind::KeyUp);
                 if node.events != before {
@@ -350,6 +357,11 @@ impl<M: TextEngine> Core<M> {
                 Ok(())
             }
             Op::Release { id } => self.release(id),
+            Op::AttachSlot { name, child } => self.attach_slot(self.tenants.current, name, child),
+            Op::DetachSlot { child } => {
+                self.detach_slot(child);
+                Ok(())
+            }
             Op::Placeholder { id } => {
                 let key = self.key(id)?;
                 self.placeholder(key);
@@ -417,11 +429,19 @@ impl<M: TextEngine> Core<M> {
                 self.mark(key, flags);
                 Ok(())
             }
+            // A plugin's animates its own views (`layout_scope.rs`).
             Op::Command {
                 id: crate::ROOT_ID,
                 command: Command::LayoutAnimation(animation),
             } => {
-                self.layout_animation = Some(animation);
+                let tenant = self.tenants.current;
+                if tenant == SHELL_TENANT {
+                    self.layout_animation = Some(animation);
+                } else if let Some(g) = self.guest_layout.iter_mut().find(|g| g.0 == tenant) {
+                    g.1 = animation;
+                } else {
+                    self.guest_layout.push((tenant, animation));
+                }
                 Ok(())
             }
             // Sent to a node: the frames its change moves.
@@ -481,6 +501,20 @@ impl<M: TextEngine> Core<M> {
                 command: Command::MeasureScrollPosition { call },
             } if self.key(id).is_err() => {
                 self.answer_scroll_position(id, call);
+                Ok(())
+            }
+            // A plugin's context menu: its items report to it.
+            Op::Command {
+                id: crate::ROOT_ID,
+                command: Command::Desktop(mut desktop),
+            } if self.tenants.current != SHELL_TENANT
+                && matches!(*desktop, crate::desktop::DesktopCommand::PopupMenu { .. }) =>
+            {
+                if let crate::desktop::DesktopCommand::PopupMenu { items, .. } = &mut *desktop {
+                    *items = self.guest_menu_ids(self.tenants.current, items).into();
+                }
+                self.commands
+                    .push((crate::ROOT_ID, Command::Desktop(desktop)));
                 Ok(())
             }
             // A window's attributes go into its record, sent once per

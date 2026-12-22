@@ -118,6 +118,7 @@ impl<M: TextEngine> Core<M> {
         if !self.shared.zoom_changed.is_empty() {
             self.send_zoom_sources();
         }
+        self.sync_shown();
         self.split_scoped_frames();
         self.mark_shader_inputs();
         if !self.transition_starts.is_empty() {
@@ -276,8 +277,16 @@ impl<M: TextEngine> Core<M> {
         // in the batch; ops may already have queued some.
         self.sync_env();
         if let Some(animation) = self.layout_animation.take() {
+            self.guest_layout.clear();
+            self.guest_layout_batch.clear();
+            self.shell_layout_batch = true;
             self.note_list_motion(animation);
             self.mount.insert(0, MountItem::LayoutAnimation(animation));
+        } else if !self.guest_layout.is_empty() {
+            if let Some(lead) = self.lead_guest_layout() {
+                self.note_list_motion(lead);
+                self.mount.insert(0, MountItem::LayoutAnimation(lead));
+            }
         }
         self.flush_pointer_events();
         if !self.relators.is_empty() {
@@ -286,6 +295,7 @@ impl<M: TextEngine> Core<M> {
         self.flush_dirty();
         self.lap(Phase::Flush);
         let relayout = self.needs_layout;
+        self.shown_dirty |= relayout && !self.shown.is_empty();
         if relayout {
             self.needs_layout = false;
             self.cull_epoch += 1;

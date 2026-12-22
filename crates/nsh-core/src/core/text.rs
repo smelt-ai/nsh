@@ -415,7 +415,7 @@ impl<M: TextEngine> Core<M> {
             baselines: &baselines,
             next_baseline: 0,
         };
-        self.collect_text(key, base, &mut text, &mut parts, false);
+        self.collect_text(key, base, 1.0, &mut text, &mut parts, false);
         // Kept for as long as the block shows it: no room past its runs.
         text.spans.shrink_to_fit();
         let TextAttachments {
@@ -549,12 +549,13 @@ impl<M: TextEngine> Core<M> {
         &self,
         key: Key,
         style: ResolvedTextStyle,
+        opacity: f32,
         out: &mut AttributedText,
         parts: &mut TextAttachments<'_>,
         in_press: bool,
     ) {
         if let Some(text) = self.folded_text(key) {
-            out.push(text, style);
+            out.push(text, style.with_opacity(opacity));
         }
         for &c in &self.nodes[key as usize].children {
             let child = &self.nodes[c as usize];
@@ -562,7 +563,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             match child.kind {
-                Kind::RawText => out.push(&child.text, style),
+                Kind::RawText => out.push(&child.text, style.with_opacity(opacity)),
                 Kind::Text => {
                     let start = out.len_utf16();
                     let mut inner = style.inherit(&child.text_style);
@@ -585,6 +586,7 @@ impl<M: TextEngine> Core<M> {
                     if inner.hidden || child.view_style.hidden {
                         inner = inner.hide();
                     }
+                    let inner_opacity = (opacity * child.view_style.opacity).clamp(0.0, 1.0);
                     let press = pressable(child.events);
                     let hinted = child.overlay_watched & overlay::watch::HINT != 0;
                     // Read from the classes, not `tracked`, which may be
@@ -614,13 +616,16 @@ impl<M: TextEngine> Core<M> {
                                 glue(out, spacers);
                             }
                             spacers.push(out.len_utf16());
-                            out.push_attachment(crate::geometry::size_pt(w, 0.0), inner);
+                            out.push_attachment(
+                                crate::geometry::size_pt(w, 0.0),
+                                inner.with_opacity(inner_opacity),
+                            );
                             if start {
                                 glue(out, spacers);
                             }
                         };
                     pad(out, &mut parts.spacers, first, true);
-                    self.collect_text(c, inner, out, parts, in_press || press);
+                    self.collect_text(c, inner, inner_opacity, out, parts, in_press || press);
                     pad(out, &mut parts.spacers, last, false);
                     // A link with a hint (its URL) hears the pointer come
                     // over its characters and leave them. A span that takes
@@ -715,7 +720,7 @@ impl<M: TextEngine> Core<M> {
                             out,
                             crate::geometry::size_pt(size.width, size.height),
                             align,
-                            style,
+                            style.with_opacity(opacity),
                         );
                     }
                 }

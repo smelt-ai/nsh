@@ -93,6 +93,8 @@ impl<M: TextEngine> Core<M> {
             pace: pace::Pace::default(),
             list_motion: list_motion::ListMotion::default(),
             placeholders: Vec::new(),
+            shown: Vec::new(),
+            shown_dirty: false,
             asked_rows: Vec::new(),
             rust_rows: rustc_hash::FxHashMap::default(),
             rust_asked: Vec::new(),
@@ -164,6 +166,10 @@ impl<M: TextEngine> Core<M> {
             focus_origins: Vec::new(),
             pointer_focus_back: None,
             layout_animation: None,
+            guest_layout: Vec::new(),
+            guest_layout_batch: Vec::new(),
+            shell_layout_batch: false,
+            guest_deleted: Vec::new(),
             scoped_layout: Vec::new(),
             resized: Vec::new(),
             restructured: Vec::new(),
@@ -227,6 +233,7 @@ impl<M: TextEngine> Core<M> {
             overlays: Vec::new(),
             overlay_state: overlay::Overlays::default(),
             drag: drag::DragState::default(),
+            tenants: tenant::TenantState::default(),
         }
     }
 

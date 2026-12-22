@@ -371,12 +371,15 @@ pub struct AppView {
     focus: FocusHandle,
     options: RefCell<AppOptions>,
     /// Tab into the view from the host's widgets ([`AppView::tab_entered`]).
-    _keystrokes: gpui::Subscription,
+    _keystrokes: [gpui::Subscription; 2],
+    /// What had the window's focus before the Tab being dispatched.
+    tab_from: Rc<RefCell<Option<FocusHandle>>>,
     /// The view itself handled the Tab being dispatched ([`AppView::tab`]).
     tabbed: std::cell::Cell<bool>,
     /// Answers the apps' picks in place of GPUI's open dialog
     /// ([`AppView::set_picker`]).
     picker: RefCell<Option<Arc<dyn nsh_core::picker::PickerBackend>>>,
+    network: RefCell<Option<Arc<dyn nsh_engine::Network>>>,
     #[cfg(feature = "dev")]
     pub(crate) dev: RefCell<Option<crate::dev::DevSession>>,
 }
@@ -430,13 +433,24 @@ impl AppView {
             cx.notify();
         })
         .detach();
+        let tab_from = Rc::new(RefCell::new(None));
+        let before_tab = cx.intercept_keystrokes({
+            let tab_from = tab_from.clone();
+            move |event, window, cx| {
+                if event.keystroke.key == "tab" {
+                    *tab_from.borrow_mut() = window.focused(cx);
+                }
+            }
+        });
         AppView {
             surface,
             focus: cx.focus_handle().tab_stop(true),
             options: RefCell::new(options),
             tabbed: std::cell::Cell::new(false),
             picker: RefCell::new(None),
-            _keystrokes: cx.observe_keystrokes(Self::tab_entered),
+            network: RefCell::new(None),
+            _keystrokes: [before_tab, cx.observe_keystrokes(Self::tab_entered)],
+            tab_from,
             #[cfg(feature = "dev")]
             dev: RefCell::new(None),
         }
@@ -452,6 +466,9 @@ impl AppView {
         self.surface.native.set_access(Arc::new(access));
         let options = self.options.borrow();
         let mut config = engine_config(&options, app);
+        if let Some(network) = self.network.borrow().clone() {
+            config.network = Some(network);
+        }
         config.environment = self.surface.environment.get();
         config.picker = self.picker.borrow().clone();
         // The new engine hears the displays with its first frame.
@@ -521,6 +538,13 @@ impl AppView {
         *self.picker.borrow_mut() = picker;
     }
 
+    /// Uses `network` for the apps loaded from now on. `None` restores the
+    /// built-in network when the `net` feature is enabled, or no network
+    /// otherwise. A running app keeps the network it was loaded with.
+    pub fn set_network(&self, network: Option<Arc<dyn nsh_engine::Network>>) {
+        *self.network.borrow_mut() = network;
+    }
+
     /// Development: loads the app from a `nsh dev` server (`ws://host:port/ws`)
     /// and loads it again on every rebuild (in place when it can: hot
     /// updates), with the dev server's assets, its logs forwarded to the
@@ -575,6 +599,19 @@ impl AppView {
     /// embedding app is ready to. Replaces the handler set before.
     pub fn on_close_request(&self, f: impl Fn(CloseRequest, &mut Window, &mut GpuiApp) + 'static) {
         *self.surface.chrome.on_close.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Loads (or replaces) a sandboxed guest plugin VM inside the running
+    /// surface engine. The plugin shares this surface's tree, overlay stack,
+    /// focus chain and accessibility tree while running in its own QuickJS VM.
+    pub fn load_plugin(&self, plugin: nsh_engine::PluginConfig) {
+        self.surface.control(|c| c.load_plugin(plugin));
+    }
+
+    /// Unloads guest plugin `id` and frees its nodes, components and JS heap.
+    pub fn unload_plugin(&self, id: impl Into<String>) {
+        let id = id.into();
+        self.surface.control(|c| c.unload_plugin(id));
     }
 
     /// Stops the app.
@@ -779,7 +816,16 @@ impl AppView {
     ) {
         let k = &event.keystroke;
         let m = &k.modifiers;
-        if k.key != "tab" || m.control || m.alt || m.platform || self.tabbed.take() {
+        if k.key != "tab" {
+            return;
+        }
+        let from = self.tab_from.take();
+        if m.control || m.alt || m.platform || self.tabbed.take() {
+            return;
+        }
+        // SMELT: a component that keeps Tab for itself (a terminal) still
+        // has the focus it had: nothing entered the view.
+        if from.is_some() && from == window.focused(cx) {
             return;
         }
         // The host's Tab lands on the view, or (by GPUI's tab order, which

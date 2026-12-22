@@ -37,21 +37,60 @@
 //! Events are the iOS ones: `onLoadStart` and `onNavigationStateChange`
 //! when a page starts loading, `onLoad` and `onNavigationStateChange` when
 //! it finished, `onError` when a navigation is refused (and, on Linux, when
-//! it fails). `canGoBack` / `canGoForward` come from the page's Navigation
-//! API (false where the engine lacks it).
+//! it fails). `canGoBack` / `canGoForward` come from the native web view on
+//! macOS and Linux, and from the page's Navigation API on Windows.
 //!
-//! Not supported: `baseUrl` for HTML, `scrollable` and
-//! `allowsBackForwardNavigationGestures`; failed loads report no `onError`
-//! on macOS and Windows.
+//! Not supported: `baseUrl` for HTML and `scrollable`; failed loads report
+//! no `onError` on macOS and Windows.
 
 #[cfg(feature = "webview")]
 pub(crate) use imp::WebItem;
 #[cfg(not(feature = "webview"))]
 pub(crate) use placeholder::WebItem;
 
-/// Lets pages talk to the app: `window.nsh.postMessage(data)`.
+/// Sentinel posted over `window.ipc` when SPA navigation changes history state.
 #[cfg_attr(not(feature = "webview"), allow(dead_code))]
-const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) { window.ipc.postMessage(String(data)); } };";
+const NAV_SIGNAL: &str = "__nsh_internal_nav__";
+
+/// Lets pages talk to the app (`window.nsh.postMessage(data)`) and reports
+/// SPA history transitions (`pushState`, `replaceState`, `popstate`,
+/// `hashchange`, BFCache `pageshow`) back to the host.
+#[cfg_attr(not(feature = "webview"), allow(dead_code))]
+const BRIDGE: &str = "(function () {
+  if (!window.nsh) {
+    window.nsh = { postMessage: function (data) { window.ipc.postMessage(String(data)); } };
+  }
+  if (window.__nshNavHooked) return;
+  window.__nshNavHooked = true;
+  var sent = false;
+  function notify() {
+    if (sent) return;
+    sent = true;
+    var send = function () {
+      sent = false;
+      try { window.ipc.postMessage(\"__nsh_internal_nav__\"); } catch (_) {}
+    };
+    if (typeof queueMicrotask === \"function\") queueMicrotask(send);
+    else Promise.resolve().then(send);
+  }
+  var origPush = history.pushState;
+  history.pushState = function () {
+    var ret = origPush.apply(this, arguments);
+    notify();
+    return ret;
+  };
+  var origReplace = history.replaceState;
+  history.replaceState = function () {
+    var ret = origReplace.apply(this, arguments);
+    notify();
+    return ret;
+  };
+  window.addEventListener(\"popstate\", notify);
+  window.addEventListener(\"hashchange\", notify);
+  window.addEventListener(\"pageshow\", function (e) {
+    if (e && e.persisted) notify();
+  });
+})();";
 
 /// The page's navigation state, as a JSON array `[url, title, canGoBack,
 /// canGoForward]`.
@@ -207,7 +246,9 @@ mod imp {
     #[cfg(windows)]
     use raw_window_handle::HasWindowHandle;
 
-    use super::{BRIDGE, Navigation, STATE, after_content, always_allowed, post_message};
+    use super::{
+        BRIDGE, NAV_SIGNAL, Navigation, STATE, after_content, always_allowed, post_message,
+    };
     use crate::{
         native::{Emitter, Geometry, Host, error},
         render::DrawCx,
@@ -233,25 +274,56 @@ mod imp {
     }
 
     /// What wry only takes when it builds a web view.
-    #[derive(Clone, PartialEq)]
-    struct BuildKey {
+    #[derive(Debug, Clone, PartialEq)]
+    pub(super) struct BuildKey {
         injected_js: Option<Arc<str>>,
         injected_js_before: Option<Arc<str>>,
         user_agent: Option<Arc<str>>,
         javascript_enabled: bool,
         incognito: bool,
+        back_forward_gestures: bool,
     }
 
     impl BuildKey {
-        fn of(p: &WebProps) -> Self {
+        pub(super) fn of(p: &WebProps) -> Self {
             BuildKey {
                 injected_js: p.injected_js.clone(),
                 injected_js_before: p.injected_js_before.clone(),
                 user_agent: p.user_agent.clone(),
                 javascript_enabled: p.javascript_enabled,
                 incognito: p.incognito,
+                back_forward_gestures: p.back_forward_gestures,
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn native_can_go(webview: &wry::WebView) -> Option<(bool, bool)> {
+        use objc2::{msg_send, runtime::Bool};
+        use wry::WebViewExtMacOS as _;
+
+        let web = webview.webview();
+        // SAFETY: `WryWebView` inherits `WKWebView`, whose `canGoBack` /
+        // `canGoForward` getters return `BOOL` on the main thread.
+        unsafe {
+            let back: Bool = msg_send![&*web, canGoBack];
+            let forward: Bool = msg_send![&*web, canGoForward];
+            Some((back.as_bool(), forward.as_bool()))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn native_can_go(webview: &wry::WebView) -> Option<(bool, bool)> {
+        use webkit2gtk::WebViewExt as _;
+        use wry::WebViewExtUnix as _;
+
+        let web = webview.webview();
+        Some((web.can_go_back(), web.can_go_forward()))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn native_can_go(_webview: &wry::WebView) -> Option<(bool, bool)> {
+        None
     }
 
     /// A web view wry built.
@@ -263,6 +335,9 @@ mod imp {
         /// Its composition surface (Linux).
         #[cfg(target_os = "linux")]
         surface: Option<linux::NativeSurface>,
+        /// GPUI's view, which the web view is in only while it shows.
+        #[cfg(target_os = "macos")]
+        parent: Option<objc2::rc::Retained<objc2_app_kit::NSView>>,
         /// The geometry applied, `None` while hidden.
         shown: Cell<Option<Geometry>>,
     }
@@ -528,6 +603,7 @@ mod imp {
                 .with_visible(false)
                 .with_devtools(cfg!(feature = "dev"))
                 .with_incognito(p.incognito)
+                .with_back_forward_navigation_gestures(p.back_forward_gestures)
                 .with_initialization_script_for_main_only(BRIDGE, true);
             if let Some(js) = &p.injected_js_before {
                 builder = builder.with_initialization_script_for_main_only(&**js, true);
@@ -559,6 +635,8 @@ mod imp {
 
             match make(builder) {
                 Ok((webview, _native)) => {
+                    #[cfg(target_os = "macos")]
+                    let parent = take_from_window(&webview);
                     #[cfg(target_os = "linux")]
                     linux::made();
                     #[cfg(target_os = "linux")]
@@ -569,6 +647,8 @@ mod imp {
                         source: p.source.clone(),
                         #[cfg(target_os = "linux")]
                         surface: _native,
+                        #[cfg(target_os = "macos")]
+                        parent,
                         shown: Cell::new(None),
                     });
                     self.scale.set(0.0);
@@ -652,8 +732,16 @@ mod imp {
                 false
             });
             let emitter = self.emitter.clone();
+            let item = Rc::downgrade(self);
             let builder = builder.with_ipc_handler(move |request| {
-                let data = request.body().clone();
+                let data = request.body();
+                if data == NAV_SIGNAL {
+                    if let Some(item) = item.upgrade() {
+                        item.schedule_navigation_refresh();
+                    }
+                    return;
+                }
+                let data = data.clone();
                 emitter.emit(EventKind::Message, || {
                     EventPayload::Map(vec![("data", PayloadValue::Str(data))])
                 });
@@ -661,7 +749,19 @@ mod imp {
             let item = Rc::downgrade(self);
             let builder = builder.with_document_title_changed_handler(move |title| {
                 if let Some(item) = item.upgrade() {
-                    item.nav.borrow_mut().title = title;
+                    let state = {
+                        let mut nav = item.nav.borrow_mut();
+                        if nav.title == title {
+                            None
+                        } else {
+                            nav.title = title;
+                            (!nav.loading).then(|| nav.clone())
+                        }
+                    };
+                    if let Some(state) = state {
+                        item.emitter
+                            .emit(EventKind::NavigationStateChange, || state.payload());
+                    }
                 }
             });
             let item = Rc::downgrade(self);
@@ -669,10 +769,15 @@ mod imp {
                 let Some(item) = item.upgrade() else { return };
                 match event {
                     wry::PageLoadEvent::Started => {
+                        let native = item.native_can_go();
                         let state = {
                             let mut nav = item.nav.borrow_mut();
                             nav.url = url;
                             nav.loading = true;
+                            if let Some((back, forward)) = native {
+                                nav.can_go_back = back;
+                                nav.can_go_forward = forward;
+                            }
                             nav.clone()
                         };
                         item.emitter.emit(EventKind::LoadStart, || state.payload());
@@ -684,29 +789,44 @@ mod imp {
             })
         }
 
-        /// A page finished loading: asks it for its state, then reports
-        /// `onLoad`.
-        fn finished(&self, url: String) {
-            let webview = self.built.borrow().as_ref().map(|b| b.webview.clone());
+        fn native_can_go(&self) -> Option<(bool, bool)> {
+            let built = self.built.borrow();
+            built.as_ref().and_then(|b| native_can_go(&b.webview))
+        }
+
+        /// Schedules a navigation state read after SPA history events settle.
+        fn schedule_navigation_refresh(&self) {
             let Some(surface) = self.surface.upgrade() else {
                 return;
             };
             let (key, id) = (surface.key(), self.id);
-            self.settle(&surface);
-            // Reported at once, with what is known: the page's answer
-            // below may never come (WebKit drops scripts of a page that is
-            // replaced or still busy).
-            let state = {
-                let mut nav = self.nav.borrow_mut();
-                nav.url = url;
-                nav.loading = false;
-                nav.clone()
+            crate::rt::invoke(move || {
+                let Some(surface) = Surface::by_key(key) else {
+                    return;
+                };
+                let item = match surface.native.hosts.borrow().get(&id) {
+                    Some(Host::Web(item)) => item.clone(),
+                    _ => return,
+                };
+                item.refresh_navigation();
+            });
+        }
+
+        fn refresh_navigation(&self) {
+            if self.nav.borrow().loading {
+                return;
+            }
+            let webview = self.built.borrow().as_ref().map(|b| b.webview.clone());
+            if let Some(webview) = webview {
+                self.query_navigation_state(&webview);
+            }
+        }
+
+        fn query_navigation_state(&self, webview: &wry::WebView) {
+            let Some(surface) = self.surface.upgrade() else {
+                return;
             };
-            self.emitter.emit(EventKind::Load, || state.payload());
-            self.emitter
-                .emit(EventKind::NavigationStateChange, || state.payload());
-            // Then its title and history, when they differ.
-            let Some(webview) = webview else { return };
+            let (key, id) = (surface.key(), self.id);
             let asked = webview.evaluate_script_with_callback(STATE, move |json| {
                 crate::rt::invoke(move || {
                     let Some(surface) = Surface::by_key(key) else {
@@ -726,9 +846,43 @@ mod imp {
             }
         }
 
+        /// A page finished loading: asks it for its state, then reports
+        /// `onLoad`.
+        fn finished(&self, url: String) {
+            let webview = self.built.borrow().as_ref().map(|b| b.webview.clone());
+            let Some(surface) = self.surface.upgrade() else {
+                return;
+            };
+            self.settle(&surface);
+            // Reported at once, with what is known: the page's answer
+            // below may never come (WebKit drops scripts of a page that is
+            // replaced or still busy).
+            let native = self.native_can_go();
+            let state = {
+                let mut nav = self.nav.borrow_mut();
+                nav.url = url;
+                nav.loading = false;
+                if let Some((back, forward)) = native {
+                    nav.can_go_back = back;
+                    nav.can_go_forward = forward;
+                }
+                nav.clone()
+            };
+            self.emitter.emit(EventKind::Load, || state.payload());
+            self.emitter
+                .emit(EventKind::NavigationStateChange, || state.payload());
+            // Then its title and history, when they differ.
+            let Some(webview) = webview else { return };
+            self.query_navigation_state(&webview);
+        }
+
         /// The page told its state after it loaded: reported when it
         /// changed (and no other load started meanwhile).
-        fn answered(&self, state: Navigation) {
+        fn answered(&self, mut state: Navigation) {
+            if let Some((back, forward)) = self.native_can_go() {
+                state.can_go_back = back;
+                state.can_go_forward = forward;
+            }
             let changed = {
                 let mut nav = self.nav.borrow_mut();
                 if nav.loading || *nav == state {
@@ -795,6 +949,9 @@ mod imp {
             return Ok(());
         }
         let _ = scale;
+        // Before `set_bounds`, which wry places by the window.
+        #[cfg(target_os = "macos")]
+        put_in_window(built);
         let d = g.document;
         built.webview.set_bounds(wry::Rect {
             position: wry::dpi::LogicalPosition::new(
@@ -816,11 +973,47 @@ mod imp {
     fn hide(built: &Built) -> anyhow::Result<()> {
         release_keyboard(&built.webview);
         built.webview.set_visible(false)?;
+        #[cfg(target_os = "macos")]
+        take_from_window(&built.webview);
         #[cfg(target_os = "linux")]
         if let Some(surface) = &built.surface {
             surface.set_visible(false)?;
         }
         Ok(())
+    }
+
+    /// Takes `webview` out of its window and returns the view it was in.
+    ///
+    /// Hiding it is not enough: a page that focuses a field while hidden (one
+    /// that finishes loading after its view went away) makes WebKit take the
+    /// window's first responder, and every key then goes to a page nobody
+    /// sees. Out of the window it has none to take. The page keeps running as
+    /// a hidden one does.
+    #[cfg(target_os = "macos")]
+    fn take_from_window(
+        webview: &wry::WebView,
+    ) -> Option<objc2::rc::Retained<objc2_app_kit::NSView>> {
+        use wry::WebViewExtMacOS as _;
+
+        let view = webview.webview();
+        // SAFETY: AppKit calls on the main thread, where web views live.
+        let parent = unsafe { view.superview() };
+        view.removeFromSuperview();
+        parent
+    }
+
+    /// Puts `built` back in GPUI's view, where [`take_from_window`] found it.
+    #[cfg(target_os = "macos")]
+    fn put_in_window(built: &Built) {
+        use wry::WebViewExtMacOS as _;
+
+        let view = built.webview.webview();
+        // SAFETY: as in `take_from_window`.
+        if unsafe { view.superview() }.is_none()
+            && let Some(parent) = &built.parent
+        {
+            parent.addSubview(&view);
+        }
     }
 
     /// Gives the keyboard back to GPUI's view when `webview`, about to be
