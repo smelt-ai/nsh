@@ -88,9 +88,15 @@ impl<M: TextEngine> Core<M> {
         let Some(run) = self.runs.remove(&id) else {
             return Ok(());
         };
-        let key = match self.alloc(id, Kind::RawText) {
+        let prev = self.tenants.current;
+        self.tenants.current = run.tenant;
+        self.tenants.dec(run.tenant);
+        let allocated = self.alloc(id, Kind::RawText);
+        self.tenants.current = prev;
+        let key = match allocated {
             Ok(key) => key,
             Err(e) => {
+                self.tenants.inc(run.tenant);
                 self.runs.insert(id, run);
                 return Err(e);
             }
@@ -1092,6 +1098,7 @@ impl<M: TextEngine> Core<M> {
 
     pub(super) fn release(&mut self, id: NodeId) -> Result<(), ApplyError> {
         if let Some(run) = self.runs.remove(&id) {
+            self.tenants.dec(run.tenant);
             if run.block != NO_KEY {
                 self.folded.remove(&run.block);
                 self.mark_text_block(run.block);
@@ -1110,6 +1117,7 @@ impl<M: TextEngine> Core<M> {
         if key == self.root {
             return Ok(());
         }
+        self.before_node_released(id);
         // What the core made for its `tooltip` goes first, out of it.
         if !self.overlay_state.tooltips.is_empty() {
             self.tooltip_released(id);
@@ -1158,6 +1166,7 @@ impl<M: TextEngine> Core<M> {
             self.shared_passes = None;
         }
         let node = self.nodes.remove(key as usize);
+        self.tenants.dec(node.tenant);
         self.ch_readers -= usize::from(node.reads_ch);
         self.slots.remove(id as usize);
         if node.rare().parent_corners {
@@ -1236,6 +1245,9 @@ impl<M: TextEngine> Core<M> {
             self.layout.remove(layout);
         }
         if node.created {
+            if node.tenant != SHELL_TENANT {
+                self.guest_deleted.push((id, node.tenant));
+            }
             self.mount.push(MountItem::Delete { id });
         }
         Ok(())

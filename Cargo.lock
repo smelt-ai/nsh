@@ -3664,6 +3664,7 @@ dependencies = [
  "simplecss",
  "skrifa",
  "slab",
+ "svgtypes",
  "syn 2.0.119",
  "taffy",
  "tokio",

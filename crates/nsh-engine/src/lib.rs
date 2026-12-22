@@ -29,6 +29,7 @@ pub mod logging;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod perf;
+mod plugins;
 mod script;
 #[cfg_attr(not(feature = "shader"), path = "shader_off.rs")]
 pub mod shader;
@@ -73,7 +74,7 @@ pub use host_profile::host_profile;
 pub use local_storage::local_storage_prefix;
 use nsh_core::{
     ApplyError, Core, EdgeInsets, EventKind, EventPayload, ListBind, MountBatch, NodeId, Op,
-    PayloadValue, TextEngine,
+    PayloadValue, SHELL_TENANT, TenantId, TextEngine,
     element::{JsEvent, header::MenuLifetime},
     platform::content_type,
     time::Instant,
@@ -115,9 +116,14 @@ pub use crate::{
     host_channel::{
         HostCall, HostChannel, HostReply, HostSender, HostSenderClosed, OpenUrlRequest,
     },
+    plugins::{
+        DEFAULT_PLUGIN_CALL_BUDGET, DEFAULT_PLUGIN_CPU_WINDOW, DEFAULT_PLUGIN_LOAD_BUDGET,
+        DEFAULT_PLUGIN_MAX_NODES, DEFAULT_PLUGIN_MEMORY_BYTES, PluginConfig,
+    },
 };
 use crate::{
     host_channel::HostRefusal,
+    plugins::Scripts,
     script::{NetworkQueue, RequestId, Script},
 };
 
@@ -150,8 +156,15 @@ const IDLE_GC_INTERVAL: Duration = Duration::from_secs(1);
 /// timer every few frames) still collects every [`IDLE_GC_LONGEST`].
 const IDLE_GC_QUIET: Duration = Duration::from_millis(300);
 
+/// Delay between single-VM incremental idle collections when multiple VMs need GC.
+const IDLE_GC_STEP: Duration = Duration::from_millis(250);
+
 /// The longest time between idle collections, quiet or not.
 const IDLE_GC_LONGEST: Duration = Duration::from_secs(5);
+
+/// Maximum wall-clock time spent draining deferrable background messages in
+/// one frame before committing and yielding to new user input.
+const FRAME_BUDGET: Duration = Duration::from_millis(6);
 
 /// The longest time between idle collections while display frames come
 /// one after another (an animation, a frame callback every frame): a
@@ -2047,7 +2060,7 @@ enum Message {
     /// A press on a view's native content ([`EngineControl::press_on_native`]).
     PressOnNative(NodeId, nsh_core::Point<Points>),
     ScreenHeader(NodeId, Option<Points>),
-    /// A display frame, stamped with when it began ([`EngineControl::frame`]).
+    /// A display frame began at this time ([`EngineControl::frame_at`]).
     Frame(Instant),
     States(NodeId, u16),
     ReleaseStates(NodeId, u16, std::time::Duration),
@@ -2082,11 +2095,23 @@ enum Message {
     /// [`Message::HostEvent`], but never kept for the next app.
     CallerEvent(String, nsh_core::JsonValue),
     /// The embedding app's answer to call `.0` (`host.call`).
-    HostReply(u64, Result<nsh_core::JsonValue, String>),
+    HostReply(u64, Box<Result<nsh_core::host_channel::HostAnswer, String>>),
     /// The embedding app's answer to call `.0` the core made
     /// ([`nsh_core::element::host_call`], and JS's calls without a
     /// channel of their own).
-    CoreHostReply(u64, Result<nsh_core::JsonValue, String>),
+    CoreHostReply(u64, Box<Result<nsh_core::host_channel::HostAnswer, String>>),
+    /// Loads (or reloads) a sandboxed guest plugin VM on this engine thread.
+    LoadPlugin(Box<PluginConfig>),
+    /// Unloads a guest plugin VM by id and tears down its entire tenant subtree.
+    UnloadPlugin(String),
+    /// Event delivered to a guest plugin VM's `HostChannel`.
+    PluginHostEvent(TenantId, String, nsh_core::JsonValue),
+    /// Answer delivered to a guest plugin VM's `HostChannel` call.
+    PluginHostReply(
+        TenantId,
+        u64,
+        Box<Result<nsh_core::host_channel::HostAnswer, String>>,
+    ),
     /// The embedding app's URL handler answered URL request `id`: it took
     /// the URL, or the platform opens it.
     UrlHandled {
@@ -2469,12 +2494,20 @@ impl EngineControl {
         let _ = self.tx.send(Message::Chunk(Box::new(Err((id, message)))));
     }
 
-    /// A display frame began, after [`MountSink::request_frame`]: runs the
-    /// `requestAnimationFrame` callbacks and the tasks waiting for it. The
-    /// frame's time is read here, on the platform's frame callback, so the
-    /// callbacks get it however long the engine takes to get to the frame.
+    /// A display frame began now, after [`MountSink::request_frame`]: runs
+    /// the `requestAnimationFrame` callbacks and the tasks waiting for it.
     pub fn frame(&self) {
-        let _ = self.tx.send(Message::Frame(nsh_core::time::now()));
+        self.frame_at(nsh_core::time::now());
+    }
+
+    /// A display frame began at `at` (the host's frame time, on the system
+    /// clock), after [`MountSink::request_frame`]: the
+    /// `requestAnimationFrame` callbacks get it as their timestamp, all the
+    /// same, as a browser gives them its frame's time. Taken when the
+    /// engine gets to the frame, their timestamps would be as far apart as
+    /// the engine is busy, not as the frames are.
+    pub fn frame_at(&self, at: Instant) {
+        let _ = self.tx.send(Message::Frame(at));
     }
 
     /// Moves the engine's manual clock ([`EngineConfig::clock`]) forward
@@ -2620,6 +2653,18 @@ impl EngineControl {
     /// the first frame; sent later, text measured already is measured again.
     pub fn register_font(&self, data: Vec<u8>) {
         let _ = self.tx.send(Message::HostFont(data));
+    }
+
+    /// Loads (or replaces) a sandboxed guest plugin VM sharing this engine's
+    /// [`Core`] and surface.
+    pub fn load_plugin(&self, config: PluginConfig) {
+        let _ = self.tx.send(Message::LoadPlugin(Box::new(config)));
+    }
+
+    /// Unloads the guest plugin VM with `id` and frees its nodes, components
+    /// and QuickJS heap.
+    pub fn unload_plugin(&self, id: impl Into<String>) {
+        let _ = self.tx.send(Message::UnloadPlugin(id.into()));
     }
 }
 
@@ -2867,44 +2912,129 @@ fn start_trial(trial: Arc<dyn Trial>) {
     drop(trial);
 }
 
+fn is_high_priority(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::Event(..)
+            | Message::Scroll(..)
+            | Message::KeyScrolled(..)
+            | Message::InputScroll(..)
+            | Message::InputComposing(..)
+            | Message::Zoom(..)
+            | Message::Resize(..)
+            | Message::RootSize(..)
+            | Message::OverlayArea(..)
+            | Message::PressBeyondRoot(..)
+            | Message::PressOnNative(..)
+            | Message::Frame(_)
+            | Message::States(..)
+            | Message::ReleaseStates(..)
+            | Message::Modality(..)
+    )
+}
+
+fn is_barrier(message: &Message) -> bool {
+    matches!(message, Message::Flush(..) | Message::Advance(..))
+}
+
 /// Runs the engine's loop until it stops.
 #[cfg(not(target_arch = "wasm32"))]
 fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>) {
+    let mut deferred = std::collections::VecDeque::new();
     loop {
-        let message = match driver.deadline() {
-            Some(deadline) => match rx.recv_deadline(deadline) {
+        let first = if !deferred.is_empty() {
+            match rx.try_recv() {
                 Ok(message) => Some(message),
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
-            },
-            None => match rx.recv() {
-                Ok(message) => Some(message),
-                Err(_) => return,
-            },
+                Err(crossbeam_channel::TryRecvError::Empty) => None,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => return,
+            }
+        } else {
+            match driver.deadline() {
+                Some(deadline) => match rx.recv_deadline(deadline) {
+                    Ok(message) => Some(message),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                },
+                None => match rx.recv() {
+                    Ok(message) => Some(message),
+                    Err(_) => return,
+                },
+            }
         };
+        // Objects CoreText, Foundation or AppKit autorelease in a turn
+        // go with it: the thread has no run loop to drain them.
         let running = with_autorelease_pool(|| {
             let started = driver.state.perf.is_some().then(Instant::now);
-            if let Some(message) = message {
-                let until = Instant::now() + COALESCE_LONGEST;
-                if !driver.handle(message, rx) {
-                    return false;
-                }
+            let turn_start = Instant::now();
+            let mut ran_high = false;
+
+            if let Some(first) = first {
                 // Coalesce what is already queued into this turn, for a frame
                 // at most: what is still queued then comes after the turn.
-                while Instant::now() < until
-                    && let Ok(message) = rx.try_recv()
-                {
-                    if !driver.handle(message, rx) {
+                let until = Instant::now() + COALESCE_LONGEST;
+                let mut incoming = std::iter::once(first).chain(std::iter::from_fn(|| {
+                    (Instant::now() < until)
+                        .then(|| rx.try_recv().ok())
+                        .flatten()
+                }));
+                for message in &mut incoming {
+                    if matches!(message, Message::Shutdown) {
+                        let _ = driver.handle(message, rx);
                         return false;
+                    }
+                    if is_high_priority(&message) {
+                        if !driver.handle(message, rx) {
+                            return false;
+                        }
+                        ran_high = true;
+                    } else if is_barrier(&message) {
+                        while let Some(queued) = deferred.pop_front() {
+                            if !driver.handle(queued, rx) {
+                                return false;
+                            }
+                        }
+                        if !driver.handle(message, rx) {
+                            return false;
+                        }
+                    } else {
+                        deferred.push_back(message);
                     }
                 }
             }
+
+            while let Some(message) = deferred.pop_front() {
+                if ran_high && turn_start.elapsed() >= FRAME_BUDGET {
+                    deferred.push_front(message);
+                    break;
+                }
+                if !driver.handle(message, rx) {
+                    return false;
+                }
+                if let Ok(next) = rx.try_recv() {
+                    if matches!(next, Message::Shutdown) {
+                        let _ = driver.handle(next, rx);
+                        return false;
+                    }
+                    if is_high_priority(&next) {
+                        if !driver.handle(next, rx) {
+                            return false;
+                        }
+                        break;
+                    } else {
+                        deferred.push_back(next);
+                    }
+                }
+                if turn_start.elapsed() >= FRAME_BUDGET {
+                    break;
+                }
+            }
+
             driver.turn();
             driver.state.record_perf(started);
             driver.read_perf_stats();
             // A quiet moment collects only with nothing queued; a queue that
             // never empties still collects once the longest wait is over.
-            if rx.is_empty() || driver.collection_overdue() {
+            if (rx.is_empty() && deferred.is_empty()) || driver.collection_overdue() {
                 driver.collect_if_idle();
             }
             true
@@ -3087,7 +3217,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         self.driver
             .script
             .as_ref()
-            .is_some_and(Script::has_pending_ops)
+            .is_some_and(Scripts::has_pending_ops)
     }
 
     /// Handles the input sent since the last call, runs what is due
@@ -3175,9 +3305,11 @@ impl<M: TextEngine + 'static> Drop for LocalEngine<M> {
 /// One engine's state and the work of one wake-up, whoever drives it.
 struct Driver<M: TextEngine + 'static> {
     state: State<Rc<M>>,
-    script: Option<Script>,
+    script: Option<Scripts>,
     sink: Rc<dyn MountSink>,
     assets: Option<Arc<dyn Assets>>,
+    /// Resources retained to spawn sandboxed guest plugin VMs on this thread.
+    plugin_env: plugins::PluginHostEnv<M>,
     /// A VM stopped for good (out of memory, over a quota) is reported
     /// once; its views stay as they were and no JS runs any more.
     stopped: bool,
@@ -3190,6 +3322,7 @@ struct Driver<M: TextEngine + 'static> {
     /// When the performance monitor last read what the app holds
     /// ([`PERF_MEMORY_INTERVAL`]).
     last_memory: Instant,
+    gc_in_progress: bool,
     /// When a message or a due timer last gave the engine work
     /// ([`IDLE_GC_QUIET`]).
     last_active: Instant,
@@ -3498,6 +3631,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             }
         }
         let js_tokens = core.tokens().clone();
+        let plugins = plugins::Plugins::new();
+        #[cfg(feature = "js-core")]
+        let shell_shared_ids = plugins.shared_ids();
         let state = State {
             core,
             late_fonts,
@@ -3564,16 +3700,25 @@ impl<M: TextEngine + 'static> Driver<M> {
         environment.window = config.viewport;
         let environment = environment.at_ui_scale();
         let start = Instant::now();
+        let plugin_env = plugins::PluginHostEnv::new(
+            &config,
+            text_engine.clone(),
+            stop.clone(),
+            #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+            app_url.clone(),
+        );
         let mut driver = Driver {
             state,
             script: None,
             sink: sink.clone(),
             assets: config.assets.clone(),
+            plugin_env,
             stopped: false,
             last_gc: Instant::now(),
             heap_after_gc: 0,
             collected_at: Instant::now(),
             last_memory: Instant::now(),
+            gc_in_progress: false,
             last_active: Instant::now(),
             last_display_frame: None,
             posts: posts.clone(),
@@ -3620,6 +3765,12 @@ impl<M: TextEngine + 'static> Driver<M> {
                         }),
                         host: Rc::new(host_bridge),
                         lazy_rows: config.content_culling,
+                        #[cfg(feature = "js-core")]
+                        shared_ids: Some(shell_shared_ids),
+                        #[cfg(feature = "js-core")]
+                        guest: false,
+                        #[cfg(feature = "js-core")]
+                        plugin_id: None,
                     }
                 };
                 #[cfg(not(any(
@@ -3631,7 +3782,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                     bundle,
                     config.limits,
                     &config.ui_sets,
-                    posts,
+                    posts.clone(),
                     &environment,
                     &displays,
                     driver.state.js_tokens.clone(),
@@ -3641,7 +3792,13 @@ impl<M: TextEngine + 'static> Driver<M> {
                     sink,
                     system,
                 )?;
-                driver.script = Some(script);
+                driver.script = Some(Scripts::new(
+                    script,
+                    posts,
+                    plugins,
+                    config.content_culling,
+                    displays.clone(),
+                ));
                 eval_us
             }
             App::Rust(root) => {
@@ -3664,7 +3821,12 @@ impl<M: TextEngine + 'static> Driver<M> {
             .into_iter()
             .chain(std::iter::from_fn(|| rx.try_recv().ok()));
         for message in pending {
-            if let Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) = message {
+            if let Message::Advance(..)
+            | Message::Flush(..)
+            | Message::HoldClock(..)
+            | Message::LoadPlugin(..)
+            | Message::UnloadPlugin(..) = message
+            {
                 moves.push(message);
             } else if !handle(script, state, message) {
                 return None;
@@ -3709,8 +3871,9 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// (on the system's clock; a manual one moves only when told), or the
     /// idle collection (the system's time, whatever the clock).
     fn deadline(&self) -> Option<Instant> {
-        let gc_deadline =
-            (self.script.is_some() && self.state.nodes_changed_since_gc).then(|| self.next_gc());
+        let gc_needed = (self.script.is_some() && self.state.nodes_changed_since_gc)
+            || (self.script.as_ref()).is_some_and(|s| s.plugins.has_dirty_gc());
+        let gc_deadline = gc_needed.then(|| self.next_gc());
         // The text kept for the next width only lets go of memory when it
         // comes due, which changes nothing a test waits for: it wakes the
         // loop, but is not part of `due` (a flush's report).
@@ -3765,7 +3928,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// is due, on the engine's clock.
     fn due(&self) -> Option<Instant> {
         [
-            self.script.as_ref().and_then(Script::next_timer),
+            self.script.as_ref().and_then(Scripts::next_timer),
             self.state.next_scroll_event(),
             self.state.next_mouse_move(),
             self.state.core.next_task_timer(),
@@ -3891,6 +4054,30 @@ impl<M: TextEngine + 'static> Driver<M> {
                 let idle = running && self.idle(rx);
                 done(idle, due, !idle && self.state.net.reading());
                 running
+            }
+            Message::LoadPlugin(plugin) => {
+                match &mut self.script {
+                    Some(scripts) => plugins::load_plugin(
+                        scripts,
+                        &mut self.state,
+                        &self.plugin_env,
+                        &self.sink,
+                        *plugin,
+                    ),
+                    None => self.sink.report(
+                        &AppError::new(AppErrorKind::Load, "a plugin needs the app's JS")
+                            .with_plugin(Some(plugin.id)),
+                    ),
+                }
+                true
+            }
+            Message::UnloadPlugin(id) => {
+                if let Some(scripts) = &mut self.script {
+                    scripts
+                        .plugins
+                        .unload(&id, &mut self.state.core, &mut self.state.net);
+                }
+                true
             }
             // A test's clock on a real platform: the display's frame moves it
             // to the frame's time first (a frame after the last, else now),
@@ -4057,14 +4244,14 @@ impl<M: TextEngine + 'static> Driver<M> {
     fn turn(&mut self) {
         let Driver {
             state,
-            script,
+            script: scripts,
             sink,
             assets,
             ..
         } = self;
-        let script = script.as_ref();
+        let script = scripts.as_ref();
         if script
-            .and_then(Script::next_timer)
+            .and_then(Scripts::next_timer)
             .is_some_and(|due| due <= nsh_core::time::now())
         {
             self.last_active = Instant::now();
@@ -4124,7 +4311,18 @@ impl<M: TextEngine + 'static> Driver<M> {
         // renders in the commit.
         let tasks = turn_start.map(|s| s.elapsed());
         state.load_fonts(script, assets.as_deref(), &**sink);
-        let batch = state.commit(script);
+        let mut batch = state.commit(script);
+        if let Some(scripts) = scripts.as_mut()
+            && scripts
+                .plugins
+                .reap_stopped(&mut state.core, &**sink, &mut state.net)
+            && let Some(cleanup) = state.commit(Some(&*scripts))
+        {
+            match &mut batch {
+                Some(b) => extend_frame(&mut b.items, cleanup.items),
+                None => batch = Some(cleanup),
+            }
+        }
         if !self.quitting
             && state.submit_mount(&**sink, batch)
             && let (Some(start), Some(tasks)) = (turn_start, tasks)
@@ -4148,11 +4346,11 @@ impl<M: TextEngine + 'static> Driver<M> {
     fn after_submit(&mut self) {
         let Driver {
             state,
-            script,
+            script: scripts,
             sink,
             ..
         } = self;
-        let script = script.as_ref();
+        let script = scripts.as_ref();
         if let Some(size) = state.resized.take() {
             sink.resized(size);
         }
@@ -4161,6 +4359,19 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
         state.report_handled(&**sink);
         state.net.pump(script, &mut state.core);
+        // A rejection callback can stop a guest after the first reap.
+        if let Some(scripts) = scripts.as_mut()
+            && scripts
+                .plugins
+                .reap_stopped(&mut state.core, &**sink, &mut state.net)
+        {
+            let cleanup = state.commit(Some(&*scripts));
+            if !self.quitting {
+                state.submit_mount(&**sink, cleanup);
+            }
+            state.run_on_main_thread(&**sink);
+        }
+        let script = scripts.as_ref();
         state.load_chunks(script, &**sink);
         state.request_frame(script, &**sink);
         self.check_stopped();
@@ -4221,9 +4432,15 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// [`IDLE_GC_LONGEST`] after the last, [`IDLE_GC_LONGEST_ANIMATING`]
     /// while display frames come one after another).
     fn next_gc(&self) -> Instant {
+        // VMs still waiting after one was collected come a step apart.
+        let interval = if self.gc_in_progress {
+            IDLE_GC_STEP
+        } else {
+            IDLE_GC_INTERVAL
+        };
         let longest = self.gc_longest();
         let quiet = (self.last_active + IDLE_GC_QUIET).min(self.last_gc + longest);
-        (self.last_gc + IDLE_GC_INTERVAL).max(quiet)
+        (self.last_gc + interval).max(quiet)
     }
 
     /// The longest wait between idle collections now: [`IDLE_GC_LONGEST`],
@@ -4252,42 +4469,62 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     /// Collects cycles when the engine has been idle long enough after
-    /// nodes were made or detached, so released nodes free their views.
+    /// nodes were made or detached, so released nodes free their views: the
+    /// app's VM, else one plugin VM a turn, so many plugins never stall
+    /// input.
     fn collect_if_idle(&mut self) {
-        let Some(script) = &self.script else {
-            return;
-        };
-        if !self.state.nodes_changed_since_gc || Instant::now() < self.next_gc() {
+        let mut app = self.script.is_some() && self.state.nodes_changed_since_gc;
+        let plugins = (self.script.as_ref()).is_some_and(|s| s.plugins.has_dirty_gc());
+        if !(app || plugins) || Instant::now() < self.next_gc() {
             return;
         }
         // Between display frames, only when there is garbage to free: the
         // pause costs frames whatever it frees. Otherwise the next quiet
         // moment (the frames stopping) collects.
-        if self.animating() && self.collected_at.elapsed() < IDLE_GC_ANIMATING_CEILING {
+        if app
+            && self.animating()
+            && self.collected_at.elapsed() < IDLE_GC_ANIMATING_CEILING
+            && let Some(script) = &self.script
+        {
             let floor = self.heap_after_gc;
             let growth = IDLE_GC_ANIMATING_GROWTH.max(floor / 8);
             if script.heap_bytes() <= floor + growth {
-                self.last_gc = Instant::now();
-                return;
+                if !plugins {
+                    self.last_gc = Instant::now();
+                    return;
+                }
+                app = false;
             }
         }
         let start = (self.state.trace || self.state.perf.is_some()).then(Instant::now);
-        script.collect_garbage();
-        self.heap_after_gc = script.heap_bytes();
-        self.collected_at = Instant::now();
+        let target = if app && let Some(script) = &self.script {
+            script.collect_garbage();
+            self.heap_after_gc = script.heap_bytes();
+            self.collected_at = Instant::now();
+            self.state.nodes_changed_since_gc = false;
+            "app".to_owned()
+        } else if let Some(plugin) =
+            (self.script.as_mut()).and_then(|s| s.plugins.collect_one_dirty_gc())
+        {
+            format!("plugin:{plugin}")
+        } else {
+            return;
+        };
         if let Some(start) = start {
             let pause = start.elapsed();
             if self.state.trace {
-                log::info!(target: "nsh::perf", "gc: {}µs", pause.as_micros());
+                log::info!(target: "nsh::perf", "gc: {}µs ({target})", pause.as_micros());
             }
             if let Some(monitor) = &self.state.perf {
                 monitor.record_gc(pause);
             }
         }
-        // Read here, when the heap was just walked and nothing waits.
-        self.read_memory();
+        if app {
+            // Read here, when the heap was just walked and nothing waits.
+            self.read_memory();
+        }
         self.last_gc = Instant::now();
-        self.state.nodes_changed_since_gc = false;
+        self.gc_in_progress = (self.script.as_ref()).is_some_and(|s| s.plugins.has_dirty_gc());
         let batch = self.state.commit(self.script.as_ref());
         self.state.submit_mount(&*self.sink, batch);
         self.state.run_on_main_thread(&*self.sink);
@@ -4343,7 +4580,7 @@ impl ScrollEvent {
 
     fn dispatch<M: TextEngine>(
         &mut self,
-        script: Option<&Script>,
+        script: Option<&Scripts>,
         core: &mut Core<M>,
         id: NodeId,
         now: Instant,
@@ -4364,7 +4601,7 @@ impl ScrollEvent {
         if !core.component_event(id, EventKind::Scroll, &payload)
             && let Some(script) = script
         {
-            script.dispatch_event(id, EventKind::Scroll, &payload);
+            script.dispatch_event(core, id, EventKind::Scroll, &payload);
         }
     }
 }
@@ -4522,7 +4759,7 @@ struct State<M: TextEngine> {
 /// (`nsh_core::element::fetch`, [`Core::take_fetches`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Requester {
-    Js(RequestId),
+    Js(TenantId, RequestId),
     Task(u32),
 }
 
@@ -4534,6 +4771,11 @@ struct AssetRead {
     hop: u64,
     request: HttpRequest,
     read: Result<Vec<u8>, String>,
+}
+
+enum FetchRefusal {
+    PluginAsset,
+    Access(access::Refused),
 }
 
 /// Requests between the app (JS and Rust components' tasks) and the
@@ -4586,11 +4828,10 @@ impl NetNotify {
     }
 }
 
-/// The task of a request for a bundled file while it is read: the read
-/// finishes on its own, and a cancelled request drops what it gives.
-struct AssetTask;
+/// A request that finishes without a platform network task.
+struct NoopTask;
 
-impl FetchTask for AssetTask {
+impl FetchTask for NoopTask {
     fn send(&mut self, _: Vec<u8>) {}
     fn finish(&mut self) {}
     fn pause(&mut self, _: bool) {}
@@ -4627,6 +4868,7 @@ struct Inflight {
     task: Box<dyn FetchTask>,
     /// The hop the task is.
     hop: u64,
+    access: Arc<nsh_core::access::Access>,
     /// Requests whose redirects the engine follows (to check each hop).
     followed: Option<access::Followed>,
     /// The `asset:/` URL a download of a bundled file answers at
@@ -4655,7 +4897,7 @@ impl Net {
 
     /// Hands what JS and the components' tasks asked of their requests to
     /// the network.
-    fn pump<M: TextEngine>(&mut self, script: Option<&Script>, core: &mut Core<M>) {
+    fn pump<M: TextEngine>(&mut self, script: Option<&Scripts>, core: &mut Core<M>) {
         let mut abandoned = std::mem::take(&mut self.abandoned);
         core.take_fetches(&mut self.tasks, &mut abandoned);
         for id in abandoned.drain(..) {
@@ -4664,20 +4906,59 @@ impl Net {
         self.abandoned = abandoned;
         let mut tasks = std::mem::take(&mut self.tasks);
         for (id, request) in tasks.drain(..) {
-            if let Err(refused) = self.request(Requester::Task(id), request) {
+            if let Err(refused) = self.request(Requester::Task(id), request, self.access.clone()) {
                 core.fetch_refused(id, refused.message, refused.url);
             }
         }
         self.tasks = tasks;
         let Some(script) = script else { return };
-        script.take_network(&mut self.queue);
+        script.app.take_network(&mut self.queue);
+        self.pump_script(SHELL_TENANT, self.access.clone(), |id, refusal| {
+            Self::refuse(&script.app, id, refusal);
+        });
+        for vm in script.plugins.iter() {
+            vm.script.take_network(&mut self.queue);
+            self.pump_script(vm.tenant, vm.access.clone(), |id, refusal| {
+                vm.run_charged(|script| Self::refuse(script, id, refusal));
+            });
+        }
+    }
+
+    fn refuse(script: &Script, id: RequestId, refusal: FetchRefusal) {
+        match refusal {
+            FetchRefusal::PluginAsset => script.fetch_event(
+                id,
+                FetchEvent::Failed("plugins have no bundled assets".into()),
+            ),
+            FetchRefusal::Access(refused) => {
+                script.fetch_refused(id, &refused.message, &refused.url)
+            }
+        }
+    }
+
+    fn pump_script(
+        &mut self,
+        tenant: TenantId,
+        access: Arc<nsh_core::access::Access>,
+        mut reject: impl FnMut(RequestId, FetchRefusal),
+    ) {
         let mut ops = std::mem::take(&mut self.queue.ops);
         for (id, op) in ops.drain(..) {
-            let who = Requester::Js(id);
+            let who = Requester::Js(tenant, id);
             match op {
                 FetchOp::Start(request) => {
-                    if let Err(refused) = self.request(who, request) {
-                        script.fetch_refused(id, &refused.message, &refused.url);
+                    let refusal = if tenant != SHELL_TENANT && is_asset(&request.url) {
+                        Some(FetchRefusal::PluginAsset)
+                    } else {
+                        self.request(who, request, access.clone())
+                            .err()
+                            .map(FetchRefusal::Access)
+                    };
+                    if let Some(refusal) = refusal {
+                        reject(id, refusal);
+                        // The callback ran microtasks after the commit. Their
+                        // ops, host calls and network work need another turn.
+                        let _ = self.tx.send(Message::Wake);
                     }
                 }
                 FetchOp::Send(chunk) => {
@@ -4709,54 +4990,82 @@ impl Net {
         }
     }
 
+    fn cancel_tenant(&mut self, tenant: TenantId) {
+        let requests: Vec<_> = self
+            .inflight
+            .keys()
+            .copied()
+            .filter(|who| matches!(who, Requester::Js(owner, _) if *owner == tenant))
+            .collect();
+        for who in requests {
+            self.cancel(who);
+        }
+    }
+
     /// Makes `who`'s request, if the app may (else why not). Bundled files
     /// are the app's own: their requests need no capability.
-    fn request(&mut self, who: Requester, mut request: HttpRequest) -> Result<(), access::Refused> {
+    fn request(
+        &mut self,
+        who: Requester,
+        mut request: HttpRequest,
+        access: Arc<nsh_core::access::Access>,
+    ) -> Result<(), access::Refused> {
         if is_asset(&request.url) {
-            self.asset(who, request);
+            self.asset(who, request, access);
             return Ok(());
         }
-        if self.access.is_unrestricted() {
-            self.start(who, request, None);
+        if access.is_unrestricted() {
+            self.start(who, request, None, access);
             return Ok(());
         }
         // The request goes out with the URL the check granted: Rust's and
         // `registerFont`'s URLs come as written, `fetch`'s already parsed.
-        match self.access.http_url(&request.method, &request.url) {
+        match access.http_url(&request.method, &request.url) {
             Some(url) => request.url = url.into_owned(),
             None => return Err(access::refused(&request.method, &request.url)),
         }
         if request.follow_redirects {
             let hop = access::hop(&request);
             let followed = access::Followed { request, hops: 0 };
-            self.start(who, hop, Some(followed));
+            self.start(who, hop, Some(followed), access);
         } else {
-            self.start(who, request, None);
+            self.start(who, request, None, access);
         }
         Ok(())
     }
 
     /// Hands one request (or redirect hop) to the network.
-    fn start(&mut self, id: Requester, request: HttpRequest, followed: Option<access::Followed>) {
+    fn start(
+        &mut self,
+        id: Requester,
+        request: HttpRequest,
+        followed: Option<access::Followed>,
+        access: Arc<nsh_core::access::Access>,
+    ) {
         self.hops += 1;
         let hop = self.hops;
-        let Some(network) = &self.network else {
-            let failed = FetchEvent::Failed("this host has no network stack".to_owned());
-            let _ = self.tx.send(Message::Fetch(id, hop, Box::new(failed)));
-            return;
+        let task: Box<dyn FetchTask> = match &self.network {
+            Some(network) => {
+                let tx = self.tx.clone();
+                let notify = self.notify.clone();
+                let events: FetchEvents = Box::new(move |event| {
+                    let _ = tx.send(Message::Fetch(id, hop, Box::new(event)));
+                    notify.wake();
+                });
+                network.fetch(request, events)
+            }
+            None => {
+                let failed = FetchEvent::Failed("this host has no network stack".to_owned());
+                let _ = self.tx.send(Message::Fetch(id, hop, Box::new(failed)));
+                Box::new(NoopTask)
+            }
         };
-        let tx = self.tx.clone();
-        let notify = self.notify.clone();
-        let events: FetchEvents = Box::new(move |event| {
-            let _ = tx.send(Message::Fetch(id, hop, Box::new(event)));
-            notify.wake();
-        });
-        let task = network.fetch(request, events);
         self.inflight.insert(
             id,
             Inflight {
                 task,
                 hop,
+                access,
                 followed,
                 asset: None,
                 reading: false,
@@ -4768,7 +5077,12 @@ impl Net {
     /// the host's assets: read on the runtime's blocking pool, which reports
     /// with [`Message::AssetRead`] (in WebAssembly, which has no threads,
     /// here).
-    fn asset(&mut self, who: Requester, mut request: HttpRequest) {
+    fn asset(
+        &mut self,
+        who: Requester,
+        mut request: HttpRequest,
+        access: Arc<nsh_core::access::Access>,
+    ) {
         request.url = asset_response_url(&request.url);
         let file = asset_file(&request.url).to_owned();
         self.hops += 1;
@@ -4776,8 +5090,9 @@ impl Net {
         self.inflight.insert(
             who,
             Inflight {
-                task: Box::new(AssetTask),
+                task: Box::new(NoopTask),
                 hop,
+                access,
                 followed: None,
                 asset: None,
                 reading: true,
@@ -4876,9 +5191,11 @@ impl Net {
             Err(error) => {
                 match (self.assets.as_ref()).and_then(|a| a.url(asset_file(&request.url))) {
                     Some(url) => {
-                        self.inflight.remove(&who);
+                        let Some(inflight) = self.inflight.remove(&who) else {
+                            return;
+                        };
                         let uri = request.url.clone();
-                        self.start(who, HttpRequest { url, ..request }, None);
+                        self.start(who, HttpRequest { url, ..request }, None, inflight.access);
                         if let Some(download) = self.inflight.get_mut(&who) {
                             download.asset = Some(uri);
                         }
@@ -4902,12 +5219,6 @@ impl Net {
         hop: u64,
         event: FetchEvent,
     ) -> Option<Result<FetchEvent, access::Refused>> {
-        // With no network stack, a request that never started (`start`
-        // fails it at once) has no entry; a bundled file's read has one,
-        // which its end removes below.
-        if self.network.is_none() && !self.inflight.contains_key(&id) {
-            return Some(Ok(event));
-        }
         let inflight = self.inflight.get_mut(&id).filter(|i| i.hop == hop)?;
         match event {
             FetchEvent::Head(mut head) => {
@@ -4938,7 +5249,7 @@ impl Net {
                 let Some(followed) = &mut inflight.followed else {
                     return Some(Ok(FetchEvent::Head(head)));
                 };
-                match access::next(&self.access, followed, head) {
+                match access::next(&inflight.access, followed, head) {
                     access::Next::Done(head) => Some(Ok(FetchEvent::Head(head))),
                     access::Next::Fail(message) => {
                         if let Some(i) = self.inflight.remove(&id) {
@@ -4956,7 +5267,7 @@ impl Net {
                         let i = self.inflight.remove(&id)?;
                         let followed = i.followed;
                         i.task.cancel();
-                        self.start(id, request, followed);
+                        self.start(id, request, followed, i.access);
                         None
                     }
                 }
@@ -4973,7 +5284,7 @@ impl Net {
 impl<M: TextEngine> State<M> {
     /// Hands the events taken from the core (`self.events`) out, in order:
     /// those on a Rust component's nodes to the component, the rest to JS.
-    fn deliver_events(&mut self, script: Option<&Script>) {
+    fn deliver_events(&mut self, script: Option<&Scripts>) {
         let mut events = std::mem::take(&mut self.events);
         for event in events.drain(..) {
             match event {
@@ -4990,7 +5301,7 @@ impl<M: TextEngine> State<M> {
                     } else if !self.core.component_event(id, event, &payload)
                         && let Some(script) = script
                     {
-                        script.dispatch_event(id, event, &payload);
+                        script.dispatch_event(&self.core, id, event, &payload);
                     }
                 }
                 JsEvent::LayoutListener {
@@ -5004,7 +5315,7 @@ impl<M: TextEngine> State<M> {
                 // Without JS nothing waits for them.
                 other => {
                     if let Some(script) = script {
-                        script.deliver(other);
+                        script.deliver(&mut self.core, other);
                     }
                 }
             }
@@ -5019,7 +5330,7 @@ impl<M: TextEngine> State<M> {
     /// input's handlers run, so JS hears events in the order they happened
     /// (#4256). Without this, a plain view's event, handed to JS at once,
     /// would overtake them: they wait for the commit.
-    fn deliver_queued_events(&mut self, script: Option<&Script>) {
+    fn deliver_queued_events(&mut self, script: Option<&Scripts>) {
         if !self.core.has_events() {
             return;
         }
@@ -5062,11 +5373,16 @@ impl<M: TextEngine> State<M> {
     }
 
     /// Sends the pending touch move.
-    fn dispatch_touch_move(&mut self, script: Option<&Script>) {
+    fn dispatch_touch_move(&mut self, script: Option<&Scripts>) {
         if let Some((id, touch)) = self.touch_move.take()
             && let Some(script) = script
         {
-            script.dispatch_event(id, EventKind::Touch, &EventPayload::Touch(touch));
+            script.dispatch_event(
+                &self.core,
+                id,
+                EventKind::Touch,
+                &EventPayload::Touch(touch),
+            );
         }
     }
 
@@ -5083,7 +5399,7 @@ impl<M: TextEngine> State<M> {
 
     /// Delivers the pending `onMouseMove`s: to the Rust components whose
     /// parts they are on, the others to JS.
-    fn dispatch_mouse_moves(&mut self, script: Option<&Script>) {
+    fn dispatch_mouse_moves(&mut self, script: Option<&Scripts>) {
         if self.mouse_moves.is_empty() {
             return;
         }
@@ -5099,7 +5415,7 @@ impl<M: TextEngine> State<M> {
                 continue;
             }
             if let Some(script) = script {
-                script.dispatch_event(id, EventKind::MouseMove, &payload);
+                script.dispatch_event(&self.core, id, EventKind::MouseMove, &payload);
             }
         }
         self.mouse_moves = moves;
@@ -5115,7 +5431,7 @@ impl<M: TextEngine> State<M> {
     }
 
     /// Sends the `onScroll` events that are due.
-    fn dispatch_scroll_events(&mut self, script: Option<&Script>) {
+    fn dispatch_scroll_events(&mut self, script: Option<&Scripts>) {
         if self.scroll_events.is_empty() {
             return;
         }
@@ -5136,7 +5452,7 @@ impl<M: TextEngine> State<M> {
     }
 
     /// Asks the platform for the chunks JS imports and does not have.
-    fn load_chunks(&mut self, script: Option<&Script>, sink: &dyn MountSink) {
+    fn load_chunks(&mut self, script: Option<&Scripts>, sink: &dyn MountSink) {
         let Some(script) = script else { return };
         let mut ids = Vec::new();
         script.take_chunk_requests(&mut ids);
@@ -5164,18 +5480,18 @@ impl<M: TextEngine> State<M> {
     /// (calls' answers among them) or posts still to run, which the next
     /// round would have run. Posts are the script's; lists' binds left
     /// over wait for a frame.
-    fn work_left_over(&self, script: Option<&Script>) -> bool {
+    fn work_left_over(&self, script: Option<&Scripts>) -> bool {
         !self.events.is_empty()
             || self.core.has_due_answers()
-            || script.is_some_and(Script::has_posted)
+            || script.is_some_and(Scripts::has_posted)
     }
 
     /// Asks the platform for a frame when JS or a component's task waits
     /// for one, or work a commit left over waits for one
     /// ([`MAX_LEFTOVER_TURNS`]).
-    fn request_frame(&mut self, script: Option<&Script>, sink: &dyn MountSink) {
+    fn request_frame(&mut self, script: Option<&Scripts>, sink: &dyn MountSink) {
         if !self.frame_requested
-            && (script.is_some_and(Script::wants_frame)
+            && (script.is_some_and(Scripts::wants_frame)
                 || self.core.wants_frame()
                 || self.core.has_paced_mounts()
                 || self.work_left_over(script)
@@ -5197,7 +5513,7 @@ impl<M: TextEngine> State<M> {
 
     /// Reports the fonts that waited for the WOFF decoder and then failed
     /// ([`LateFontErrors`]) as those that fail at once are.
-    fn report_late_fonts(&mut self, script: Option<&Script>, sink: &dyn MountSink) {
+    fn report_late_fonts(&mut self, script: Option<&Scripts>, sink: &dyn MountSink) {
         for error in self.late_fonts.take() {
             match (error, script) {
                 (LateFontError::Script(message), Some(script)) => {
@@ -5221,7 +5537,7 @@ impl<M: TextEngine> State<M> {
     /// measured with a fallback font first.
     fn load_fonts(
         &mut self,
-        script: Option<&Script>,
+        script: Option<&Scripts>,
         assets: Option<&dyn Assets>,
         sink: &dyn MountSink,
     ) {
@@ -5289,7 +5605,7 @@ impl<M: TextEngine> State<M> {
         more
     }
 
-    fn commit(&mut self, script: Option<&Script>) -> Option<MountBatch> {
+    fn commit(&mut self, script: Option<&Scripts>) -> Option<MountBatch> {
         // Timed for the performance monitor and the trace only. The paced
         // binds below keep their own clock: it bounds them.
         let start = (self.perf.is_some() || self.trace).then(Instant::now);
@@ -5334,7 +5650,7 @@ impl<M: TextEngine> State<M> {
                 script.take_ops(&mut self.ops);
                 let unapplied = !self.ops.is_empty();
                 for bind in binds {
-                    script.bind_list(bind.list, &bind.binds);
+                    script.bind_list(&self.core, bind.list, &bind.binds);
                 }
                 script.take_ops(&mut self.ops);
                 let mut binds = Vec::new();
@@ -5344,7 +5660,7 @@ impl<M: TextEngine> State<M> {
                     self.core.take_paced_list_binds(1, &mut binds);
                     for bind in binds.drain(..) {
                         paced.cells += bind.binds.len();
-                        script.bind_list(bind.list, &bind.binds);
+                        script.bind_list(&self.core, bind.list, &bind.binds);
                     }
                     script.take_ops(&mut self.ops);
                     paced.ops += self.ops.len() - ops;
@@ -5398,6 +5714,9 @@ impl<M: TextEngine> State<M> {
             }
             drop(ops);
             release_spare_ops(&mut self.ops);
+            if let Some(script) = script {
+                op_count += script.apply_plugin_ops(&mut self.core, &mut self.ops);
+            }
             if let Some(apply_start) = apply_start {
                 apply += apply_start.elapsed();
             }
@@ -5423,7 +5742,7 @@ impl<M: TextEngine> State<M> {
             // events' new listeners changed shows, in another round.
             let host = self.host_requests();
             // Posts the ops queued (in program order) run in another round.
-            let posted = script.is_some_and(Script::has_posted);
+            let posted = script.is_some_and(Scripts::has_posted);
             // New tokens (the app's theme, the embedding app's) reach what
             // read them in JS, whose ops come in another round.
             let retheme = match script {
@@ -5684,7 +6003,7 @@ fn moved_only(
 
 /// Gives the core and JS the environment `env`.
 fn apply_environment<M: TextEngine>(
-    script: Option<&Script>,
+    script: Option<&Scripts>,
     state: &mut State<M>,
     env: Environment,
 ) {
@@ -5764,14 +6083,14 @@ fn parse_insets(payload: &EventPayload) -> Option<EdgeInsets> {
 
 /// Re-delivers each screen's and modal's last reported `EventKind::Insets`
 /// converted to the new UI scale `scale`.
-fn reapply_insets<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, scale: f32) {
+fn reapply_insets<M: TextEngine>(script: Option<&Scripts>, state: &mut State<M>, scale: f32) {
     for &(id, raw) in &state.screen.insets {
         let payload = nsh_core::navigation::insets_payload(raw.map(|e| *e / scale));
         let _ = state.core.component_event(id, EventKind::Insets, &payload);
         if let Some(script) = script
             && state.core.listens(id, EventKind::Insets)
         {
-            script.dispatch_event(id, EventKind::Insets, &payload);
+            script.dispatch_event(&state.core, id, EventKind::Insets, &payload);
         }
     }
 }
@@ -5884,7 +6203,7 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
 /// path). Rust component listeners and JS listeners each hear it once; a
 /// listener's answer cannot change handling.
 fn dispatch_key<M: TextEngine>(
-    script: Option<&Script>,
+    script: Option<&Scripts>,
     core: &mut nsh_core::Core<M>,
     path: &mut Vec<NodeId>,
     id: NodeId,
@@ -5899,7 +6218,7 @@ fn dispatch_key<M: TextEngine>(
         if core.listens(node, event)
             && let Some(script) = script
         {
-            script.dispatch_event(node, event, payload);
+            script.dispatch_event(core, node, event, payload);
         }
     }
     path.clear();
@@ -5909,7 +6228,7 @@ fn dispatch_key<M: TextEngine>(
 /// (`context_menu_presses_outside`, `presses_beyond_root`): to the
 /// overlay's Rust component, else to JS.
 fn press_outside<M: TextEngine>(
-    script: Option<&Script>,
+    script: Option<&Scripts>,
     core: &mut nsh_core::Core<M>,
     pressed: Vec<(NodeId, EventPayload)>,
 ) {
@@ -5917,7 +6236,7 @@ fn press_outside<M: TextEngine>(
         if !core.component_event(overlay, EventKind::PressOutside, &payload)
             && let Some(script) = script
         {
-            script.dispatch_event(overlay, EventKind::PressOutside, &payload);
+            script.dispatch_event(core, overlay, EventKind::PressOutside, &payload);
         }
     }
 }
@@ -5956,7 +6275,7 @@ fn note_text_kept<M: TextEngine>(state: &mut State<M>, now: Instant) {
 
 /// Returns false on shutdown.
 fn handle<M: TextEngine>(
-    script: Option<&Script>,
+    script: Option<&Scripts>,
     state: &mut State<M>,
     mut message: Message,
 ) -> bool {
@@ -6080,13 +6399,13 @@ fn handle<M: TextEngine>(
                 // Moves before a start, end or cancel go first.
                 state.dispatch_touch_move(script);
                 if let Some(script) = script {
-                    script.dispatch_event(id, event, &EventPayload::Touch(touch));
+                    script.dispatch_event(&state.core, id, event, &EventPayload::Touch(touch));
                 }
                 return true;
             }
             let Some(script) = script else { return true };
             let start = state.trace.then(Instant::now);
-            script.dispatch_event(id, event, &payload);
+            script.dispatch_event(&state.core, id, event, &payload);
             if let Some(start) = start {
                 // The handler, its microtasks and the decode of what it
                 // committed.
@@ -6131,7 +6450,7 @@ fn handle<M: TextEngine>(
             // The components' animations end in the core, JS's in JS.
             state.core.animations_finished(&mut finished);
             if let Some(script) = script {
-                script.animations_finished(&finished);
+                script.animations_finished(&mut state.core, &finished);
             }
         }
         Message::Resize(size) => {
@@ -6217,11 +6536,13 @@ fn handle<M: TextEngine>(
         Message::Remount => state.core.remount(),
         Message::Fetch(who, hop, event) => match (who, state.net.event(who, hop, *event)) {
             (_, None) => {}
-            (Requester::Js(id), Some(event)) => {
+            (Requester::Js(tenant, id), Some(event)) => {
                 if let Some(script) = script {
                     match event {
-                        Ok(event) => script.fetch_event(id, event),
-                        Err(refused) => script.fetch_refused(id, &refused.message, &refused.url),
+                        Ok(event) => script.fetch_event(tenant, id, event),
+                        Err(refused) => {
+                            script.fetch_refused(tenant, id, &refused.message, &refused.url)
+                        }
                     }
                 }
             }
@@ -6286,13 +6607,25 @@ fn handle<M: TextEngine>(
         }
         Message::HostReply(id, result) => {
             if let Some(script) = script {
-                script.host_reply(id, result);
+                script.host_reply(id, *result);
             }
         }
         Message::CoreHostReply(id, result) => state.core.answer_host(
             id,
-            result.map_err(nsh_core::host_channel::HostError::Failed),
+            (*result)
+                .map(nsh_core::host_channel::HostAnswer::into_json)
+                .map_err(nsh_core::host_channel::HostError::Failed),
         ),
+        Message::PluginHostEvent(tenant, name, data) => {
+            if let Some(script) = script {
+                script.plugins.run(tenant, |s| s.host_event(&name, data));
+            }
+        }
+        Message::PluginHostReply(tenant, id, result) => {
+            if let Some(script) = script {
+                script.plugins.run(tenant, |s| s.host_reply(id, *result));
+            }
+        }
         Message::UrlHandled { id, url, handled } => {
             if handled {
                 state.core.answer_open_url(id, true);
@@ -6301,11 +6634,13 @@ fn handle<M: TextEngine>(
             }
         }
         Message::WorkCounts(done) => done(state.core.work_counts()),
-        // The driver handles it ([`Driver::handle`]), and keeps the ones
+        // The driver handles these ([`Driver::handle`]), and keeps the ones
         // sent before it started for after the first frame.
-        Message::Advance(..) | Message::Flush(..) | Message::HoldClock(..) => {
-            unreachable!("the driver moves the clock")
-        }
+        Message::Advance(..)
+        | Message::Flush(..)
+        | Message::HoldClock(..)
+        | Message::LoadPlugin(..)
+        | Message::UnloadPlugin(..) => unreachable!("handled by Driver::handle"),
         Message::Shutdown => return false,
     }
     true

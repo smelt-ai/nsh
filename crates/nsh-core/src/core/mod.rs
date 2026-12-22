@@ -37,9 +37,11 @@ mod scrollbars;
 mod selection_ends;
 mod services;
 mod shared;
+mod shown;
 mod slots;
 mod sticky;
 mod style;
+mod tenant;
 mod terminal_layout;
 #[cfg(test)]
 mod tests;
@@ -77,6 +79,7 @@ use self::{
 pub use self::{
     measure::{ListScrollPosition, Measurement},
     phases::CommitPhases,
+    tenant::{SHELL_TENANT, TenantId, guest_writes_root},
 };
 use crate::{
     animation::AnimationProp,
@@ -134,6 +137,8 @@ struct Run {
     text: String,
     /// The block or span holding it; `NO_KEY` when it is not in the tree.
     block: Key,
+    /// Which tenant owns this run.
+    tenant: TenantId,
 }
 
 /// A view's built-in scroll bar (`scrollbars.rs`) and the theme of its own
@@ -818,6 +823,8 @@ impl std::ops::BitOrAssign for Positional {
 
 struct Node {
     id: NodeId,
+    /// Which JS VM tenant owns this node (`SHELL_TENANT` = 0 for shell / Rust).
+    tenant: TenantId,
     kind: Kind,
     /// Inside a text block: a nested `<text>` span or a raw text run.
     inline: bool,
@@ -1431,6 +1438,7 @@ impl Node {
     fn new(id: NodeId, kind: Kind, inherited: &Rc<Inherited>) -> Self {
         Self {
             id,
+            tenant: SHELL_TENANT,
             kind,
             inline: false,
             parent: NO_KEY,
@@ -1911,6 +1919,8 @@ pub enum ApplyError {
     /// A new id far beyond the ids in use (ids index a table, so they must
     /// stay dense).
     IdOutOfRange(NodeId),
+    /// A guest tenant attempted to reference `ROOT_ID` or another tenant's node.
+    TenantViolation(NodeId),
 }
 
 impl ApplyError {
@@ -1919,7 +1929,10 @@ impl ApplyError {
     pub fn is_fatal(&self) -> bool {
         matches!(
             self,
-            ApplyError::TooManyNodes(_) | ApplyError::TooDeep(_) | ApplyError::IdOutOfRange(_)
+            ApplyError::TooManyNodes(_)
+                | ApplyError::TooDeep(_)
+                | ApplyError::IdOutOfRange(_)
+                | ApplyError::TenantViolation(_)
         )
     }
 }
@@ -2083,6 +2096,12 @@ pub struct Core<M: TextEngine> {
     /// ids (a key may be another node's by now) and the size each had
     /// before it was last sized (`Core::size_placeholders`).
     placeholders: Vec<(Key, NodeId, Option<taffy::Size<taffy::Dimension>>)>,
+    /// The canvases listening for whether they show, with their ids and
+    /// whether they were last told they do (`shown.rs`).
+    shown: Vec<(Key, NodeId, bool)>,
+    /// What they show in may have changed: laid out, scrolled or made
+    /// views since they were looked at.
+    shown_dirty: bool,
     /// The placeholders whose rows JS is asked to render next
     /// ([`crate::element::JsEvent::Rows`]).
     asked_rows: Vec<NodeId>,
@@ -2278,8 +2297,19 @@ pub struct Core<M: TextEngine> {
     /// macOS and iOS, until the focus is reported: the pointer's focus,
     /// however the popup closed (`focus_by_pointer`).
     pointer_focus_back: Option<NodeId>,
-    /// Animates the layout changes of the next commit.
+    /// Animates the layout changes of the next commit: the shell's, all
+    /// of them.
     layout_animation: Option<LayoutAnimation>,
+    /// The plugins' layout animations of the next commit, each animating
+    /// its own views (`layout_scope.rs`); the shell's replaces them.
+    guest_layout: Vec<(TenantId, LayoutAnimation)>,
+    /// The plugins' layout animations that lead this batch.
+    guest_layout_batch: Vec<(TenantId, LayoutAnimation)>,
+    /// The shell's layout animation leads this batch.
+    shell_layout_batch: bool,
+    /// The plugins' views deleted in this batch, with their tenant: a
+    /// deletion's view is gone when the batch is split.
+    guest_deleted: Vec<(NodeId, TenantId)>,
     /// Nodes whose change animates the frames it moves in the next commit,
     /// or their own frame alone when true (`layout_scope.rs`).
     scoped_layout: Vec<(NodeId, crate::LayoutTransition, bool)>,
@@ -2537,6 +2567,8 @@ pub struct Core<M: TextEngine> {
     overlay_state: overlay::Overlays,
     /// Drag sources, drop destinations and the drag going on (`drag.rs`).
     drag: drag::DragState,
+    /// Multi-tenant ownership, per-tenant quotas and cross-tenant slots.
+    tenants: tenant::TenantState,
 }
 
 impl<M: TextEngine + 'static> Core<M> {

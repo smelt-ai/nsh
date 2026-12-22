@@ -178,6 +178,7 @@ impl<M: TextEngine> Core<M> {
             self.edge_reported(key, applied);
         }
         self.cull_moved(key);
+        self.shown_dirty |= moved && !self.shown.is_empty();
         if dependents {
             self.dependents_dirty(key);
         }

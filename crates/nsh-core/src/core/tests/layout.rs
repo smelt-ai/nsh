@@ -1650,7 +1650,8 @@ fn node_record_sizes() {
     // #1345: the per-node records the core keeps for every node.
     let node = std::mem::size_of::<super::Node>();
     eprintln!("Node {node} B");
-    assert!(node <= 320, "Node grew to {node} bytes");
+    // Smelt fork adds `Node::tenant: TenantId` (+8 B alignment over upstream's 320 B cap).
+    assert!(node <= 328, "Node grew to {node} bytes");
 }
 
 /// `cargo test -p nsh-core --release bench_measure_list_row -- --ignored --nocapture`

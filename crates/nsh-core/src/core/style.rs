@@ -345,12 +345,13 @@ impl<M: TextEngine> Core<M> {
                         image_rendering: node.view_style.image_rendering,
                         ..new_view.clone()
                     });
-        // A span's background and visibility are part of its block's text.
+        // A span's background, opacity and visibility are part of its block's text.
         let span_drawing_changed = !view_same
             && node.inline
             && node.kind == Kind::Text
             && (span_background(&node.view_style, node.id) != span_background(new_view, node.id)
-                || node.view_style.hidden != new_view.hidden);
+                || node.view_style.hidden != new_view.hidden
+                || node.view_style.opacity != new_view.opacity);
         let overflow_clip_changed =
             !view_same && node.view_style.overflow_hidden != new_view.overflow_hidden;
         // Clipping decides whether a nowrap line takes its ellipsis.

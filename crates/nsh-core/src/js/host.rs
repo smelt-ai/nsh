@@ -1265,6 +1265,7 @@ pub const INTERNAL_EVENTS: &[EventKind] = &[
     EventKind::ClipboardWrite,
     EventKind::ScreenColor,
     EventKind::CanvasImage,
+    EventKind::CanvasShown,
     EventKind::FileRequest,
     EventKind::Notification,
     EventKind::UrlScheme,
